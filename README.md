@@ -1,8 +1,24 @@
 # Kontinue
 
-Kontinue runs untrusted agent code inside gVisor sandboxes and lets the control plane suspend, snapshot, move, and resume that process state across Kubernetes workers. A sandbox keeps its lifecycle state in PostgreSQL, its active route and admission lease in Redis, and its guest network identity inside a pre-warmed Carrier Pod.
+Kontinue runs agent code in gVisor sandboxes on Kubernetes. It can take a checkpoint **after an application has warmed up** and use that memory template to start independent sandboxes. A Python service can load an index once, and every clone can serve its first query from that initialized process. Kontinue also supports suspending, resuming, and forking running sandboxes.
 
-The repository contains the control plane, node runtime, Rust guest components, SDKs, CLI, deployment manifests, and Ilograph architecture models.
+## One memory template, two sandboxes
+
+Our demo starts a Python service that builds an index, generates a random marker in memory, and sets a counter to zero. The warmup script waits for an HTTP response before returning. Kontinue bakes the template, releases the builder, and creates two sandboxes from the same template ID. Here is one run on a local Kind cluster.
+
+```text
+Clone  Request      Bake marker       Hits  Index lookup
+A      GET  /state  33ce91d22ab6d8b0     0  42
+B      GET  /state  33ce91d22ab6d8b0     0  42
+A      POST /inc    33ce91d22ab6d8b0     1  42
+B      GET  /state  33ce91d22ab6d8b0     0  42
+```
+
+The matching marker shows that both processes inherited the same initialization. Incrementing A leaves B's counter at zero. The demo also checks that the clones have distinct sandbox IDs and access tokens. [Run the demo on Kind](#local-kind-cluster) · [Read the Python example](examples/demo_memory_template.py)
+
+**Bake.** `POST /v1/templates` runs the warmup script in a builder sandbox and requests a checkpoint through the Kubelet Checkpoint API. Kontinue's CRI shim forwards the request to the node daemon, which freezes the guest workload and calls `runsc checkpoint`. Arena stores the memory image in content-addressed 2 MiB chunks. [Template builder](internal/apiserver/template.go) · [Kubelet Checkpoint API](https://kubernetes.io/docs/reference/node/kubelet-checkpoint-api/)
+
+**Clone.** Each `POST /v1/sandboxes` allocates a Carrier slot and restores the snapshot into a separate gVisor sandbox. A warm Carrier already has a Pod IP and network namespace. A locally pinned template lets the restore view reference the snapshot files through hard links. Inside the restored guest, `ktd` binds the new instance's identity and credentials before thawing the workload. The control plane publishes the route after activation. [Template-to-sandbox walkthrough](docs/TEMPLATE_TO_SANDBOX.md)
 
 ## What Kontinue does
 
@@ -67,17 +83,18 @@ The development deployment expects Docker, kind, kubectl, Helm or the Cilium CLI
 
 ```bash
 make kind-up
-make kind-e2e
 ```
 
 `make kind-up` creates the `kontinue-dev` cluster, installs Cilium, builds and imports images, and applies `deploy/`. The Kind config maps the API Server to `127.0.0.1:18081` and the Gateway to `127.0.0.1:18080`.
 
-The e2e script bakes a Python template, creates a sandbox, executes a command, suspends and resumes it, and exercises authenticated files, application ports, fork, and auto-resume. To run the same lifecycle demo with the local tenant credential:
+With the cluster running, load the local development tenant credential and run the two-clone experiment. The script deletes the sandboxes and template it creates.
 
 ```bash
-export KONTINUE_TENANT_TOKEN="$(kubectl -n kontinue-system get secret kontinue-api-credentials -o json | python3 -c 'import base64,json,sys; print(json.loads(base64.b64decode(json.load(sys.stdin)["data"]["tenants.json"]))["local"])')"
-python3 examples/demo_lifecycle.py
+export KONTINUE_TENANT_TOKEN="$(kubectl --context kind-kontinue-dev -n kontinue-system get secret kontinue-api-credentials -o json | python3 -c 'import base64,json,sys; print(json.loads(base64.b64decode(json.load(sys.stdin)["data"]["tenants.json"]))["local"])')"
+python3 examples/demo_memory_template.py
 ```
+
+For the full lifecycle including authenticated files, application ports, fork, and auto-resume, run `make kind-e2e` or `python3 examples/demo_lifecycle.py`.
 
 Set `KONTINUE_TRACE_TOKEN` to the operator credential from the cluster secret when the trace endpoint is protected. Then point the landing page at the forwarded API and trace endpoints. Tear the cluster down with:
 
