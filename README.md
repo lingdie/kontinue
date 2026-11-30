@@ -203,3 +203,7 @@ The development standards document lists the milestone gate, which includes the 
 The implemented path covers template bake, memory-snapshot clone, exec, files, WebSocket PTY, suspend, resume, fork, and cross-node restore through MinIO. Per-request CPU and memory limits apply to the host cgroup. User processes run as uid 1000 and cannot become root through a user namespace.
 
 Egress allowlists and cold-start tuning remain open work. See [`docs/PLAN.md`](docs/PLAN.md) for the current milestone state, [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for component details, [`docs/TEMPLATE_TO_SANDBOX.md`](docs/TEMPLATE_TO_SANDBOX.md) for the template-to-sandbox path, and [`docs/DEVELOPMENT_STANDARDS.md`](docs/DEVELOPMENT_STANDARDS.md) for cross-language contracts and tracing rules.
+
+## Community
+
+[LINUX DO](https://linux.do/) · Chinese developer community
