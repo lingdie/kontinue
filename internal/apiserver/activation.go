@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"time"
 
 	"github.com/kontinue-sh/kontinue/internal/store"
@@ -58,12 +59,38 @@ func (s *Server) relockActivation(ctx context.Context, id string, lock *activati
 	}
 }
 
+// Resolve using the sandbox owner: reconciliation and gateway resume do not
+// carry a tenant principal. The node only receives physical directory names.
+func (s *Server) runtimeVolumeMounts(ctx context.Context, sb *store.SandboxRecord) ([]protocol.VolumeMount, error) {
+	mounts := slices.Clone(sb.Volumes)
+	for i, mount := range mounts {
+		if !mount.Valid() {
+			return nil, errInvalidVolumeMount
+		}
+		v, err := s.cfg.Meta.GetVolume(ctx, mount.VolumeID)
+		if err != nil {
+			return nil, err
+		}
+		if !v.OwnedBy(sb.TenantID) {
+			return nil, store.ErrNotFound
+		}
+		if v.StorageID != "" {
+			mounts[i].VolumeID = v.StorageID
+		}
+	}
+	return mounts, nil
+}
+
 // Hold the lock when writing metadata, claiming a shared slot or activating a
 // guest. While waiting for a cold Pod, discovery can publish only its fenced
 // reservation and delete remains free to cancel the expectation.
 func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord, lock *activationLock) (*store.SandboxRecord, error) {
 	if sb.State != store.SandboxStateCreating && sb.State != store.SandboxStateResuming {
 		return nil, store.ErrTransitionLocked
+	}
+	mounts, err := s.runtimeVolumeMounts(ctx, sb)
+	if err != nil {
+		return nil, err
 	}
 	if sb.PendingPlacement == nil {
 		request := PlacementRequest{LifecycleID: sb.LifecycleID, Tier: sb.Tier, SnapshotID: sb.ActiveSnapshotID, OriginNodeID: sb.OriginNodeID, AllowFilesystemOnlyFallback: sb.AllowFilesystemOnlyFallback}
@@ -140,7 +167,7 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 	}
 	req := &protocol.HydrateSlotRequest{Slot: p.Slot, SandboxID: sb.SandboxID, ExecutionID: sb.ExecutionID, LifecycleID: sb.LifecycleID,
 		TemplateID: sb.TemplateID, SnapshotID: sb.ActiveSnapshotID, RestoreMode: p.RestoreMode,
-		BaseImage: sb.BaseImage, BootstrapToken: sb.BootstrapToken, AccessToken: sb.AccessToken, EnvVars: sb.EnvVars, Volumes: sb.Volumes, CPUMillis: sb.CPUMillis, MemoryBytes: sb.MemoryBytes, DeferRoutePublication: true}
+		BaseImage: sb.BaseImage, BootstrapToken: sb.BootstrapToken, AccessToken: sb.AccessToken, EnvVars: sb.EnvVars, Volumes: mounts, CPUMillis: sb.CPUMillis, MemoryBytes: sb.MemoryBytes, DeferRoutePublication: true}
 	result, err := node.HydrateSlot(ctx, req)
 	if err != nil {
 		if status.Code(err) == codes.FailedPrecondition {

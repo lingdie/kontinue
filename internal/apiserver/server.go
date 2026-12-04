@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/health"
 	"github.com/kontinue-sh/kontinue/internal/store"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/storage"
@@ -58,6 +59,7 @@ type Server struct {
 	nodeConns     map[string]*grpc.ClientConn
 	fileURLKey    []byte
 	webhookClient *http.Client
+	webhookWake   chan struct{}
 }
 
 func NewServer(cfg ServerConfig) *Server {
@@ -81,7 +83,8 @@ func NewServer(cfg ServerConfig) *Server {
 		mux:           http.NewServeMux(),
 		nodeConns:     make(map[string]*grpc.ClientConn),
 		fileURLKey:    fileURLKey,
-		webhookClient: &http.Client{Timeout: 10 * time.Second},
+		webhookWake:   make(chan struct{}, 4),
+		webhookClient: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 	s.registerRoutes()
 	return s
@@ -100,6 +103,7 @@ func (s *Server) Close() {
 }
 
 func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("GET /readyz", health.Readiness(s.cfg.Meta.Ping, s.cfg.Catalog.Ping))
 	s.mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
@@ -366,6 +370,10 @@ func (s *Server) handleVolumes(w http.ResponseWriter, r *http.Request) {
 		if req.VolumeID == "" {
 			req.VolumeID = "vol-" + randHex(8)
 		}
+		if !protocol.ValidVolumeID(req.VolumeID) {
+			writeProblem(w, r, invalidVolume, nil)
+			return
+		}
 		volume := &store.VolumeRecord{TenantID: tenantID(r.Context()), VolumeID: req.VolumeID, Name: req.Name, Metadata: req.Metadata}
 		if err := s.cfg.Meta.CreateVolume(r.Context(), volume); err != nil {
 			writeLifecycleError(w, r, err)
@@ -393,23 +401,7 @@ func (s *Server) handleVolumeByID(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, volume)
 	case http.MethodDelete:
-		sandboxes, err := s.cfg.Meta.ListSandboxes(r.Context())
-		if err != nil {
-			writeLifecycleError(w, r, err)
-			return
-		}
-		for _, sandbox := range sandboxes {
-			if !visible(r.Context(), sandbox.TenantID) {
-				continue
-			}
-			for _, mount := range sandbox.Volumes {
-				if mount.VolumeID == id && sandbox.State != store.SandboxStateTerminated {
-					writeProblem(w, r, transitionInProgress, fmt.Errorf("volume %s is attached to sandbox %s", id, sandbox.SandboxID))
-					return
-				}
-			}
-		}
-		if err := s.cfg.Meta.DeleteVolume(r.Context(), id); err != nil {
+		if err := s.cfg.Meta.DeleteVolume(r.Context(), volume); err != nil {
 			writeLifecycleError(w, r, err)
 			return
 		}
@@ -672,31 +664,10 @@ func (s *Server) handleSandboxActions(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		pub := make([]forkChildResponse, 0, len(forks))
-		partial := false
-		for _, result := range forks {
-			item := forkChildResponse{ChildID: result.ChildID}
-			if result.Sandbox != nil {
-				issued := issueSandbox(result.Sandbox)
-				item.Sandbox = &issued
-			}
-			if result.Err != nil {
-				partial = true
-				item.Error = result.Err.Error()
-			}
-			pub = append(pub, item)
-		}
-		if partial {
-			s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "sandbox.forked", pub)
-			writeJSON(w, http.StatusMultiStatus, pub)
-			return
-		}
-		legacy := make([]issuedSandbox, 0, len(forks))
-		for _, result := range forks {
-			legacy = append(legacy, issueSandbox(result.Sandbox))
-		}
-		s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "sandbox.forked", legacy)
-		writeJSON(w, http.StatusCreated, legacy)
+		_, event := forkResponse(forks, publicSandbox)
+		s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "sandbox.forked", event)
+		status, response := forkResponse(forks, issueSandbox)
+		writeJSON(w, status, response)
 	case "connect":
 		sbx, err := s.sandbox(r.Context(), sandboxID)
 		if err != nil {
@@ -857,11 +828,8 @@ func (s *Server) CreateSandbox(ctx context.Context, req CreateSandboxRequest) (_
 		tier = protocol.DefaultCarrierTier
 	}
 	for _, mount := range req.Volumes {
-		if mount.VolumeID == "" || mount.MountPath == "" || !strings.HasPrefix(mount.MountPath, "/") {
-			return nil, fmt.Errorf("volume mounts require a volumeId and absolute mountPath")
-		}
-		if _, err := s.volume(ctx, mount.VolumeID); err != nil {
-			return nil, err
+		if !mount.Valid() {
+			return nil, errInvalidVolumeMount
 		}
 	}
 
@@ -1407,8 +1375,11 @@ func (s *Server) releasePendingPlacement(ctx context.Context, sbx *store.Sandbox
 	return nil
 }
 
-// StartBackgroundWorkers launches the Idle Auto-Suspend Evictor and Reference-Counted Snapshot GC loops.
+// StartBackgroundWorkers dispatches queued webhooks and runs lifecycle reconciliation and GC.
 func (s *Server) StartBackgroundWorkers(ctx context.Context, sweepInterval time.Duration) {
+	for range cap(s.webhookWake) {
+		go s.runWebhookWorker(ctx)
+	}
 	if sweepInterval <= 0 {
 		sweepInterval = 5 * time.Second
 	}

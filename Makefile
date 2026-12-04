@@ -43,7 +43,7 @@ build-linux-go:
 test: test-go test-rust
 
 test-go:
-	CGO_ENABLED=0 $(GO) test -race -v ./...
+	CGO_ENABLED=1 $(GO) test -race -v ./...
 
 test-rust:
 	$(CARGO) test --workspace

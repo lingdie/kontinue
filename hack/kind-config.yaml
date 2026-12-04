@@ -20,6 +20,8 @@ nodes:
     extraMounts:
       - hostPath: /dev/fuse
         containerPath: /dev/fuse
+      - hostPath: /var/lib/docker/volumes/kontinue-dev-sandbox-volumes/_data
+        containerPath: /var/lib/kontinue-volumes
       - hostPath: /tmp/kontinue-kind-shared-cas
         containerPath: /var/lib/kontinue-arena/remote-cas
   - role: worker
@@ -28,5 +30,7 @@ nodes:
     extraMounts:
       - hostPath: /dev/fuse
         containerPath: /dev/fuse
+      - hostPath: /var/lib/docker/volumes/kontinue-dev-sandbox-volumes/_data
+        containerPath: /var/lib/kontinue-volumes
       - hostPath: /tmp/kontinue-kind-shared-cas
         containerPath: /var/lib/kontinue-arena/remote-cas

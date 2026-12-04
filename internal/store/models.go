@@ -170,6 +170,7 @@ type SandboxRecord struct {
 }
 
 type VolumeRecord struct {
+	StorageID string            `json:"-"` // Empty on volumes created before backing directories had independent identities.
 	TenantID  string            `json:"-"`
 	VolumeID  string            `json:"volumeId"`
 	Name      string            `json:"name,omitempty"`
@@ -188,8 +189,19 @@ type WebhookRecord struct {
 	UpdatedAt time.Time `json:"updatedAt"`
 }
 
+// WebhookDelivery is a leased attempt. Generation fences acknowledgements from
+// previous workers. Failures counts completed, unsuccessful HTTP attempts.
+type WebhookDelivery struct {
+	EventID, WebhookID string
+	URL, Secret        string
+	Payload            []byte
+	Generation         int64
+	Failures           int
+}
+
 // MetadataStore persists durable templates, snapshots, and sandbox lifecycles (PostgreSQL).
 type MetadataStore interface {
+	Ping(context.Context) error
 	Migrate(ctx context.Context) error
 
 	CreateTemplate(ctx context.Context, tpl *TemplateRecord) error
@@ -222,12 +234,17 @@ type MetadataStore interface {
 	CreateVolume(ctx context.Context, volume *VolumeRecord) error
 	GetVolume(ctx context.Context, volumeID string) (*VolumeRecord, error)
 	ListVolumes(ctx context.Context) ([]VolumeRecord, error)
-	DeleteVolume(ctx context.Context, volumeID string) error
+	DeleteVolume(ctx context.Context, volume *VolumeRecord) error
 
 	CreateWebhook(ctx context.Context, webhook *WebhookRecord) error
 	GetWebhook(ctx context.Context, webhookID string) (*WebhookRecord, error)
 	ListWebhooks(ctx context.Context) ([]WebhookRecord, error)
 	DeleteWebhook(ctx context.Context, webhookID string) error
+
+	EnqueueWebhookEvent(ctx context.Context, tenant, eventID, eventType string, payload []byte) (bool, error)
+	ClaimWebhookDelivery(ctx context.Context, lease time.Duration) (*WebhookDelivery, error)
+	// SettleWebhookDelivery removes the claimed delivery, or schedules a failed attempt when retryAfter is positive.
+	SettleWebhookDelivery(ctx context.Context, delivery *WebhookDelivery, retryAfter time.Duration) error
 
 	// TryLeader acquires a cluster-wide leader lock for background workers.
 	// release must be called when the critical section ends. ok=false means another replica holds it.
@@ -241,6 +258,7 @@ type SlotReservation struct {
 }
 
 type RuntimeCatalog interface {
+	Ping(context.Context) error
 	ReserveIdleSlot(ctx context.Context, nodeID, tier, lifecycle string, cold bool) (*SlotReservation, error)
 	ExpectColdCarrier(ctx context.Context, lifecycle, slotID string, ttl time.Duration) error
 	ExpectedColdCarrier(ctx context.Context, lifecycle string) (string, error)

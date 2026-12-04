@@ -33,6 +33,11 @@ spec:
                 secretKeyRef:
                   name: kontinue-api-credentials
                   key: trace-token
+            - name: KONTINUE_FILE_URL_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: kontinue-file-url-signing
+                  key: key
             - name: POSTGRES_DSN
               value: "postgres://kontinue:kontinue@kontinue-postgres.kontinue-system.svc.cluster.local:5432/kontinue?sslmode=disable"
             - name: REDIS_ADDR
@@ -41,6 +46,12 @@ spec:
               value: "http://kontinue-minio.kontinue-system.svc.cluster.local:9000/kontinue"
           ports:
             - containerPort: 8081
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            timeoutSeconds: 2
+            periodSeconds: 3
           volumeMounts:
             - name: tenant-keys
               mountPath: /etc/kontinue/auth
@@ -104,6 +115,12 @@ spec:
               value: "kontinue-redis.kontinue-system.svc.cluster.local:6379"
           ports:
             - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            timeoutSeconds: 2
+            periodSeconds: 3
 ---
 apiVersion: v1
 kind: Service

@@ -938,11 +938,8 @@ func (d *CRIRuntimeDriver) SwapAndStartSandboxContainer(ctx context.Context, opt
 	}
 	var mounts []*runtimeapi.Mount
 	for _, volume := range opts.Volumes {
-		if volume.VolumeID == "" || filepath.Base(volume.VolumeID) != volume.VolumeID || volume.MountPath == "" || !filepath.IsAbs(volume.MountPath) {
-			return "", "", fmt.Errorf("invalid volume mount")
-		}
-		hostPath := filepath.Join(volumeRoot, volume.VolumeID)
-		if err := os.MkdirAll(hostPath, 0o700); err != nil {
+		hostPath, err := prepareVolume(volumeRoot, volume)
+		if err != nil {
 			return "", "", err
 		}
 		mounts = append(mounts, &runtimeapi.Mount{HostPath: hostPath, ContainerPath: volume.MountPath, Readonly: volume.ReadOnly})

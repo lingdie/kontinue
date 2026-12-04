@@ -3,6 +3,8 @@ package protocol
 import (
 	"context"
 	"encoding/json"
+	"path"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
@@ -134,6 +136,15 @@ type VolumeMount struct {
 	VolumeID  string `json:"volumeId"`
 	MountPath string `json:"mountPath"`
 	ReadOnly  bool   `json:"readOnly,omitempty"`
+}
+
+// ValidVolumeID checks that the ID names exactly one directory below the volume root.
+func ValidVolumeID(id string) bool {
+	return id != "" && id != "." && id != ".." && len(id) <= 255 && !strings.ContainsAny(id, "/\\\x00")
+}
+
+func (v VolumeMount) Valid() bool {
+	return ValidVolumeID(v.VolumeID) && path.IsAbs(v.MountPath) && !strings.ContainsRune(v.MountPath, 0)
 }
 
 type HydrateSlotResponse struct {

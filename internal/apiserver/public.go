@@ -2,6 +2,7 @@ package apiserver
 
 import (
 	"maps"
+	"net/http"
 	"slices"
 	"time"
 
@@ -164,12 +165,36 @@ type issuedSandbox struct {
 	AccessToken string `json:"accessToken"`
 }
 
-type forkChildResponse struct {
-	ChildID string         `json:"childId"`
-	Sandbox *issuedSandbox `json:"sandbox,omitempty"`
-	Error   string         `json:"error,omitempty"`
+type forkChildResponse[T any] struct {
+	ChildID string `json:"childId"`
+	Sandbox *T     `json:"sandbox,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 func issueSandbox(r *store.SandboxRecord) issuedSandbox {
 	return issuedSandbox{sandboxResponse: publicSandbox(r), AccessToken: r.AccessToken}
+}
+
+// The fork HTTP response issues credentials to the caller. Its webhook uses the
+// same full/partial JSON shapes with the public sandbox projection instead.
+func forkResponse[T any](results []forkChildResult, project func(*store.SandboxRecord) T) (int, any) {
+	if slices.ContainsFunc(results, func(r forkChildResult) bool { return r.Err != nil }) {
+		items := make([]forkChildResponse[T], len(results))
+		for i, result := range results {
+			items[i].ChildID = result.ChildID
+			if result.Err != nil {
+				items[i].Error = lifecycleErrorProblem(result.Err).body.Message
+			}
+			if result.Sandbox != nil {
+				sandbox := project(result.Sandbox)
+				items[i].Sandbox = &sandbox
+			}
+		}
+		return http.StatusMultiStatus, items
+	}
+	children := make([]T, len(results))
+	for i, result := range results {
+		children[i] = project(result.Sandbox)
+	}
+	return http.StatusCreated, children
 }

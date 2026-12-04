@@ -36,7 +36,16 @@ if [[ "${needs_cluster}" == "1" ]]; then
     kind delete cluster --name "${CLUSTER_NAME}"
   fi
   # Nodes stay NotReady until Cilium installs; do not --wait for Ready here.
-  kind create cluster --config "${ROOT_DIR}/hack/kind-config.yaml"
+  # Bind the same Linux filesystem into both nodes. Some desktop file shares
+  # acknowledge chown without changing the owner visible to the guest.
+  volume_name="$(docker volume create "${CLUSTER_NAME}-sandbox-volumes")"
+  volume_dir="$(docker volume inspect -f '{{.Mountpoint}}' "${volume_name}")"
+  kind create cluster --name "${CLUSTER_NAME}" --config <(python3 - "${ROOT_DIR}/hack/kind-config.yaml" "${volume_dir}" <<'PYCONFIG'
+import json, pathlib, sys
+config = pathlib.Path(sys.argv[1]).read_text()
+print(config.replace("/var/lib/docker/volumes/kontinue-dev-sandbox-volumes/_data", json.dumps(sys.argv[2])))
+PYCONFIG
+  )
 fi
 kubectl config use-context "kind-${CLUSTER_NAME}" >/dev/null
 "${ROOT_DIR}/hack/setup-kind-cilium.sh"

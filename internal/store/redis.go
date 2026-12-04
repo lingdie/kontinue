@@ -98,11 +98,16 @@ type RedisRuntimeCatalog struct {
 func NewRedisRuntimeCatalog(addr, password string, db int) *RedisRuntimeCatalog {
 	return &RedisRuntimeCatalog{
 		rdb: redis.NewClient(&redis.Options{
-			Addr:     addr,
-			Password: password,
-			DB:       db,
+			Addr:                  addr,
+			Password:              password,
+			ContextTimeoutEnabled: true,
+			DB:                    db,
 		}),
 	}
+}
+
+func (c *RedisRuntimeCatalog) Ping(ctx context.Context) error {
+	return c.rdb.Ping(ctx).Err()
 }
 
 func (c *RedisRuntimeCatalog) Close() error { return c.rdb.Close() }

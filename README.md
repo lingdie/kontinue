@@ -188,7 +188,7 @@ make build
 make test
 ```
 
-Go tests run with `CGO_ENABLED=0` and the race detector. Rust tests cover the workspace. Linux-only code stays in `*_linux.go` or `#[cfg(target_os = "linux")]` with portable stubs for macOS.
+Go tests enable CGo for the race detector. Release binaries build with `CGO_ENABLED=0`. Rust tests cover the workspace. Linux-only code stays in `*_linux.go` or `#[cfg(target_os = "linux")]` with portable stubs for macOS.
 
 Cross-compile Go binaries for Linux:
 

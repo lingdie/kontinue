@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"time"
 )
 
@@ -349,11 +351,52 @@ func (c *KtdClient) WriteFile(ctx context.Context, addr, accessToken string, wRe
 	return nil
 }
 
+// The deployed guest HTTP reader accepts Content-Length bodies up to 64 MiB.
+const maxFileUploadBytes int64 = 64 << 20
+
+var ErrFileTooLarge = errors.New("file upload exceeds the guest limit")
+
 func (c *KtdClient) WriteFileStream(ctx context.Context, addr, accessToken, path string, content io.Reader) error {
+	return c.WriteFileStreamN(ctx, addr, accessToken, path, content, -1)
+}
+
+func (c *KtdClient) WriteFileStreamN(ctx context.Context, addr, accessToken, path string, content io.Reader, length int64) error {
+	if length > maxFileUploadBytes {
+		return ErrFileTooLarge
+	}
 	u := ktdURL(addr, PathFilesStream) + "?path=" + url.QueryEscape(path)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, content)
 	if err != nil {
 		return err
+	}
+	if length >= 0 {
+		req.ContentLength = length
+	} else if req.ContentLength == 0 && req.Body != nil && req.Body != http.NoBody {
+		// ktd expects an explicit length. Stage only unknown-length readers so
+		// chunked clients work with existing guest images and memory stays bounded.
+		f, err := os.CreateTemp("", "kontinue-upload-*")
+		if err != nil {
+			return err
+		}
+		// Unlink immediately on Unix so an interrupted process leaves no tenant data.
+		if err := os.Remove(f.Name()); err != nil {
+			defer os.Remove(f.Name())
+		}
+		defer f.Close()
+		req.ContentLength, err = io.Copy(f, io.LimitReader(content, maxFileUploadBytes+1))
+		if err != nil {
+			return err
+		}
+		if _, err = f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		req.Body = f
+	}
+	if req.ContentLength > maxFileUploadBytes {
+		return ErrFileTooLarge
+	}
+	if req.ContentLength == 0 {
+		req.Body = http.NoBody
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set(HeaderKontinueToken, accessToken)

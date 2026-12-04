@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -253,8 +252,8 @@ func validateForkChildConfig(sourceID string, child store.ForkChildConfig) error
 		return fmt.Errorf("fork child memory bytes cannot be negative")
 	}
 	for _, volume := range child.Volumes {
-		if volume.VolumeID == "" || filepath.Base(volume.VolumeID) != volume.VolumeID || volume.MountPath == "" || !filepath.IsAbs(volume.MountPath) {
-			return fmt.Errorf("fork child volume mounts require a volumeId and absolute mountPath")
+		if !volume.Valid() {
+			return errInvalidVolumeMount
 		}
 	}
 	return nil

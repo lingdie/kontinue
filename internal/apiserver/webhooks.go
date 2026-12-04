@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -148,61 +149,77 @@ type webhookEvent struct {
 	Data      any       `json:"data"`
 }
 
-func webhookMatches(events []string, eventType string) bool {
-	for _, event := range events {
-		if event == "*" || event == eventType {
-			return true
-		}
-		if strings.HasSuffix(event, ".*") && strings.HasPrefix(eventType, strings.TrimSuffix(event, "*")) {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *Server) emitWebhookEvent(ctx context.Context, tenant, eventType string, data any) {
-	records, err := s.cfg.Meta.ListWebhooks(context.WithoutCancel(ctx))
+	event := webhookEvent{ID: "evt-" + randHex(12), Type: eventType, CreatedAt: time.Now().UTC(), Data: data}
+	payload, err := json.Marshal(event)
 	if err != nil {
+		log.Printf("encode webhook event %s: %v", event.ID, err)
 		return
 	}
-	payload, err := json.Marshal(webhookEvent{ID: "evt-" + randHex(12), Type: eventType, CreatedAt: time.Now().UTC(), Data: data})
+	// A client disconnect after the lifecycle write must not cancel enqueue.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	added, err := s.cfg.Meta.EnqueueWebhookEvent(ctx, tenant, event.ID, event.Type, payload)
 	if err != nil {
+		log.Printf("enqueue webhook event %s: %v", event.ID, err)
 		return
 	}
-	for _, record := range records {
-		if record.TenantID != tenant || !webhookMatches(record.Events, eventType) {
-			continue
+	if added {
+		select {
+		case s.webhookWake <- struct{}{}:
+		default:
 		}
-		record := record
-		go s.deliverWebhook(record, payload)
 	}
 }
 
-func (s *Server) deliverWebhook(record store.WebhookRecord, payload []byte) {
-	mac := hmac.New(sha256.New, []byte(record.Secret))
-	_, _ = mac.Write(payload)
-	signature := "sha256=" + hex.EncodeToString(mac.Sum(nil))
-	for attempt := 0; attempt < 3; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, record.URL, bytes.NewReader(payload))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("X-Kontinue-Event", "lifecycle")
-			req.Header.Set("X-Kontinue-Signature", signature)
-			resp, requestErr := s.webhookClient.Do(req)
-			if requestErr == nil {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-				_ = resp.Body.Close()
-				cancel()
-				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-					return
-				}
-			} else {
-				cancel()
+func (s *Server) runWebhookWorker(ctx context.Context) {
+	for ctx.Err() == nil {
+		d, err := s.cfg.Meta.ClaimWebhookDelivery(ctx, 30*time.Second)
+		if err == nil && d != nil {
+			delivered := s.deliverWebhook(ctx, d)
+			if ctx.Err() != nil {
+				return // The lease will expire on a replacement worker.
 			}
-		} else {
-			cancel()
+			var delay time.Duration
+			if !delivered {
+				if d.Failures < 2 {
+					delay = (100 * time.Millisecond) << d.Failures
+				} else {
+					log.Printf("webhook %s exhausted retries for event %s", d.WebhookID, d.EventID)
+				}
+			}
+			err = s.cfg.Meta.SettleWebhookDelivery(ctx, d, delay)
+			if err == nil {
+				continue
+			}
 		}
-		time.Sleep(time.Duration(1<<attempt) * 100 * time.Millisecond)
+		if err != nil && ctx.Err() == nil {
+			log.Printf("webhook queue worker: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.webhookWake:
+		case <-time.After(time.Second):
+		}
 	}
+}
+
+func (s *Server) deliverWebhook(ctx context.Context, d *store.WebhookDelivery) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.URL, bytes.NewReader(d.Payload))
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(d.Secret))
+	_, _ = mac.Write(d.Payload)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Kontinue-Event", "lifecycle")
+	req.Header.Set("X-Kontinue-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	resp, err := s.webhookClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }

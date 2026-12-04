@@ -22,6 +22,8 @@ type lifecycleProblem struct {
 }
 
 var (
+	errInvalidVolumeMount    = errors.New("volume mount requires a directory name and an absolute guest path")
+	invalidVolume            = lifecycleProblem{http.StatusBadRequest, publicError{"invalid_request", "invalid volume ID or mount path"}}
 	invalidJSON              = lifecycleProblem{http.StatusBadRequest, publicError{"invalid_request", "request body must be valid JSON"}}
 	missingSandboxID         = lifecycleProblem{http.StatusBadRequest, publicError{"invalid_request", "missing sandbox id"}}
 	tenantCredentialRequired = lifecycleProblem{http.StatusUnauthorized, publicError{"unauthorized", "tenant credential required"}}
@@ -40,28 +42,32 @@ var (
 )
 
 func writeLifecycleError(w http.ResponseWriter, r *http.Request, err error) {
-	var problem lifecycleProblem
+	writeProblem(w, r, lifecycleErrorProblem(err), err)
+}
+
+func lifecycleErrorProblem(err error) lifecycleProblem {
 	switch {
 	case errors.Is(err, errOtherTenant), errors.Is(err, store.ErrNotFound):
-		problem = resourceNotFound
+		return resourceNotFound
+	case errors.Is(err, errInvalidVolumeMount):
+		return invalidVolume
 	case errors.Is(err, errCredential):
-		problem = invalidSandboxCredential
+		return invalidSandboxCredential
 	case errors.Is(err, store.ErrSandboxExists):
-		problem = sandboxAlreadyExists
+		return sandboxAlreadyExists
 	case errors.Is(err, store.ErrVolumeExists):
-		problem = lifecycleProblem{http.StatusConflict, publicError{"volume_exists", "volume ID is already in use"}}
+		return lifecycleProblem{http.StatusConflict, publicError{"volume_exists", "volume ID is already in use"}}
 	case errors.Is(err, store.ErrTransitionLocked):
-		problem = transitionInProgress
+		return transitionInProgress
 	case errors.Is(err, store.ErrStaleExecutionFence):
-		problem = staleExecution
+		return staleExecution
 	case errors.Is(err, store.ErrNoIdleCarrierSlot):
-		problem = noCarrierCapacity
+		return noCarrierCapacity
 	case status.Code(err) == codes.Unavailable:
-		problem = workerUnavailable
+		return workerUnavailable
 	default:
-		problem = lifecycleInternalError
+		return lifecycleInternalError
 	}
-	writeProblem(w, r, problem, err)
 }
 
 func writeProblem(w http.ResponseWriter, r *http.Request, problem lifecycleProblem, err error) {

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"maps"
 	"slices"
 	"strings"
@@ -26,6 +27,7 @@ type MemoryMetadataStore struct {
 	snapshots     map[string]SnapshotRecord
 	sandboxes     map[string]SandboxRecord
 	volumes       map[string]VolumeRecord
+	deliveries    map[[2]string]*queuedWebhook
 	webhooks      map[string]WebhookRecord
 	forkReceipts  map[[2]string]ForkReceipt
 	leaders       map[string]bool
@@ -38,11 +40,14 @@ func NewMemoryMetadataStore() *MemoryMetadataStore {
 		snapshots:     make(map[string]SnapshotRecord),
 		sandboxes:     make(map[string]SandboxRecord),
 		volumes:       make(map[string]VolumeRecord),
+		deliveries:    make(map[[2]string]*queuedWebhook),
 		webhooks:      make(map[string]WebhookRecord),
 		forkReceipts:  make(map[[2]string]ForkReceipt),
 		leaders:       make(map[string]bool),
 	}
 }
+
+func (*MemoryMetadataStore) Ping(ctx context.Context) error { return ctx.Err() }
 
 func (m *MemoryMetadataStore) TryLeader(_ context.Context, name string) (func(), bool, error) {
 	m.mu.Lock()
@@ -291,6 +296,9 @@ func (m *MemoryMetadataStore) CreateSandbox(_ context.Context, sbx *SandboxRecor
 			}
 		}
 	}
+	if err := m.checkVolumeOwners(sbx); err != nil {
+		return err
+	}
 	m.insertSandbox(sbx)
 	return nil
 }
@@ -339,6 +347,11 @@ func (m *MemoryMetadataStore) SaveSandbox(_ context.Context, sbx *SandboxRecord)
 	if _, exists := m.sandboxes[sbx.SandboxID]; !exists {
 		return ErrNotFound
 	}
+	if sbx.State != SandboxStateFailed && sbx.State != SandboxStateDeleting {
+		if err := m.checkVolumeOwners(sbx); err != nil {
+			return err
+		}
+	}
 	sbx.UpdatedAt = time.Now().UTC()
 	m.sandboxes[sbx.SandboxID] = cloneSandbox(*sbx)
 	return nil
@@ -363,6 +376,9 @@ func (m *MemoryMetadataStore) CommitFork(_ context.Context, source *SandboxRecor
 	for _, child := range children {
 		if _, ok := m.sandboxes[child.SandboxID]; ok || ids[child.SandboxID] {
 			return ErrSandboxExists
+		}
+		if err := m.checkVolumeOwners(child); err != nil {
+			return err
 		}
 		ids[child.SandboxID] = true
 	}
@@ -422,6 +438,7 @@ func (m *MemoryMetadataStore) CreateVolume(_ context.Context, volume *VolumeReco
 	if volume.CreatedAt.IsZero() {
 		volume.CreatedAt = now
 	}
+	volume.StorageID = "data-" + rand.Text()
 	volume.UpdatedAt = now
 	m.volumes[volume.VolumeID] = cloneVolume(*volume)
 	return nil
@@ -457,13 +474,19 @@ func (m *MemoryMetadataStore) ListVolumes(_ context.Context) ([]VolumeRecord, er
 	return out, nil
 }
 
-func (m *MemoryMetadataStore) DeleteVolume(_ context.Context, volumeID string) error {
+func (m *MemoryMetadataStore) DeleteVolume(_ context.Context, v *VolumeRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, exists := m.volumes[volumeID]; !exists {
+	current, ok := m.volumes[v.VolumeID]
+	if !ok || v.StorageID != current.StorageID || v.TenantID != current.TenantID {
 		return ErrNotFound
 	}
-	delete(m.volumes, volumeID)
+	for _, sb := range m.sandboxes {
+		if sb.State != SandboxStateTerminated && slices.Contains(sb.volumeIDs(), v.VolumeID) {
+			return ErrTransitionLocked
+		}
+	}
+	delete(m.volumes, v.VolumeID)
 	return nil
 }
 
@@ -581,6 +604,11 @@ func (m *MemoryMetadataStore) DeleteWebhook(_ context.Context, webhookID string)
 		return ErrNotFound
 	}
 	delete(m.webhooks, webhookID)
+	for key := range m.deliveries {
+		if key[0] == webhookID {
+			delete(m.deliveries, key)
+		}
+	}
 	return nil
 }
 
@@ -615,6 +643,8 @@ type idempEntry struct {
 	body    []byte
 	expires time.Time
 }
+
+func (*MemoryRuntimeCatalog) Ping(ctx context.Context) error { return ctx.Err() }
 
 func NewMemoryRuntimeCatalog() *MemoryRuntimeCatalog {
 	return &MemoryRuntimeCatalog{

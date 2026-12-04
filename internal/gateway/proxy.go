@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/health"
 	"github.com/kontinue-sh/kontinue/internal/store"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
@@ -69,6 +70,7 @@ func NewGateway(cfg Config) *Gateway {
 
 func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /readyz", health.Readiness(g.cfg.Catalog.Ping))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
@@ -116,8 +118,7 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "sandbox credential required", http.StatusUnauthorized)
 		return
 	}
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
+	ctx := r.Context()
 	requestID := rand.Text()
 	route, err := g.cfg.Catalog.AdmitRoute(ctx, sandboxID, requestID)
 	if errors.Is(err, store.ErrNotFound) {
@@ -149,13 +150,9 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	counter := g.counterFor(sandboxID)
 	counter.Add(1)
-	go g.renewAdmission(ctx, cancel, sandboxID, requestID)
-	defer func() {
-		g.releaseCounter(sandboxID, counter)
-		_ = g.cfg.Catalog.FinishAdmission(context.Background(), sandboxID, requestID)
-		_ = g.cfg.Catalog.TouchSandboxActive(context.Background(), sandboxID, time.Now().UTC())
-	}()
-	_ = g.cfg.Catalog.TouchSandboxActive(ctx, sandboxID, time.Now().UTC())
+	ctx, finish := store.TrackAdmission(ctx, g.cfg.Catalog, sandboxID, requestID)
+	defer finish()
+	defer g.releaseCounter(sandboxID, counter)
 
 	upstreamAddr := formatTargetHostPort(route.PodIP, targetPort)
 	targetURL, err := url.Parse("http://" + upstreamAddr)
@@ -186,26 +183,6 @@ func writeUpstreamError(w http.ResponseWriter, r *http.Request, statusCode int, 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
 	_ = json.NewEncoder(w).Encode(map[string]string{"code": code, "error": message})
-}
-
-// Stop forwarding a long-lived stream if its gateway loses the admission lease.
-func (g *Gateway) renewAdmission(ctx context.Context, cancel context.CancelFunc, id, requestID string) {
-	ticker := time.NewTicker(store.AdmissionTTL / 3)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			renewCtx, done := context.WithTimeout(ctx, store.AdmissionTTL/3)
-			err := g.cfg.Catalog.RenewAdmission(renewCtx, id, requestID)
-			done()
-			if err != nil {
-				cancel()
-				return
-			}
-		}
-	}
 }
 
 func (g *Gateway) autoResumeSingleflight(callerCtx context.Context, sandboxID, token string) error {

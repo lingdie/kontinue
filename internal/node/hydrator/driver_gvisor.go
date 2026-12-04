@@ -174,11 +174,8 @@ func (d *GVisorSandboxDriver) SwapAndStartSandboxContainer(ctx context.Context, 
 		volumeRoot = d.cfg.VolumeRootDir
 	}
 	for _, volume := range opts.Volumes {
-		if volume.VolumeID == "" || filepath.Base(volume.VolumeID) != volume.VolumeID || volume.MountPath == "" || !filepath.IsAbs(volume.MountPath) {
-			return "", "", fmt.Errorf("invalid volume mount")
-		}
-		hostPath := filepath.Join(volumeRoot, volume.VolumeID)
-		if err := os.MkdirAll(hostPath, 0o700); err != nil {
+		hostPath, err := prepareVolume(volumeRoot, volume)
+		if err != nil {
 			return "", "", err
 		}
 		options := []string{"rbind", "nosuid", "nodev"}

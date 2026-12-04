@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -80,6 +81,8 @@ CREATE TABLE IF NOT EXISTS kt_volumes (
     updated_at TIMESTAMPTZ NOT NULL
 );
 
+ALTER TABLE kt_volumes ADD COLUMN IF NOT EXISTS storage_id TEXT NOT NULL DEFAULT '';
+
 CREATE TABLE IF NOT EXISTS kt_webhooks (
     webhook_id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL,
@@ -89,6 +92,18 @@ CREATE TABLE IF NOT EXISTS kt_webhooks (
     created_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_kt_webhooks_tenant ON kt_webhooks(tenant_id);
+CREATE TABLE IF NOT EXISTS kt_webhook_deliveries (
+    webhook_id TEXT NOT NULL REFERENCES kt_webhooks(webhook_id) ON DELETE CASCADE,
+    event_id TEXT NOT NULL,
+    payload BYTEA NOT NULL,
+    available_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    generation BIGINT NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (webhook_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_kt_webhook_deliveries_due ON kt_webhook_deliveries(available_at);
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_kt_sandboxes_create_key
 ON kt_sandboxes ((payload_json->>'createKey')) WHERE payload_json ? 'createKey';
@@ -158,9 +173,17 @@ func NewPostgresMetadataStore(ctx context.Context, connString string) (*Postgres
 
 func (s *PostgresMetadataStore) Close() { s.snapshotLocks.Close(); s.locks.Close(); s.pool.Close() }
 
+func (s *PostgresMetadataStore) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
+
 func (s *PostgresMetadataStore) Migrate(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, schemaDDL)
-	return err
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		// Multiple API replicas can start against a new database together.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryKey("kontinue:schema-migration")); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, schemaDDL)
+		return err
+	})
 }
 
 func advisoryKey(name string) int64 {
@@ -479,7 +502,7 @@ func (s *PostgresMetadataStore) DeleteSnapshot(ctx context.Context, snapshotID s
 }
 
 func (s *PostgresMetadataStore) CreateSandbox(ctx context.Context, sbx *SandboxRecord) error {
-	return insertSandbox(ctx, s.pool, sbx)
+	return s.writeWithVolumes(ctx, sbx, insertSandbox)
 }
 
 type sandboxWriter interface {
@@ -546,7 +569,11 @@ func (s *PostgresMetadataStore) ListSandboxes(ctx context.Context) ([]SandboxRec
 }
 
 func (s *PostgresMetadataStore) SaveSandbox(ctx context.Context, sbx *SandboxRecord) error {
-	return updateSandbox(ctx, s.pool, sbx)
+	// Cleanup must also work for legacy records with dangling volume references.
+	if sbx.State == SandboxStateFailed || sbx.State == SandboxStateDeleting {
+		return updateSandbox(ctx, s.pool, sbx)
+	}
+	return s.writeWithVolumes(ctx, sbx, updateSandbox)
 }
 
 func updateSandbox(ctx context.Context, db sandboxWriter, sbx *SandboxRecord) error {
@@ -587,6 +614,9 @@ func (s *PostgresMetadataStore) CommitFork(ctx context.Context, source *SandboxR
 	fork := source.PendingFork
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		for _, child := range children {
+			if err := lockOwnedVolumes(ctx, tx, child.TenantID, child.volumeIDs()); err != nil {
+				return err
+			}
 			if err := insertSandbox(ctx, tx, child); err != nil {
 				return err
 			}
@@ -640,11 +670,12 @@ func (s *PostgresMetadataStore) CreateVolume(ctx context.Context, volume *Volume
 		volume.CreatedAt = now
 	}
 	volume.UpdatedAt = now
+	volume.StorageID = "data-" + rand.Text()
 	raw, err := json.Marshal(volume)
 	if err != nil {
 		return err
 	}
-	_, err = s.pool.Exec(ctx, `INSERT INTO kt_volumes (volume_id, tenant_id, payload_json, updated_at) VALUES ($1,$2,$3,$4)`, volume.VolumeID, volume.TenantID, raw, volume.UpdatedAt)
+	_, err = s.pool.Exec(ctx, `INSERT INTO kt_volumes (volume_id, tenant_id, payload_json, updated_at, storage_id) VALUES ($1,$2,$3,$4,$5)`, volume.VolumeID, volume.TenantID, raw, volume.UpdatedAt, volume.StorageID)
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 		return ErrVolumeExists
@@ -654,8 +685,8 @@ func (s *PostgresMetadataStore) CreateVolume(ctx context.Context, volume *Volume
 
 func (s *PostgresMetadataStore) GetVolume(ctx context.Context, volumeID string) (*VolumeRecord, error) {
 	var raw []byte
-	var owner string
-	err := s.pool.QueryRow(ctx, `SELECT tenant_id, payload_json FROM kt_volumes WHERE volume_id=$1`, volumeID).Scan(&owner, &raw)
+	var owner, storageID string
+	err := s.pool.QueryRow(ctx, `SELECT tenant_id, payload_json, storage_id FROM kt_volumes WHERE volume_id=$1`, volumeID).Scan(&owner, &raw, &storageID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -666,12 +697,12 @@ func (s *PostgresMetadataStore) GetVolume(ctx context.Context, volumeID string) 
 	if err := json.Unmarshal(raw, &volume); err != nil {
 		return nil, err
 	}
-	volume.TenantID = owner
+	volume.TenantID, volume.StorageID = owner, storageID
 	return &volume, nil
 }
 
 func (s *PostgresMetadataStore) ListVolumes(ctx context.Context) ([]VolumeRecord, error) {
-	rows, err := s.pool.Query(ctx, `SELECT tenant_id, payload_json FROM kt_volumes ORDER BY updated_at DESC`)
+	rows, err := s.pool.Query(ctx, `SELECT tenant_id, payload_json, storage_id FROM kt_volumes ORDER BY updated_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -679,26 +710,47 @@ func (s *PostgresMetadataStore) ListVolumes(ctx context.Context) ([]VolumeRecord
 	var out []VolumeRecord
 	for rows.Next() {
 		var raw []byte
-		var owner string
-		if err := rows.Scan(&owner, &raw); err != nil {
+		var owner, storageID string
+		if err := rows.Scan(&owner, &raw, &storageID); err != nil {
 			return nil, err
 		}
 		var volume VolumeRecord
 		if err := json.Unmarshal(raw, &volume); err != nil {
 			return nil, err
 		}
-		volume.TenantID = owner
+		volume.TenantID, volume.StorageID = owner, storageID
 		out = append(out, volume)
 	}
 	return out, rows.Err()
 }
 
-func (s *PostgresMetadataStore) DeleteVolume(ctx context.Context, volumeID string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM kt_volumes WHERE volume_id=$1`, volumeID)
-	if err == nil && tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return err
+func (s *PostgresMetadataStore) DeleteVolume(ctx context.Context, v *VolumeRecord) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		// Match the generation observed by the authenticated request, including for
+		// legacy volumes. A delayed delete cannot remove a newly created volume.
+		var id string
+		err := tx.QueryRow(ctx, `SELECT volume_id FROM kt_volumes
+			WHERE volume_id=$1 AND tenant_id=$2 AND storage_id=$3 FOR UPDATE`, v.VolumeID, v.TenantID, v.StorageID).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		var attached bool
+		err = tx.QueryRow(ctx, `WITH mounts AS (SELECT jsonb_build_array(jsonb_build_object('volumeId', $1::text)) AS ref)
+			SELECT EXISTS (SELECT 1 FROM kt_sandboxes, mounts WHERE state <> $2 AND (
+				payload_json->'volumes' @> ref OR payload_json->'pendingFork'->'children' @> jsonb_build_array(jsonb_build_object('volumes', ref))
+			))`, id, string(SandboxStateTerminated)).Scan(&attached)
+		if err != nil {
+			return err
+		}
+		if attached {
+			return ErrTransitionLocked
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM kt_volumes WHERE volume_id=$1`, id)
+		return err
+	})
 }
 
 func (s *PostgresMetadataStore) CreateWebhook(ctx context.Context, webhook *WebhookRecord) error {

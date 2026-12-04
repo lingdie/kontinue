@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -45,7 +46,10 @@ func TestWebhookDeliverySignsMatchingLifecycleEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := NewServer(ServerConfig{Meta: meta, Catalog: store.NewMemoryRuntimeCatalog()})
-	s.emitWebhookEvent(context.Background(), localTenant, "sandbox.created", map[string]string{"sandboxId": "sbx-test"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.StartBackgroundWorkers(ctx, time.Hour)
+	s.emitWebhookEvent(ctx, localTenant, "sandbox.created", map[string]string{"sandboxId": "sbx-test"})
 
 	select {
 	case received := <-deliveries:
@@ -100,5 +104,77 @@ func TestWebhookHTTPAPIOnlyReturnsSecretOnCreate(t *testing.T) {
 	}
 	if fetched.Secret != "" {
 		t.Fatalf("get response leaked secret %q", fetched.Secret)
+	}
+}
+
+func TestForkPayloadProjectsCredentialsOnlyForCaller(t *testing.T) {
+	child := &store.SandboxRecord{SandboxID: "child", AccessToken: "test-issued", BootstrapToken: "test-bootstrap"}
+	for _, partial := range []bool{false, true} {
+		results := []forkChildResult{{ChildID: child.SandboxID, Sandbox: child}}
+		wantStatus := http.StatusCreated
+		if partial {
+			results = append(results, forkChildResult{ChildID: "failed", Err: errors.New("internal diagnostic")})
+			wantStatus = http.StatusMultiStatus
+		}
+		status, event := forkResponse(results, publicSandbox)
+		if status != wantStatus {
+			t.Fatalf("partial=%v: status %d", partial, status)
+		}
+		body, err := json.Marshal(event)
+		if err != nil || !bytes.Contains(body, []byte(`"sandboxId":"child"`)) {
+			t.Fatalf("unexpected fork event %s, error %v", body, err)
+		}
+		for _, private := range []string{"accessToken", "test-issued", "test-bootstrap", "internal diagnostic"} {
+			if bytes.Contains(body, []byte(private)) {
+				t.Fatalf("partial=%v: fork event disclosed %s", partial, private)
+			}
+		}
+		_, response := forkResponse(results, issueSandbox)
+		body, err = json.Marshal(response)
+		if err != nil || !bytes.Contains(body, []byte(`"accessToken":"test-issued"`)) || bytes.Contains(body, []byte("internal diagnostic")) {
+			t.Fatalf("unexpected fork response %s, error %v", body, err)
+		}
+	}
+}
+
+type observedWebhookStore struct {
+	store.MetadataStore
+	settled chan time.Duration
+}
+
+func (m observedWebhookStore) SettleWebhookDelivery(ctx context.Context, d *store.WebhookDelivery, delay time.Duration) error {
+	err := m.MetadataStore.SettleWebhookDelivery(ctx, d, delay)
+	m.settled <- delay
+	return err
+}
+
+func TestWebhookRetriesStopAfterThreeUnsuccessfulDeliveries(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/events" {
+			t.Error("delivery followed receiver redirect")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Redirect(w, r, "/moved", http.StatusTemporaryRedirect)
+	}))
+	defer receiver.Close()
+	m := observedWebhookStore{MetadataStore: store.NewMemoryMetadataStore(), settled: make(chan time.Duration, 3)}
+	if err := m.CreateWebhook(ctx, &store.WebhookRecord{TenantID: localTenant, WebhookID: "redirect", URL: receiver.URL + "/events", Events: []string{"*"}}); err != nil {
+		t.Fatal(err)
+	}
+	s := NewServer(ServerConfig{Meta: m, Catalog: store.NewMemoryRuntimeCatalog()})
+	s.emitWebhookEvent(ctx, localTenant, "volume.created", map[string]string{"volumeId": "example"})
+	go s.runWebhookWorker(ctx)
+	for _, want := range []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 0} {
+		select {
+		case got := <-m.settled:
+			if got != want {
+				t.Fatalf("retry delay %v, want %v", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("worker did not settle attempt")
+		}
 	}
 }

@@ -66,6 +66,8 @@ spec:
             - name: l2-nvme
               mountPath: /var/lib/kontinue-arena
               mountPropagation: Bidirectional
+            - name: sandbox-volumes
+              mountPath: /var/lib/kontinue-volumes
             - name: kubelet-checkpoints
               mountPath: /var/lib/kubelet/checkpoints
             - name: host-bin
@@ -90,6 +92,10 @@ spec:
         - name: l2-nvme
           hostPath:
             path: /var/lib/kontinue-arena
+            type: DirectoryOrCreate
+        - name: sandbox-volumes
+          hostPath:
+            path: /var/lib/kontinue-volumes
             type: DirectoryOrCreate
         - name: kubelet-checkpoints
           hostPath:
