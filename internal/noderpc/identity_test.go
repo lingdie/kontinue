@@ -103,6 +103,9 @@ type fixtureRPC struct {
 func (fixtureRPC) ResyncIdleCarriers(context.Context, *protocol.ResyncIdleCarriersRequest) (*protocol.ResyncIdleCarriersResponse, error) {
 	return &protocol.ResyncIdleCarriersResponse{Synced: true}, nil
 }
+func (fixtureRPC) ActivateSlot(context.Context, *protocol.ActivateSlotRequest) (*protocol.ActivateSlotResponse, error) {
+	return &protocol.ActivateSlotResponse{}, nil
+}
 func (fixtureRPC) ExecuteCheckpoint(context.Context, *protocol.ExecuteCheckpointRequest) (*protocol.ExecuteCheckpointResponse, error) {
 	return &protocol.ExecuteCheckpointResponse{}, nil
 }
@@ -158,6 +161,9 @@ func TestMutualTLSAndNodeRPCRoles(t *testing.T) {
 			peerRPC := protocol.NewNodeArenaP2PClient(conn)
 			if _, err := control.ResyncIdleCarriers(ctx, &protocol.ResyncIdleCarriersRequest{}); status.Code(err) != tc.control {
 				t.Fatalf("control: %v", err)
+			}
+			if _, err := control.ActivateSlot(ctx, &protocol.ActivateSlotRequest{EgressTenant: "tenant"}); status.Code(err) != tc.control {
+				t.Fatalf("protected activation: %v", err)
 			}
 			if _, err := control.ExecuteCheckpoint(ctx, &protocol.ExecuteCheckpointRequest{}); status.Code(err) != tc.checkpoint {
 				t.Fatalf("checkpoint: %v", err)

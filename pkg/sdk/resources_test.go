@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/kontinue-sh/kontinue/pkg/protocol"
 )
 
 func TestE2BResourceSDKUsesSandboxGatewayCredentials(t *testing.T) {
@@ -78,5 +80,42 @@ func TestE2BResourceSDKUsesSandboxGatewayCredentials(t *testing.T) {
 	}
 	if string(content) != "hello" {
 		t.Fatalf("read bytes = %q", content)
+	}
+}
+
+func TestSandboxCreateAndForkSendEgressPolicy(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			EgressPolicy *protocol.EgressPolicy `json:"egressPolicy"`
+			Children     []ForkChildOptions     `json:"children"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/sandboxes":
+			if payload.EgressPolicy == nil {
+				t.Error("missing create policy")
+			}
+			_, _ = io.WriteString(w, `{"sandboxId":"created","egressPolicy":{"allow":[]}}`)
+		case "/v1/sandboxes/source/fork":
+			if len(payload.Children) != 1 || payload.Children[0].EgressPolicy == nil {
+				t.Error("missing fork policy")
+			}
+			_, _ = io.WriteString(w, `[]`)
+		default:
+			t.Errorf("unexpected endpoint %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	client := NewClient(server.URL, "tenant")
+	policy := &protocol.EgressPolicy{Allow: []protocol.EgressRule{}}
+	box, err := client.Sandboxes().Create(t.Context(), "template", SandboxCreateOptions{EgressPolicy: policy})
+	if err != nil || box.EgressPolicy == nil {
+		t.Fatalf("create lost the policy: %v", err)
+	}
+	if _, err := client.Fork(t.Context(), "source", ForkRequest{Children: []ForkChildOptions{{EgressPolicy: policy}}}); err != nil {
+		t.Fatal(err)
 	}
 }

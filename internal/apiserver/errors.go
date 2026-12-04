@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/kontinue-sh/kontinue/internal/store"
+	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -42,6 +43,14 @@ var (
 	lifecycleInternalError   = lifecycleProblem{http.StatusInternalServerError, publicError{"internal_error", "the lifecycle request could not be completed"}}
 )
 
+func writeSandboxDecodeError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, protocol.ErrInvalidEgressPolicy) {
+		writeLifecycleError(w, r, err)
+		return
+	}
+	writeProblem(w, r, invalidJSON, err)
+}
+
 func writeLifecycleError(w http.ResponseWriter, r *http.Request, err error) {
 	writeProblem(w, r, lifecycleErrorProblem(err), err)
 }
@@ -57,6 +66,8 @@ func lifecycleErrorProblem(err error) lifecycleProblem {
 		return resourceNotFound
 	case errors.Is(err, errNoFilesystemLayer):
 		return lifecycleProblem{http.StatusConflict, publicError{"filesystem_layer_unavailable", "the snapshot has no filesystem layer for this worker"}}
+	case errors.Is(err, protocol.ErrInvalidEgressPolicy):
+		return lifecycleProblem{http.StatusBadRequest, publicError{"invalid_egress_policy", "invalid or oversized sandbox egress policy"}}
 	case errors.Is(err, errInvalidVolumeMount):
 		return invalidVolume
 	case errors.Is(err, errFileKeysUnavailable):

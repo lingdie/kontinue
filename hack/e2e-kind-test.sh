@@ -17,13 +17,27 @@ api_curl() { curl -H "Authorization: Bearer ${KONTINUE_TENANT_TOKEN}" "$@"; }
 
 TEST_DIR="$(mktemp -d)"
 declare -a TEST_SANDBOXES=()
+TPL_ID=""
+SNAP_ID=""
+remove_fixture() {
+  local path="$1" code
+  code="$(api_curl -sS --max-time 30 --retry 3 --retry-connrefused -o /dev/null -w '%{http_code}' -X DELETE "${API_URL}/v1/${path}")" || return 1
+  case "$code" in
+    204|404) return 0 ;;
+    *) echo "Cleanup failed for ${path} (HTTP ${code})" >&2; return 1 ;;
+  esac
+}
 cleanup() {
+  local status=$?
   for sandbox_id in "${TEST_SANDBOXES[@]:-}"; do
     if [[ -n "$sandbox_id" ]]; then
-      api_curl -fsS -X DELETE "${API_URL}/v1/sandboxes/$sandbox_id" >/dev/null
+      remove_fixture "sandboxes/$sandbox_id" || status=1
     fi
   done
+  if [[ -n "$TPL_ID" ]]; then remove_fixture "templates/$TPL_ID" || status=1; fi
+  if [[ -n "$SNAP_ID" ]]; then remove_fixture "snapshots/$SNAP_ID" || status=1; fi
   rm -rf "$TEST_DIR"
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -53,7 +67,6 @@ TPL_JSON="$(api_curl -fsS -X POST "${API_URL}/v1/templates" \
 }
 JSON
 )"
-echo "  Template Response: ${TPL_JSON}"
 TPL_ID="$(echo "${TPL_JSON}" | python3 -c 'import sys,json; print(json.load(sys.stdin)["templateId"])')"
 SNAP_ID="$(echo "${TPL_JSON}" | python3 -c 'import sys,json; print(json.load(sys.stdin)["goldenSnapshotId"])')"
 echo "  -> Golden Template Ready: templateId=${TPL_ID}, goldenSnapshotId=${SNAP_ID}"

@@ -200,7 +200,7 @@ func (s *Service) reconcile(ctx context.Context, st *activeSlotState) error {
 		result := st.Activation
 		if result == nil {
 			// Older journals recorded identity, but not the reply diagnostics.
-			result = &protocol.HydrateSlotResponse{SandboxID: st.SandboxID, ExecutionID: st.ExecutionID, ContainerID: st.ContainerID, PodIP: st.KtdEndpoint}
+			result = &protocol.ActivateSlotResponse{SandboxID: st.SandboxID, ExecutionID: st.ExecutionID, ContainerID: st.ContainerID, PodIP: st.KtdEndpoint}
 		}
 		if err := s.commitActivation(st, result); err != nil {
 			return err

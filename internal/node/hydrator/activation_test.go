@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/config"
+	"github.com/kontinue-sh/kontinue/internal/egress"
 	"github.com/kontinue-sh/kontinue/internal/store"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"google.golang.org/grpc"
@@ -55,6 +57,34 @@ func (d *activationDriver) SwapAndStartSandboxContainer(_ context.Context, o Swa
 	return o.ContainerID, d.endpoint, nil
 }
 
+func TestProtectedActivationRequiresVerifiedWorkerAndDistinctOwner(t *testing.T) {
+	ctx := t.Context()
+	s := NewService(ServiceConfig{ScratchDir: t.TempDir(), Driver: &activationDriver{}, Carriers: activationCarrier{}})
+	req := &protocol.ActivateSlotRequest{SandboxID: "box", ExecutionID: 1, Slot: protocol.CarrierSlot{SlotID: "slot"}}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.activeSlots["slot"] = &activeSlotState{ownership: ownership{RequestHash: fmt.Sprintf("%x", sha256.Sum256(raw))}}
+	req.RequireEgressPolicy = true
+	if _, err := s.ActivateSlot(ctx, req); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("missing tenant: %v", err)
+	}
+	req.EgressTenant = "owner"
+	if _, err := s.ActivateSlot(ctx, req); status.Code(err) != codes.Unavailable {
+		t.Fatalf("unconfigured worker: %v", err)
+	}
+	req.RequireEgressPolicy = false
+	req.EgressPolicy = &protocol.EgressPolicy{Allow: []protocol.EgressRule{}}
+	if _, err := s.ActivateSlot(ctx, req); status.Code(err) != codes.Unavailable {
+		t.Fatalf("explicit sandbox policy requires enforcement: %v", err)
+	}
+	s.cfg.Driver = &GVisorSandboxDriver{cfg: GVisorDriverConfig{EgressPolicy: &config.ProjectedFile[egress.Profiles]{}}}
+	if _, err := s.ActivateSlot(ctx, req); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("protected replay adopted a legacy execution: %v", err)
+	}
+}
+
 func TestReplayActivationAfterLostReplyAndDaemonReplacement(t *testing.T) {
 	ctx := context.Background()
 	var inits atomic.Int32
@@ -77,8 +107,8 @@ func TestReplayActivationAfterLostReplyAndDaemonReplacement(t *testing.T) {
 	d := &activationDriver{endpoint: strings.TrimPrefix(guest.URL, "http://")}
 	cfg := ServiceConfig{NodeID: "node", ScratchDir: scratch, Driver: d, Routes: catalog}
 	s := NewService(cfg)
-	req := &protocol.HydrateSlotRequest{Slot: protocol.CarrierSlot{SlotID: "slot", NodeID: "node"}, SandboxID: "box", ExecutionID: 2, LifecycleID: "life", AccessToken: "secret", BaseImage: "image", DeferRoutePublication: true}
-	first, err := s.HydrateSlot(ctx, req)
+	req := &protocol.ActivateSlotRequest{Slot: protocol.CarrierSlot{SlotID: "slot", NodeID: "node"}, SandboxID: "box", ExecutionID: 2, LifecycleID: "life", AccessToken: "secret", BaseImage: "image", DeferRoutePublication: true}
+	first, err := s.ActivateSlot(ctx, req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,19 +119,19 @@ func TestReplayActivationAfterLostReplyAndDaemonReplacement(t *testing.T) {
 	if err := s.Recover(ctx); err != nil {
 		t.Fatal(err)
 	}
-	second, err := s.HydrateSlot(ctx, req)
+	second, err := s.ActivateSlot(ctx, req)
 	if err != nil || !reflect.DeepEqual(first, second) || inits.Load() != 1 || d.starts.Load() != 1 {
 		t.Fatalf("replay %v, %v; starts=%d inits=%d", second, err, d.starts.Load(), inits.Load())
 	}
 	conflict := *req
 	conflict.BaseImage = "other"
-	if _, err := s.HydrateSlot(ctx, &conflict); status.Code(err) != codes.FailedPrecondition {
+	if _, err := s.ActivateSlot(ctx, &conflict); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("conflicting arguments: %v", err)
 	}
 	if _, err := s.ReleaseSlot(ctx, &protocol.ReleaseSlotRequest{SlotID: "slot", SandboxID: "box", ExecutionID: 2, LifecycleID: "life"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.HydrateSlot(ctx, req); status.Code(err) != codes.FailedPrecondition || d.starts.Load() != 1 {
+	if _, err := s.ActivateSlot(ctx, req); status.Code(err) != codes.FailedPrecondition || d.starts.Load() != 1 {
 		t.Fatalf("delayed hydrate after release: %v", err)
 	}
 }
@@ -145,14 +175,14 @@ func TestRecoverInterruptedActivation(t *testing.T) {
 				t.Fatal(err)
 			}
 			slot := protocol.CarrierSlot{SlotID: "slot", NodeID: "node", PodNamespace: "ns", PodName: "carrier", PodSandboxID: "cri-id", PodUID: "uid", PodIP: ip, NetNSPath: "/proc/123/ns/net", NetworkReadyOnly: true}
-			req := &protocol.HydrateSlotRequest{Slot: slot, SandboxID: "box", ExecutionID: 2, LifecycleID: "life", DeferRoutePublication: true}
+			req := &protocol.ActivateSlotRequest{Slot: slot, SandboxID: "box", ExecutionID: 2, LifecycleID: "life", DeferRoutePublication: true}
 			actualCarrier := slot
 			actualCarrier.PodUID = tc.carrierUID
 			driver := &activationDriver{endpoint: endpoint}
 			catalog := store.NewMemoryRuntimeCatalog()
 			s := NewService(ServiceConfig{NodeID: "node", ScratchDir: t.TempDir(), Driver: driver, Carriers: activationCarrier{slot: actualCarrier}, Routes: catalog})
 			copiedBytes := int64(1024)
-			staged := &protocol.HydrateSlotResponse{SandboxID: req.SandboxID, ExecutionID: req.ExecutionID, ContainerID: "kt-original", PodIP: endpoint, ArenaTier: "L2", RestoreMode: protocol.RestoreModeMemory, RestoreViewCopiedBytes: &copiedBytes}
+			staged := &protocol.ActivateSlotResponse{SandboxID: req.SandboxID, ExecutionID: req.ExecutionID, ContainerID: "kt-original", PodIP: endpoint, ArenaTier: "L2", RestoreMode: protocol.RestoreModeMemory, RestoreViewCopiedBytes: &copiedBytes}
 			raw, err := json.Marshal(req)
 			if err != nil {
 				t.Fatal(err)
@@ -171,7 +201,7 @@ func TestRecoverInterruptedActivation(t *testing.T) {
 			} else if err := s.Recover(ctx); err != nil {
 				t.Fatal(err)
 			}
-			result, err := s.HydrateSlot(ctx, req)
+			result, err := s.ActivateSlot(ctx, req)
 			claims, loadErr := s.journal.load("node")
 			if loadErr != nil || len(claims) != 1 {
 				t.Fatalf("read recovered claim: %v %v", claims, loadErr)

@@ -15,6 +15,7 @@ import (
 )
 
 type PlacementRequest struct {
+	RequireEgressPolicy         bool
 	LifecycleID                 string
 	Tier                        string
 	SnapshotID                  string
@@ -95,6 +96,9 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 	byNode := make(map[string]scoredNode, len(nodes))
 	var candidates, fallback []scoredNode
 	for _, n := range nodes {
+		if req.RequireEgressPolicy && !n.CarrierEgress {
+			continue
+		}
 		mode := protocol.RestoreModeMemory
 		if req.SnapshotID == "" {
 			mode = protocol.RestoreModeCold
@@ -143,7 +147,7 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 	decision := func(reservation *store.SlotReservation) (*PlacementDecision, error) {
 		cand, ok := byNode[reservation.Slot.NodeID]
 		if !ok {
-			return nil, fmt.Errorf("reserved slot %s is on an unavailable or incompatible worker", reservation.Slot.SlotID)
+			return nil, fmt.Errorf("%w: reserved slot %s is on an unavailable or incompatible worker", store.ErrNoIdleCarrierSlot, reservation.Slot.SlotID)
 		}
 		if cand.mode == protocol.RestoreModeFilesystemOnly {
 			if err := checkLayer(); err != nil {
@@ -170,7 +174,7 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		if pending != "" {
 			cand, ok := byNode[pending]
 			if !ok {
-				return nil, fmt.Errorf("pending Carrier node %s is unavailable or incompatible", pending)
+				return nil, fmt.Errorf("%w: pending Carrier node %s is unavailable or incompatible", store.ErrNoIdleCarrierSlot, pending)
 			}
 			if cand.mode == protocol.RestoreModeFilesystemOnly {
 				if err := checkLayer(); err != nil {

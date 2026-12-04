@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
 	"net"
@@ -9,10 +10,12 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/kontinue-sh/kontinue/internal/config"
+	"github.com/kontinue-sh/kontinue/internal/egress"
 	"github.com/kontinue-sh/kontinue/internal/health"
 	"github.com/kontinue-sh/kontinue/internal/node/arena"
 	"github.com/kontinue-sh/kontinue/internal/node/hydrator"
@@ -41,6 +44,7 @@ func main() {
 		l1Dir         = flag.String("l1-tmpfs-dir", "/run/kontinue-arena/l1-tmpfs", "L1 tmpfs directory for pinned golden templates")
 		l2Dir         = flag.String("l2-cas-dir", "/var/lib/kontinue-arena/cas", "L2 NVMe CAS chunk directory")
 		viewsDir      = flag.String("views-dir", "/var/lib/kontinue-arena/views", "Restore views & ArenaFS mount root")
+		egressFile    = flag.String("egress-policy-file", os.Getenv("KONTINUE_EGRESS_POLICY_FILE"), "Operator outbound network policy for new Carrier executions")
 		volumeRoot    = flag.String("volume-root-dir", "/var/lib/kontinue-volumes", "Persistent volume root shared by sandbox executions")
 		arenaHelper   = flag.String("arena-helper", "/usr/local/bin/kontinue-arena-helper", "Path to Rust kontinue-arena-helper binary")
 		runscWrapper  = flag.String("runsc-bin", "/usr/local/bin/kontinue-runsc", "Path to Rust kontinue-runsc wrapper")
@@ -120,10 +124,21 @@ func main() {
 	}
 	defer criConn.Close()
 
+	var policy *config.ProjectedFile[egress.Profiles]
+	if *egressFile != "" {
+		if mode := os.Getenv("KONTINUE_GVISOR_NETWORK"); mode != "" && mode != "host" {
+			log.Fatal("Carrier egress policy requires gVisor host networking inside the Pod namespace")
+		}
+		policy, err = config.OpenProjectedFile(*egressFile, egress.Parse)
+		if err != nil {
+			log.Fatalf("load Carrier egress policy: %v", err)
+		}
+	}
 	fp := probe.DetectNodeFingerprint(*runscWrapper)
 	criRT := runtimeapi.NewRuntimeServiceClient(criConn)
 	driver := hydrator.NewGVisorSandboxDriver(hydrator.GVisorDriverConfig{
 		RunscWrapperBin: *runscWrapper,
+		EgressPolicy:    policy,
 		RunscStateRoot:  "/run/kontinue/runsc",
 		BundlesDir:      "/var/lib/kontinue-arena/bundles",
 		BaseRootfsCache: "/var/lib/kontinue-arena/base-rootfs",
@@ -167,7 +182,18 @@ func main() {
 	protocol.RegisterNodeArenaP2PServer(grpcSrv, p2p.NewServer(arenaMgr))
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /readyz", health.Readiness(catalog.Ping))
+	checks := []func(context.Context) error{catalog.Ping}
+	var runtimeProbe carrierEgressProbe
+	if policy != nil {
+		checks = append(checks, func(context.Context) error {
+			if !runtimeProbe.ready.Load() {
+				return errors.New("Carrier egress runtime unavailable")
+			}
+			_, err := policy.Get()
+			return err
+		})
+	}
+	mux.HandleFunc("GET /readyz", health.Readiness(checks...))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
@@ -188,7 +214,13 @@ func main() {
 			}
 			memoryProbeFailed = err != nil
 			l1, l2 := arenaMgr.Inventory()
+			carrierEgress := false
+			if policy != nil && runtimeProbe.available(ctx) {
+				_, err := policy.Get()
+				carrierEgress = err == nil
+			}
 			_ = catalog.UpsertNodeHeartbeat(ctx, protocol.NodeHeartbeat{
+				CarrierEgress:     carrierEgress,
 				NodeID:            *nodeID,
 				NodeIP:            *nodeIP,
 				GRPCAddr:          advertiseGRPC,
@@ -225,4 +257,32 @@ func main() {
 	<-ctx.Done()
 	grpcSrv.GracefulStop()
 	_ = httpSrv.Close()
+}
+
+// The heartbeat is the sole writer. HTTP readiness reads the last result.
+type carrierEgressProbe struct {
+	ready atomic.Bool
+	next  time.Time
+}
+
+func (p *carrierEgressProbe) available(ctx context.Context) bool {
+	if time.Now().Before(p.next) {
+		return p.ready.Load()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	err := egress.CheckRuntime(probeCtx)
+	previous := p.ready.Swap(err == nil)
+	if err != nil {
+		if previous || p.next.IsZero() {
+			log.Printf("Carrier egress runtime unavailable: %v", err)
+		}
+		p.next = time.Now().Add(5 * time.Second)
+		return false
+	}
+	if !previous && !p.next.IsZero() {
+		log.Print("Carrier egress runtime recovered")
+	}
+	p.next = time.Now().Add(time.Minute)
+	return true
 }

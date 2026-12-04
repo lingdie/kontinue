@@ -239,7 +239,7 @@ perspectives:
         - to: Kontinue Node Daemon
           label: Hydrate slot
           description: |
-            The API sends HydrateSlot with the slot, snapshot, execution fence, access token, and environment variables.
+            The API sends ActivateSlot with the slot, snapshot, execution fence, access token, and environment variables.
             ##### internal/apiserver/activation.go:137
         - to: Arena Manager
           label: Prepare memory view

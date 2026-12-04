@@ -34,6 +34,7 @@ func (e *APIError) Error() string {
 }
 
 type Sandbox struct {
+	EgressPolicy       *protocol.EgressPolicy `json:"egressPolicy,omitempty"`
 	RestoreMode        string                 `json:"restoreMode,omitempty"`
 	SandboxID          string                 `json:"sandboxId"`
 	TemplateID         string                 `json:"templateId,omitempty"`
@@ -84,10 +85,11 @@ type Volume struct {
 }
 
 type Snapshot struct {
-	SnapshotID string `json:"snapshotId"`
-	Kind       string `json:"kind"`
-	BaseImage  string `json:"baseImage"`
-	Superseded bool   `json:"superseded"`
+	EgressPolicy *protocol.EgressPolicy `json:"egressPolicy,omitempty"`
+	SnapshotID   string                 `json:"snapshotId"`
+	Kind         string                 `json:"kind"`
+	BaseImage    string                 `json:"baseImage"`
+	Superseded   bool                   `json:"superseded"`
 }
 
 type SignedFileURL struct {
@@ -115,6 +117,7 @@ type DashboardSummary struct {
 }
 
 type ForkChildOptions struct {
+	EgressPolicy       *protocol.EgressPolicy `json:"egressPolicy,omitempty"`
 	SandboxID          string                 `json:"sandboxId,omitempty"`
 	EnvVars            map[string]string      `json:"envVars,omitempty"`
 	Metadata           map[string]string      `json:"metadata,omitempty"`

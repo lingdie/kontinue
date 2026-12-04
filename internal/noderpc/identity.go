@@ -181,7 +181,7 @@ func (id *Identity) authorize(ctx context.Context, method string) error {
 	const nodeService = "/kontinue.node.v1.NodeControlService/"
 	const peerService = "/kontinue.p2p.v1.NodeArenaP2PService/"
 	switch method {
-	case nodeService + "HydrateSlot", nodeService + "ReleaseSlot", nodeService + "PrewarmTemplate", nodeService + "PrepareCheckpoint", nodeService + "GetLatestSnapshotResult", nodeService + "ResyncIdleCarriers":
+	case nodeService + "ActivateSlot", nodeService + "ReleaseSlot", nodeService + "PrewarmTemplate", nodeService + "PrepareCheckpoint", nodeService + "GetLatestSnapshotResult", nodeService + "ResyncIdleCarriers":
 		if uri == identityURI(API, "") {
 			return nil
 		}

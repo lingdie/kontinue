@@ -34,22 +34,23 @@ import (
 )
 
 type ServerConfig struct {
-	MaxForkChildren  int
-	ForkParallelism  int
-	NodeRPC          *noderpc.Identity
-	TraceCredentials telemetry.OperatorCredentials
-	TenantKeys       TenantKeys
-	TenantKeyFile    *config.ProjectedFile[TenantKeys]
-	FileURLSecret    string
-	FileURLKeyFile   *config.ProjectedFile[config.SecretList]
-	Meta             store.MetadataStore
-	Catalog          store.RuntimeCatalog
-	Placement        *PlacementEngine
-	Replenisher      *CarrierPoolReplenisher
-	Kubelet          KubeletCheckpointer
-	Recorder         *telemetry.FlightRecorder
-	SandboxDom       string
-	ReuseSlots       bool
+	RequireEgressPolicy bool
+	MaxForkChildren     int
+	ForkParallelism     int
+	NodeRPC             *noderpc.Identity
+	TraceCredentials    telemetry.OperatorCredentials
+	TenantKeys          TenantKeys
+	TenantKeyFile       *config.ProjectedFile[TenantKeys]
+	FileURLSecret       string
+	FileURLKeyFile      *config.ProjectedFile[config.SecretList]
+	Meta                store.MetadataStore
+	Catalog             store.RuntimeCatalog
+	Placement           *PlacementEngine
+	Replenisher         *CarrierPoolReplenisher
+	Kubelet             KubeletCheckpointer
+	Recorder            *telemetry.FlightRecorder
+	SandboxDom          string
+	ReuseSlots          bool
 	// CAS enables physical orphan chunk / artifact deletion during snapshot GC sweeps.
 	CAS interface {
 		GetManifest(ctx context.Context, snapshotID string) (*protocol.SnapshotManifest, error)
@@ -166,6 +167,7 @@ type TemplateTagRequest struct {
 }
 
 type CreateSandboxRequest struct {
+	EgressPolicy                *protocol.EgressPolicy `json:"egressPolicy,omitempty"`
 	RequestKey                  string                 `json:"-"`
 	SandboxID                   string                 `json:"sandboxId,omitempty"`
 	TemplateID                  string                 `json:"templateId,omitempty"`
@@ -545,8 +547,10 @@ func (s *Server) handleSandboxes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req CreateSandboxRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req); err != nil {
-		writeProblem(w, r, invalidJSON, err)
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 2<<20))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		writeSandboxDecodeError(w, r, err)
 		return
 	}
 	req.RequestKey = r.Header.Get(protocol.HeaderIdempotencyKey)
@@ -690,8 +694,10 @@ func (s *Server) handleSandboxActions(w http.ResponseWriter, r *http.Request) {
 	case "fork":
 		var fReq ForkSandboxRequest
 		if r.Body != nil && r.ContentLength != 0 {
-			if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&fReq); err != nil {
-				writeProblem(w, r, invalidJSON, err)
+			decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&fReq); err != nil {
+				writeSandboxDecodeError(w, r, err)
 				return
 			}
 		}
@@ -820,28 +826,42 @@ func (s *Server) CreateSandbox(ctx context.Context, req CreateSandboxRequest) (_
 		return nil, err
 	}
 
+	sbx, err := s.createSandboxRecord(ctx, req, createKey, requestHash)
+	if err != nil {
+		return nil, err
+	}
+	return s.advanceActivation(ctx, sbx, lock)
+}
+
+func (s *Server) createSandboxRecord(ctx context.Context, req CreateSandboxRequest, createKey, requestHash string) (*store.SandboxRecord, error) {
+	// GC holds the exclusive lock from its final reachability check through
+	// object deletion. Pin the chosen snapshot before releasing our shared lock.
+	if req.SnapshotID != "" || req.TemplateID != "" {
+		release, err := s.cfg.Meta.LockSnapshotSet(ctx, false)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
+
 	var snap *store.SnapshotRecord
+	var err error
 	baseImage := req.BaseImage
 	tier := req.Tier
 	if req.SnapshotID != "" {
 		snap, err = s.cfg.Meta.GetSnapshot(ctx, req.SnapshotID)
 		if err != nil {
-			retErr = err
 			return nil, err
 		}
 		if snap.Superseded || !s.snapshotVisible(ctx, snap) {
 			return nil, store.ErrNotFound
 		}
 		baseImage = snap.BaseImage
-		if req.TemplateID == "" {
-			req.TemplateID = snap.TemplateID
-		}
 	}
 	if req.TemplateID != "" {
 		tpl, err := s.template(ctx, req.TemplateID)
 		if err != nil {
-			retErr = fmt.Errorf("load template %s: %w", req.TemplateID, err)
-			return nil, retErr
+			return nil, fmt.Errorf("load template %s: %w", req.TemplateID, err)
 		}
 		if tpl.Phase != "Ready" || tpl.GoldenSnapshotID == "" {
 			return nil, store.ErrTransitionLocked
@@ -855,11 +875,28 @@ func (s *Server) CreateSandbox(ctx context.Context, req CreateSandboxRequest) (_
 		if snap == nil && tpl.GoldenSnapshotID != "" {
 			snap, err = s.cfg.Meta.GetSnapshot(ctx, tpl.GoldenSnapshotID)
 			if err != nil {
-				retErr = err
 				return nil, err
 			}
 			if snap.TemplateID != tpl.TemplateID || !s.snapshotVisible(ctx, snap) {
 				return nil, store.ErrNotFound
+			}
+		}
+	} else if snap != nil {
+		req.TemplateID = snap.TemplateID
+		if tier == "" {
+			tier = snap.CarrierTier
+		}
+		// Older snapshots stored their template ID but not the Carrier tier.
+		// Use the original template when it still exists under the same owner.
+		if tier == "" && snap.TemplateID != "" {
+			tpl, err := s.template(ctx, snap.TemplateID)
+			switch {
+			case err == nil:
+				if !tpl.CreatedAt.After(snap.CreatedAt) {
+					tier = tpl.Tier
+				}
+			case !errors.Is(err, store.ErrNotFound) && !errors.Is(err, errOtherTenant):
+				return nil, err
 			}
 		}
 	}
@@ -872,22 +909,44 @@ func (s *Server) CreateSandbox(ctx context.Context, req CreateSandboxRequest) (_
 		}
 	}
 
+	var inherited *protocol.EgressPolicy
 	var snapID, bootTok string
 	if snap != nil {
+		inherited = snap.EgressPolicy
 		snapID = snap.SnapshotID
 		bootTok = snap.BootstrapToken
 	}
 	if bootTok == "" {
 		bootTok = "boot-" + randHex(12)
 	}
-	sbx := &store.SandboxRecord{CreateKey: createKey, CreateRequestHash: requestHash, TenantID: tenantID(ctx), SandboxID: req.SandboxID, TemplateID: req.TemplateID, BaseImage: baseImage, Tier: tier,
-		State: store.SandboxStateCreating, ExecutionID: 1, LifecycleID: "life-" + randHex(6), ActiveSnapshotID: snapID,
+	policy, err := protocol.RestrictEgress(inherited, req.EgressPolicy)
+	if err != nil {
+		return nil, err
+	}
+	sbx := &store.SandboxRecord{EgressPolicy: policy, CreateKey: createKey, CreateRequestHash: requestHash, TenantID: tenantID(ctx), SandboxID: req.SandboxID, TemplateID: req.TemplateID, BaseImage: baseImage, Tier: tier,
+		State: store.SandboxStateCreating, ExecutionID: initialExecutionID(snap), LifecycleID: "life-" + randHex(6), ActiveSnapshotID: snapID,
 		AccessToken: "kt_live_" + randHex(16), BootstrapToken: bootTok, EnvVars: req.EnvVars, IdleTimeoutSeconds: req.IdleTimeoutSeconds,
 		CPUMillis: req.CPUMillis, MemoryBytes: req.MemoryBytes, AllowFilesystemOnlyFallback: req.AllowFilesystemOnlyFallback, Metadata: req.Metadata, Volumes: req.Volumes}
 	if err := s.cfg.Meta.CreateSandbox(ctx, sbx); err != nil {
 		return nil, err
 	}
-	return s.advanceActivation(ctx, sbx, lock)
+	return sbx, nil
+}
+
+// A memory restore brings the guest's execution fence back with its processes.
+// Template builders always checkpoint at generation one. Older sandbox
+// checkpoints did not record their generation, and the source may be gone.
+func initialExecutionID(snap *store.SnapshotRecord) int64 {
+	if snap == nil || snap.Kind == protocol.SnapshotKindGoldenTemplate {
+		return 1
+	}
+	if snap.SourceExecutionID > 0 {
+		return snap.SourceExecutionID
+	}
+	// Legacy generations counted individual completed lifecycle transitions
+	// from one. Reserve a disjoint, JSON-exact starting point for their clones.
+	const legacyRestoreGeneration = 1 << 48
+	return legacyRestoreGeneration
 }
 
 func (s *Server) UpdateSandboxTimeout(ctx context.Context, sandboxID string, idleTimeoutSeconds int64) (*store.SandboxRecord, error) {
@@ -1134,7 +1193,7 @@ func (s *Server) captureSandbox(ctx context.Context, sbx *store.SandboxRecord, r
 			}
 		}
 		prep.PodIP = route.PodIP
-		return s.publishCheckpoint(ctx, prep, c, route.NodeID, route.NodeIP, route.NodeGRPCAddr, route.NodeGRPCAddr, mode)
+		return s.publishCheckpoint(ctx, prep, c, route.NodeID, route.NodeIP, route.NodeGRPCAddr, route.NodeGRPCAddr, mode, checkpointDefaults{tier: sbx.Tier, egressPolicy: sbx.EgressPolicy})
 	})
 }
 
@@ -1162,7 +1221,12 @@ func (s *Server) withSnapshotClaim(ctx context.Context, prep *protocol.PrepareCh
 	return publish(capture)
 }
 
-func (s *Server) publishCheckpoint(ctx context.Context, prep *protocol.PrepareCheckpointRequest, capture store.SnapshotCapture, nodeID, nodeIP, grpcAddr, peerAddr string, mode checkpointMode) (*store.SnapshotRecord, error) {
+type checkpointDefaults struct {
+	tier         string
+	egressPolicy *protocol.EgressPolicy
+}
+
+func (s *Server) publishCheckpoint(ctx context.Context, prep *protocol.PrepareCheckpointRequest, capture store.SnapshotCapture, nodeID, nodeIP, grpcAddr, peerAddr string, mode checkpointMode, defaults checkpointDefaults) (*store.SnapshotRecord, error) {
 	nodeClient, err := s.nodeClient(ctx, nodeID, grpcAddr)
 	if err != nil {
 		return nil, err
@@ -1197,23 +1261,29 @@ func (s *Server) publishCheckpoint(ctx context.Context, prep *protocol.PrepareCh
 
 	}
 
+	if defaults.tier == "" {
+		defaults.tier = protocol.DefaultCarrierTier
+	}
 	snapRec := &store.SnapshotRecord{
-		SnapshotID:       newSnapID,
-		TenantID:         capture.TenantID,
-		Kind:             prep.Kind,
-		TemplateID:       prep.TemplateID,
-		SourceSandboxID:  prep.SandboxID,
-		ParentSnapshotID: prep.ParentSnapshotID,
-		BaseImage:        prep.BaseImage,
-		ManifestURI:      snapRes.ManifestURI,
-		OriginNodeID:     nodeID,
-		OriginPeerAddr:   peerAddr,
-		TotalMemoryBytes: snapRes.Manifest.PagesImgTotalSize,
-		DirtyMemoryBytes: snapRes.Manifest.DirtyMemoryBytes,
-		DirtyChunks:      snapRes.Manifest.DirtyChunkCount,
-		ReusedChunks:     snapRes.Manifest.ReusedChunkCount,
-		BootstrapToken:   prep.BootstrapToken,
-		Fingerprint:      snapRes.Manifest.Fingerprint,
+		CarrierTier:       defaults.tier,
+		EgressPolicy:      defaults.egressPolicy.Clone(),
+		SnapshotID:        newSnapID,
+		TenantID:          capture.TenantID,
+		Kind:              prep.Kind,
+		TemplateID:        prep.TemplateID,
+		SourceSandboxID:   prep.SandboxID,
+		SourceExecutionID: capture.ExecutionID,
+		ParentSnapshotID:  prep.ParentSnapshotID,
+		BaseImage:         prep.BaseImage,
+		ManifestURI:       snapRes.ManifestURI,
+		OriginNodeID:      nodeID,
+		OriginPeerAddr:    peerAddr,
+		TotalMemoryBytes:  snapRes.Manifest.PagesImgTotalSize,
+		DirtyMemoryBytes:  snapRes.Manifest.DirtyMemoryBytes,
+		DirtyChunks:       snapRes.Manifest.DirtyChunkCount,
+		ReusedChunks:      snapRes.Manifest.ReusedChunkCount,
+		BootstrapToken:    prep.BootstrapToken,
+		Fingerprint:       snapRes.Manifest.Fingerprint,
 	}
 	var event store.WebhookBuilder
 	if prep.Kind == protocol.SnapshotKindPersistent {

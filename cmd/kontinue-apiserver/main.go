@@ -24,6 +24,7 @@ import (
 func main() {
 	var (
 		rpcInsecure     = flag.Bool("node-rpc-insecure", false, "Use plaintext node RPC for local development")
+		requireEgress   = flag.Bool("require-egress-policy", true, "Require a worker enforcing Carrier egress on every new execution")
 		allowAnonymous  = flag.Bool("allow-unauthenticated-tenants", false, "Serve a single unauthenticated tenant for local development")
 		keyFile         = flag.String("tenant-keys-file", os.Getenv("KONTINUE_TENANT_KEYS_FILE"), "JSON file mapping tenants to bearer credentials")
 		listenAddr      = flag.String("listen", ":8081", "HTTP API listen address")
@@ -140,19 +141,20 @@ func main() {
 		log.Fatalf("configure kubelet checkpoint TLS: %v", err)
 	}
 	srv := apiserver.NewServer(apiserver.ServerConfig{
-		MaxForkChildren:  *maxForkChildren,
-		ForkParallelism:  *forkParallelism,
-		NodeRPC:          nodeRPC,
-		TraceCredentials: telemetry.OperatorCredentialsFromEnv(),
-		TenantKeyFile:    keys,
-		FileURLKeyFile:   signingFile,
-		FileURLSecret:    signingSecret,
-		Meta:             metaStore,
-		Catalog:          catalog,
-		Replenisher:      replenisher,
-		Kubelet:          kubelet,
-		Recorder:         prov.Recorder(),
-		CAS:              casBackend,
+		RequireEgressPolicy: *requireEgress,
+		MaxForkChildren:     *maxForkChildren,
+		ForkParallelism:     *forkParallelism,
+		NodeRPC:             nodeRPC,
+		TraceCredentials:    telemetry.OperatorCredentialsFromEnv(),
+		TenantKeyFile:       keys,
+		FileURLKeyFile:      signingFile,
+		FileURLSecret:       signingSecret,
+		Meta:                metaStore,
+		Catalog:             catalog,
+		Replenisher:         replenisher,
+		Kubelet:             kubelet,
+		Recorder:            prov.Recorder(),
+		CAS:                 casBackend,
 	})
 	defer srv.Close()
 	srv.StartBackgroundWorkers(ctx, 5*time.Second)

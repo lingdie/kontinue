@@ -37,15 +37,16 @@ const (
 const TemplateCapturing = "Capturing"
 
 type TemplateBuild struct {
-	SnapshotID     string               `json:"snapshotId"`
-	LifecycleID    string               `json:"lifecycleId"`
-	BootstrapToken string               `json:"bootstrapToken"`
-	AccessToken    string               `json:"accessToken"`
-	Slot           protocol.CarrierSlot `json:"slot"`
-	PeerAddr       string               `json:"peerAddr,omitempty"`
-	GuestEndpoint  string               `json:"guestEndpoint,omitempty"`
-	StartedAt      time.Time            `json:"startedAt"`
-	Failed         bool                 `json:"failed,omitempty"`
+	RequireEgressPolicy bool                 `json:"requireEgressPolicy,omitempty"`
+	SnapshotID          string               `json:"snapshotId"`
+	LifecycleID         string               `json:"lifecycleId"`
+	BootstrapToken      string               `json:"bootstrapToken"`
+	AccessToken         string               `json:"accessToken"`
+	Slot                protocol.CarrierSlot `json:"slot"`
+	PeerAddr            string               `json:"peerAddr,omitempty"`
+	GuestEndpoint       string               `json:"guestEndpoint,omitempty"`
+	StartedAt           time.Time            `json:"startedAt"`
+	Failed              bool                 `json:"failed,omitempty"`
 }
 
 type TemplateBuildRecord struct {
@@ -80,31 +81,35 @@ type TemplateRecord struct {
 }
 
 type SnapshotRecord struct {
-	OwnerBound       bool                              `json:"-"`
-	SnapshotID       string                            `json:"snapshotId"`
-	TenantID         string                            `json:"-"`
-	Kind             protocol.SnapshotKind             `json:"kind"`
-	TemplateID       string                            `json:"templateId,omitempty"`
-	SourceSandboxID  string                            `json:"sourceSandboxId,omitempty"`
-	ParentSnapshotID string                            `json:"parentSnapshotId,omitempty"`
-	BaseImage        string                            `json:"baseImage"`
-	ManifestURI      string                            `json:"manifestUri"`
-	OriginNodeID     string                            `json:"originNodeId"`
-	OriginPeerAddr   string                            `json:"originPeerAddr,omitempty"`
-	TotalMemoryBytes int64                             `json:"totalMemoryBytes"`
-	DirtyMemoryBytes int64                             `json:"dirtyMemoryBytes"`
-	DirtyChunks      int32                             `json:"dirtyChunks"`
-	ReusedChunks     int32                             `json:"reusedChunks"`
-	Superseded       bool                              `json:"superseded"`
-	BootstrapToken   string                            `json:"bootstrapToken,omitempty"`
-	Fingerprint      protocol.CompatibilityFingerprint `json:"fingerprint"`
-	CreatedAt        time.Time                         `json:"createdAt"`
+	CarrierTier       string                            `json:"-"`
+	SourceExecutionID int64                             `json:"-"`
+	EgressPolicy      *protocol.EgressPolicy            `json:"egressPolicy,omitempty"`
+	OwnerBound        bool                              `json:"-"`
+	SnapshotID        string                            `json:"snapshotId"`
+	TenantID          string                            `json:"-"`
+	Kind              protocol.SnapshotKind             `json:"kind"`
+	TemplateID        string                            `json:"templateId,omitempty"`
+	SourceSandboxID   string                            `json:"sourceSandboxId,omitempty"`
+	ParentSnapshotID  string                            `json:"parentSnapshotId,omitempty"`
+	BaseImage         string                            `json:"baseImage"`
+	ManifestURI       string                            `json:"manifestUri"`
+	OriginNodeID      string                            `json:"originNodeId"`
+	OriginPeerAddr    string                            `json:"originPeerAddr,omitempty"`
+	TotalMemoryBytes  int64                             `json:"totalMemoryBytes"`
+	DirtyMemoryBytes  int64                             `json:"dirtyMemoryBytes"`
+	DirtyChunks       int32                             `json:"dirtyChunks"`
+	ReusedChunks      int32                             `json:"reusedChunks"`
+	Superseded        bool                              `json:"superseded"`
+	BootstrapToken    string                            `json:"bootstrapToken,omitempty"`
+	Fingerprint       protocol.CompatibilityFingerprint `json:"fingerprint"`
+	CreatedAt         time.Time                         `json:"createdAt"`
 }
 
 type ActivationPlacement struct {
-	Slot             protocol.CarrierSlot `json:"slot"`
-	RestoreMode      string               `json:"restoreMode"`
-	HydrationStarted bool                 `json:"hydrationStarted,omitempty"`
+	RequireEgressPolicy bool                 `json:"requireEgressPolicy,omitempty"`
+	Slot                protocol.CarrierSlot `json:"slot"`
+	RestoreMode         string               `json:"restoreMode"`
+	HydrationStarted    bool                 `json:"hydrationStarted,omitempty"`
 }
 
 // ForkReceipt identifies the branches even after a lost HTTP response.
@@ -115,6 +120,7 @@ type ForkReceipt struct {
 }
 
 type ForkChildConfig struct {
+	EgressPolicy       *protocol.EgressPolicy `json:"egressPolicy,omitempty"`
 	SandboxID          string                 `json:"sandboxId,omitempty"`
 	EnvVars            map[string]string      `json:"envVars,omitempty"`
 	Metadata           map[string]string      `json:"metadata,omitempty"`
@@ -133,6 +139,7 @@ type PendingFork struct {
 }
 
 type SandboxRecord struct {
+	EgressPolicy                *protocol.EgressPolicy `json:"egressPolicy,omitempty"`
 	ArenaTier                   string                 `json:"arenaTier,omitempty"`
 	RestoreViewCopiedBytes      *int64                 `json:"restoreViewCopiedBytes,omitempty"`
 	CreateKey                   string                 `json:"createKey,omitempty"`

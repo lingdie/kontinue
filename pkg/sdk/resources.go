@@ -18,6 +18,7 @@ import (
 )
 
 type SandboxCreateOptions struct {
+	EgressPolicy                *protocol.EgressPolicy `json:"egressPolicy,omitempty"`
 	TemplateID                  string                 `json:"templateId,omitempty"`
 	SnapshotID                  string                 `json:"snapshotId,omitempty"`
 	BaseImage                   string                 `json:"baseImage,omitempty"`
@@ -598,11 +599,11 @@ func (r *SandboxResource) Create(ctx context.Context, templateID string, options
 	if options.Timeout > 0 {
 		payload["idleTimeoutSeconds"] = int64((options.Timeout + time.Second - 1) / time.Second)
 	}
-	var out Sandbox
-	if err := r.client.doJSON(ctx, http.MethodPost, "/v1/sandboxes", payload, &out); err != nil {
+	sandbox, err := r.client.CreateSandbox(ctx, payload)
+	if err != nil {
 		return nil, err
 	}
-	return r.client.attachSandbox(&out), nil
+	return sandbox, nil
 }
 
 func (r *SandboxResource) Connect(ctx context.Context, sandboxID string) (*Sandbox, error) {

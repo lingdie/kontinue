@@ -15,12 +15,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/config"
+	"github.com/kontinue-sh/kontinue/internal/egress"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
 	"golang.org/x/sync/singleflight"
 )
 
 type GVisorDriverConfig struct {
+	EgressPolicy    *config.ProjectedFile[egress.Profiles]
 	RunscWrapperBin string
 	RunscStateRoot  string
 	BundlesDir      string
@@ -31,7 +34,7 @@ type GVisorDriverConfig struct {
 }
 
 // GVisorSandboxDriver runs standalone single-root gVisor sandboxes via Rust `kontinue-runsc`
-// attached directly to each pre-warmed Carrier Pod's CNI network namespace (`--network=sandbox`).
+// attached directly to each pre-warmed Carrier Pod's CNI network namespace.
 type GVisorSandboxDriver struct {
 	cfg         GVisorDriverConfig
 	rootfsLoads singleflight.Group
@@ -119,6 +122,14 @@ func (d *GVisorSandboxDriver) SwapAndStartSandboxContainer(ctx context.Context, 
 	if opts.RestoreMode == protocol.RestoreModeFilesystemOnly && opts.RootfsLayerPath == "" {
 		return "", "", fmt.Errorf("filesystem restore requires a verified rootfs layer")
 	}
+	netns := opts.Slot.NetNSPath
+	runscArgs := []string{"--root=" + d.cfg.RunscStateRoot}
+	if opts.pinnedNetwork != nil {
+		netns = egress.PinnedPath(opts.pinnedNetwork)
+		runscArgs = append(runscArgs, "--network=host")
+	} else if d.cfg.EgressPolicy != nil {
+		return "", "", errors.New("protected activation requires a verified Carrier namespace")
+	}
 	rootfsDir, err := d.ensureBaseRootfs(ctx, opts.BaseImage)
 	if err != nil {
 		return "", "", fmt.Errorf("prepare base rootfs for %s: %w", opts.BaseImage, err)
@@ -196,10 +207,10 @@ func (d *GVisorSandboxDriver) SwapAndStartSandboxContainer(ctx context.Context, 
 		{"type": "uts"},
 		{"type": "mount"},
 	}
-	if opts.Slot.NetNSPath != "" {
+	if netns != "" {
 		namespaces = append(namespaces, map[string]string{
 			"type": "network",
-			"path": opts.Slot.NetNSPath,
+			"path": netns,
 		})
 	} else {
 		namespaces = append(namespaces, map[string]string{"type": "network"})
@@ -254,15 +265,13 @@ func (d *GVisorSandboxDriver) SwapAndStartSandboxContainer(ctx context.Context, 
 	}
 
 	if err := d.runHostCmdWithFileLog(ctx, filepath.Join(bundleDir, "create.log"), d.cfg.RunscWrapperBin,
-		"--root="+d.cfg.RunscStateRoot,
-		"create", "--bundle", bundleDir, cid,
+		append(runscArgs, "create", "--bundle", bundleDir, cid)...,
 	); err != nil {
 		return "", "", fmt.Errorf("kontinue-runsc create %s failed: %w", cid, err)
 	}
 
 	if err := d.runHostCmdWithFileLog(ctx, filepath.Join(bundleDir, "start.log"), d.cfg.RunscWrapperBin,
-		"--root="+d.cfg.RunscStateRoot,
-		"start", cid,
+		append(runscArgs, "start", cid)...,
 	); err != nil {
 		_ = d.StopSandboxContainer(context.Background(), opts.Slot, cid)
 		return "", "", fmt.Errorf("kontinue-runsc start/restore %s failed: %w", cid, err)

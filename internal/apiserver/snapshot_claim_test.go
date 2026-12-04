@@ -122,3 +122,18 @@ func TestSnapshotCaptureOwnershipAndReplay(t *testing.T) {
 		}
 	})
 }
+
+func TestInitialExecutionIDForOlderSnapshots(t *testing.T) {
+	if initialExecutionID(nil) != 1 || initialExecutionID(&store.SnapshotRecord{Kind: protocol.SnapshotKindGoldenTemplate}) != 1 {
+		t.Fatal("cold and template creates should start at generation one")
+	}
+	legacy := &store.SnapshotRecord{Kind: protocol.SnapshotKindPersistent}
+	generation := initialExecutionID(legacy)
+	if generation <= 1 || generation >= 1<<53 || generation != initialExecutionID(legacy) {
+		t.Fatalf("invalid legacy restore generation %d", generation)
+	}
+	legacy.SourceExecutionID = generation + 1
+	if initialExecutionID(legacy) != generation+1 {
+		t.Fatal("a new snapshot of a legacy clone must preserve its actual fence")
+	}
+}

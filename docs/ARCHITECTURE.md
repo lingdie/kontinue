@@ -92,7 +92,7 @@ flowchart TB
     API --> PG
     API --> RD
     API -.-> Apiserver
-    API -->|"HydrateSlot / PrepareCheckpoint"| SlotMgr
+    API -->|"ActivateSlot / PrepareCheckpoint"| SlotMgr
     API -->|"POST 10250/checkpoint"| Kubelet
 
     Kubelet --> CRIShim
@@ -114,7 +114,7 @@ flowchart TB
 
 Owns the lifecycle API: bake a template, clone a sandbox (1-to-N), suspend, resume, fork (1-to-K), and delete. Requests can carry `Idempotency-Key`. Every route mutation is fenced by a monotonic `ExecutionID`.
 
-Placement reads node heartbeats from Redis, rejects incompatible hardware, and ranks an origin-node L2 hit above an L1 tmpfs hit above free memory. A Redis Lua `SPOP` claims an idle Carrier slot. The API then calls `HydrateSlot` on that node.
+Placement reads node heartbeats from Redis, rejects incompatible hardware, and ranks an origin-node L2 hit above an L1 tmpfs hit above free memory. A Redis Lua `SPOP` claims an idle Carrier slot. The API then calls `ActivateSlot` on that node.
 
 On a cold activation, the API persists the execution intent and starts or reuses its Carrier under the lifecycle lock. It gives the PostgreSQL connection back while it waits for readiness. The worker can reserve the Carrier for the expected lifecycle. The API reacquires the lock and verifies the record before proceeding. Deletion can cancel the expectation or release the unused reservation while activation waits.
 
@@ -197,7 +197,7 @@ sequenceDiagram
     SDK->>API: POST /v1/sandboxes
     API->>PG: Load golden snapshot and hardware fingerprint
     API->>RD: Best-of-K, then SPOP an idle Carrier slot
-    API->>Node: HydrateSlot
+    API->>Node: ActivateSlot
     Node->>Node: Mount the arena view and swap the container
     Node->>Ktd: POST /internal/init
     Ktd-->>Node: 200 OK
@@ -235,7 +235,7 @@ sequenceDiagram
     SDK->>GW: POST /v1/process/exec
     GW->>RD: Route miss
     GW->>API: singleflight ResumeSandbox
-    API->>Node: HydrateSlot with executionId+1
+    API->>Node: ActivateSlot with executionId+1
     Node-->>API: New Pod IP
     GW->>Node: Forward the held exec
     Node-->>SDK: Result plus X-Trace-ID
@@ -297,7 +297,7 @@ Done when protocol and Range tests pass and a parent span is visible across HTTP
 
 ### M1
 
-`ktd` freeze, held init, exec, and files. `kontinue-runsc` restore rewrite. The CRI shim and `SlotHydrator` with L1 tmpfs. Kubelet checkpoint produces an uncompressed split snapshot. `HydrateSlot` on an idle Carrier reaches an executable command in under 200ms. The restored sandbox owns the Carrier IP, the old template token is dead, new env is present, and PLEG does not kill it.
+`ktd` freeze, held init, exec, and files. `kontinue-runsc` restore rewrite. The CRI shim and `SlotHydrator` with L1 tmpfs. Kubelet checkpoint produces an uncompressed split snapshot. `ActivateSlot` on an idle Carrier reaches an executable command in under 200ms. The restored sandbox owns the Carrier IP, the old template token is dead, new env is present, and PLEG does not kill it.
 
 ### M2
 

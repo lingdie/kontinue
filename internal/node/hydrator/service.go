@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/kontinue-sh/kontinue/internal/crishim"
+	"github.com/kontinue-sh/kontinue/internal/egress"
 	"github.com/kontinue-sh/kontinue/internal/node/arena"
 	"github.com/kontinue-sh/kontinue/internal/store"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
@@ -37,6 +38,7 @@ type RuntimeDriver interface {
 }
 
 type SwapContainerOptions struct {
+	pinnedNetwork   *os.File
 	ContainerID     string
 	ExecutionID     int64
 	LifecycleID     string
@@ -365,9 +367,24 @@ func (s *Service) ExecuteCheckpoint(ctx context.Context, req *protocol.ExecuteCh
 	return &saved.Result, nil
 }
 
-// HydrateSlot hot-swaps a pre-warmed Carrier Pod's inner container with a memory-restored (or cold)
-// sandbox instance, runs HeldInit identity scrubbing & secret injection, and publishes the fenced route.
-func (s *Service) HydrateSlot(ctx context.Context, req *protocol.HydrateSlotRequest) (*protocol.HydrateSlotResponse, error) {
+func (s *Service) ActivateSlot(ctx context.Context, req *protocol.ActivateSlotRequest) (*protocol.ActivateSlotResponse, error) {
+	if err := req.EgressPolicy.Validate(); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if req.RequireEgressPolicy || req.EgressPolicy != nil {
+		if strings.TrimSpace(req.EgressTenant) == "" {
+			return nil, status.Error(codes.InvalidArgument, "protected activation requires a tenant")
+		}
+		driver, ok := s.cfg.Driver.(*GVisorSandboxDriver)
+		if !ok || driver.cfg.EgressPolicy == nil || s.cfg.Carriers == nil {
+			return nil, status.Error(codes.Unavailable, "Carrier egress is unavailable on this worker")
+		}
+	}
+	return s.hydrateSlot(ctx, req)
+}
+
+// hydrateSlot starts the guest, performs HeldInit and records the fenced result.
+func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotRequest) (_ *protocol.ActivateSlotResponse, retErr error) {
 	start := time.Now()
 	ctx, span := telemetry.StartSpan(ctx, "kontinued", "hydrator.hydrate_slot",
 		attribute.String(telemetry.AttrSandboxID, req.SandboxID),
@@ -375,7 +392,6 @@ func (s *Service) HydrateSlot(ctx context.Context, req *protocol.HydrateSlotRequ
 		attribute.Int64(telemetry.AttrExecutionID, req.ExecutionID),
 		attribute.String(telemetry.AttrSlotID, req.Slot.SlotID),
 	)
-	var retErr error
 	defer func() { telemetry.EndSpan(span, retErr) }()
 
 	var copiedBytes int64
@@ -413,7 +429,9 @@ func (s *Service) HydrateSlot(ctx context.Context, req *protocol.HydrateSlotRequ
 		return nil, err
 	}
 	requestHash := fmt.Sprintf("%x", sha256.Sum256(raw))
-	if req.Slot.NetworkReadyOnly {
+	standalone, isStandalone := s.cfg.Driver.(*GVisorSandboxDriver)
+	protected := isStandalone && standalone.cfg.EgressPolicy != nil
+	if req.Slot.NetworkReadyOnly || protected {
 		// A replay can already have a terminal result, including loss of this Carrier.
 		s.mu.Lock()
 		previous := s.activeSlots[req.Slot.SlotID]
@@ -421,11 +439,11 @@ func (s *Service) HydrateSlot(ctx context.Context, req *protocol.HydrateSlotRequ
 		if previous != nil {
 			return s.replayHydration(ctx, previous, requestHash)
 		}
-		if _, ok := s.cfg.Driver.(*GVisorSandboxDriver); !ok || s.cfg.Carriers == nil {
+		if !isStandalone || s.cfg.Carriers == nil {
 			return nil, status.Error(codes.FailedPrecondition, "network-only Carrier requires the standalone driver and CRI")
 		}
 		if err := s.confirmCarrier(ctx, req.Slot); err != nil {
-			return nil, fmt.Errorf("confirm cold Carrier network: %w", err)
+			return nil, fmt.Errorf("confirm Carrier network: %w", err)
 		}
 	}
 	st := &activeSlotState{ownership: ownership{RequestHash: requestHash,
@@ -456,6 +474,32 @@ func (s *Service) HydrateSlot(ctx context.Context, req *protocol.HydrateSlotRequ
 	}
 	s.activeSlots[req.Slot.SlotID] = st
 	s.mu.Unlock()
+	var pinned *os.File
+	if protected {
+		profiles, err := standalone.cfg.EgressPolicy.Get()
+		var rules string
+		if err == nil {
+			rules, err = profiles.RulesForExecution(req.EgressTenant, req.EgressPolicy)
+		}
+		if err == nil {
+			pinned, err = egress.Install(ctx, req.Slot.NetNSPath, req.Slot.PodIP, rules, standalone.cfg.UseHostNsenter)
+		}
+		if err != nil {
+			// No restore view or container exists yet. Release this attempt so
+			// the same reservation can retry after the worker is repaired.
+			s.mu.Lock()
+			removeErr := s.journal.remove(st.Slot.SlotID)
+			if removeErr == nil {
+				delete(s.activeSlots, st.Slot.SlotID)
+			}
+			s.mu.Unlock()
+			if removeErr != nil {
+				return nil, fmt.Errorf("release unstarted Carrier after egress failure: %w", errors.Join(err, removeErr))
+			}
+			return nil, status.Errorf(codes.Unavailable, "configure Carrier egress: %v", err)
+		}
+		defer pinned.Close()
+	}
 	if req.SnapshotID != "" && restoreMode == protocol.RestoreModeMemory {
 		viewID := st.ViewID
 		var mf *protocol.SnapshotManifest
@@ -498,6 +542,7 @@ func (s *Service) HydrateSlot(ctx context.Context, req *protocol.HydrateSlotRequ
 	}
 
 	newCID, ktdEndpoint, err := s.cfg.Driver.SwapAndStartSandboxContainer(ctx, SwapContainerOptions{
+		pinnedNetwork:   pinned,
 		ContainerID:     st.ContainerID,
 		ExecutionID:     req.ExecutionID,
 		LifecycleID:     req.LifecycleID,
@@ -526,7 +571,7 @@ func (s *Service) HydrateSlot(ctx context.Context, req *protocol.HydrateSlotRequ
 	st.KtdEndpoint = ktdEndpoint
 	// Persist the reply fields before HeldInit can complete. The preparing phase
 	// keeps this reply provisional until the guest confirms its new identity.
-	st.Activation = &protocol.HydrateSlotResponse{RestoreViewCopiedBytes: &copiedBytes,
+	st.Activation = &protocol.ActivateSlotResponse{RestoreViewCopiedBytes: &copiedBytes,
 		SandboxID: req.SandboxID, ExecutionID: req.ExecutionID, PodIP: ktdEndpoint,
 		ContainerID: newCID, ArenaTier: arenaTier, RestoreMode: restoreMode,
 	}
@@ -583,7 +628,7 @@ func (s *Service) HydrateSlot(ctx context.Context, req *protocol.HydrateSlotRequ
 	return st.Activation, nil
 }
 
-func (s *Service) commitActivation(st *activeSlotState, result *protocol.HydrateSlotResponse) error {
+func (s *Service) commitActivation(st *activeSlotState, result *protocol.ActivateSlotResponse) error {
 	next := st.ownership
 	next.Phase, next.Activation = activeExecution, result
 	if err := s.journal.write(next, false); err != nil {
@@ -595,7 +640,7 @@ func (s *Service) commitActivation(st *activeSlotState, result *protocol.Hydrate
 
 // An ambiguous RPC reply must carry the original result on retry. A replay
 // never thaws the guest or reopens a route that suspend may have drained.
-func (s *Service) replayHydration(ctx context.Context, st *activeSlotState, requestHash string) (*protocol.HydrateSlotResponse, error) {
+func (s *Service) replayHydration(ctx context.Context, st *activeSlotState, requestHash string) (*protocol.ActivateSlotResponse, error) {
 	st.releaseMu.Lock()
 	defer st.releaseMu.Unlock()
 	if st.RequestHash != requestHash || st.Phase == releasing {

@@ -158,7 +158,8 @@ func (s *Server) advanceTemplateBuild(ctx context.Context, t *store.TemplateReco
 	for {
 		switch t.Phase {
 		case "Allocating":
-			dec, err := s.cfg.Placement.SelectAndClaimSlot(ctx, PlacementRequest{Tier: t.Tier, LifecycleID: b.LifecycleID})
+			b.RequireEgressPolicy = b.RequireEgressPolicy || s.cfg.RequireEgressPolicy
+			dec, err := s.cfg.Placement.SelectAndClaimSlot(ctx, PlacementRequest{RequireEgressPolicy: b.RequireEgressPolicy, Tier: t.Tier, LifecycleID: b.LifecycleID})
 			if err != nil {
 				return nil, err
 			}
@@ -168,6 +169,12 @@ func (s *Server) advanceTemplateBuild(ctx context.Context, t *store.TemplateReco
 			t.Phase = "Starting"
 			appendTemplateLog(t, "carrier allocated")
 		case "Starting":
+			if s.cfg.RequireEgressPolicy && !b.RequireEgressPolicy {
+				b.RequireEgressPolicy = true
+				if err := s.cfg.Meta.SaveTemplateBuild(ctx, t); err != nil {
+					return nil, err
+				}
+			}
 			if err := s.cfg.Catalog.FinishReservation(ctx, b.LifecycleID, false); err != nil {
 				return nil, err
 			}
@@ -175,7 +182,8 @@ func (s *Server) advanceTemplateBuild(ctx context.Context, t *store.TemplateReco
 			if err != nil {
 				return nil, err
 			}
-			res, err := nc.HydrateSlot(ctx, &protocol.HydrateSlotRequest{Slot: b.Slot, SandboxID: "builder-" + t.TemplateID, ExecutionID: 1, LifecycleID: b.LifecycleID, TemplateID: t.TemplateID, BaseImage: t.BaseImage, RestoreMode: protocol.RestoreModeCold, BootstrapToken: b.BootstrapToken, AccessToken: b.AccessToken, DeferRoutePublication: true})
+			req := &protocol.ActivateSlotRequest{Slot: b.Slot, SandboxID: "builder-" + t.TemplateID, ExecutionID: 1, LifecycleID: b.LifecycleID, TemplateID: t.TemplateID, BaseImage: t.BaseImage, RestoreMode: protocol.RestoreModeCold, BootstrapToken: b.BootstrapToken, AccessToken: b.AccessToken, DeferRoutePublication: true}
+			res, err := hydrateAssignedSlot(ctx, nc, req, t.TenantID, b.RequireEgressPolicy)
 			if err != nil {
 				return nil, err
 			}
@@ -279,7 +287,7 @@ func (s *Server) captureTemplate(ctx context.Context, t *store.TemplateRecord) e
 	prep := &protocol.PrepareCheckpointRequest{SandboxID: "builder-" + t.TemplateID, ExecutionID: 1, LifecycleID: b.LifecycleID, SlotID: b.Slot.SlotID, PodNamespace: b.Slot.PodNamespace, PodName: b.Slot.PodName, PodIP: b.Slot.PodIP,
 		TargetSnapshotID: b.SnapshotID, Kind: protocol.SnapshotKindGoldenTemplate, TemplateID: t.TemplateID, BaseImage: t.BaseImage, BootstrapToken: b.BootstrapToken, LeaveRunning: true, TraceHotPages: t.TraceHotPages}
 	_, err := s.withSnapshotClaim(ctx, prep, t.TenantID, func(c store.SnapshotCapture) (*store.SnapshotRecord, error) {
-		return s.publishCheckpoint(ctx, prep, c, b.Slot.NodeID, b.Slot.NodeIP, b.Slot.NodeGRPCAddr, b.PeerAddr, checkpointCaptureIfMissing)
+		return s.publishCheckpoint(ctx, prep, c, b.Slot.NodeID, b.Slot.NodeIP, b.Slot.NodeGRPCAddr, b.PeerAddr, checkpointCaptureIfMissing, checkpointDefaults{tier: b.Slot.Tier})
 	})
 	return err
 }

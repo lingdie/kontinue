@@ -3,6 +3,7 @@ package apiserver
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -83,4 +84,61 @@ func TestPostgresRepairsLegacyGoldenSnapshotOwner(t *testing.T) {
 	if err != nil || !snap.OwnerBound || snap.TenantID != tpl.TenantID {
 		t.Fatalf("missing durable template owner after migration: %v %v", snap, err)
 	}
+}
+
+func TestSnapshotRestoreUsesCapturedTierWithoutOriginalTemplate(t *testing.T) {
+	withMetadataStores(t, func(t *testing.T, meta store.MetadataStore) {
+		ctx := context.WithValue(t.Context(), principalKey{}, principal{tenant: "original"})
+		server := NewServer(ServerConfig{Meta: meta, Catalog: store.NewMemoryRuntimeCatalog()})
+		defer server.Close()
+		id := randHex(8)
+		create := func(name, snapshot, override, want string) {
+			t.Helper()
+			boxID := name + "-" + id
+			_, err := server.CreateSandbox(ctx, CreateSandboxRequest{SandboxID: boxID, Tier: override, SnapshotID: snapshot})
+			if !errors.Is(err, store.ErrNoIdleCarrierSlot) {
+				t.Fatalf("restore %s: %v", name, err)
+			}
+			t.Cleanup(func() { _ = meta.DeleteSandbox(t.Context(), boxID) })
+			sb, err := meta.GetSandbox(ctx, boxID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sb.Tier != want || sb.TemplateID != id || sb.ActiveSnapshotID != snapshot {
+				t.Fatalf("restore %s selected tier %q, template %q and snapshot %q", name, sb.Tier, sb.TemplateID, sb.ActiveSnapshotID)
+			}
+		}
+		snap := &store.SnapshotRecord{SnapshotID: "golden-" + id, Kind: protocol.SnapshotKindGoldenTemplate, TemplateID: id, TenantID: "original", BaseImage: "source-image", CarrierTier: "large"}
+		if err := meta.CreateSnapshot(ctx, snap); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = meta.DeleteSnapshot(t.Context(), snap.SnapshotID) })
+		create("golden", snap.SnapshotID, "", "large")
+		create("override", snap.SnapshotID, "custom", "custom")
+		tpl := &store.TemplateRecord{TemplateID: id, TenantID: "original", BaseImage: "image", Tier: "legacy", Phase: "Ready"}
+		if err := meta.CreateTemplate(ctx, tpl); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = meta.DeleteTemplate(t.Context(), id) })
+		legacy := &store.SnapshotRecord{SnapshotID: "persistent-" + id, Kind: protocol.SnapshotKindPersistent, TemplateID: id, TenantID: "original", BaseImage: "legacy-image"}
+		if err := meta.CreateSnapshot(ctx, legacy); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = meta.DeleteSnapshot(t.Context(), legacy.SnapshotID) })
+		create("existing", legacy.SnapshotID, "", "legacy")
+		if err := meta.DeleteTemplate(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		create("deleted", legacy.SnapshotID, "", protocol.DefaultCarrierTier)
+		tpl.TenantID, tpl.Tier = "different", "private"
+		if err := meta.CreateTemplate(ctx, tpl); err != nil {
+			t.Fatal(err)
+		}
+		create("replaced", legacy.SnapshotID, "", protocol.DefaultCarrierTier)
+		other := context.WithValue(ctx, principalKey{}, principal{tenant: "different"})
+		_, err := server.CreateSandbox(other, CreateSandboxRequest{SandboxID: "other-" + id, SnapshotID: snap.SnapshotID})
+		if !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("replacement template owner accessed snapshot: %v", err)
+		}
+	})
 }

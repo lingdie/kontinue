@@ -37,6 +37,7 @@ func (f *fakeUpstreamRuntime) ContainerStatus(_ context.Context, req *runtimeapi
 }
 
 type fakeNodeCtrl struct {
+	protocol.NodeControlServer
 	lastExec *protocol.ExecuteCheckpointRequest
 }
 
@@ -47,8 +48,8 @@ func (f *fakeNodeCtrl) ExecuteCheckpoint(_ context.Context, req *protocol.Execut
 	f.lastExec = req
 	return &protocol.ExecuteCheckpointResponse{}, nil
 }
-func (f *fakeNodeCtrl) HydrateSlot(_ context.Context, _ *protocol.HydrateSlotRequest) (*protocol.HydrateSlotResponse, error) {
-	return &protocol.HydrateSlotResponse{}, nil
+func (f *fakeNodeCtrl) ActivateSlot(_ context.Context, _ *protocol.ActivateSlotRequest) (*protocol.ActivateSlotResponse, error) {
+	return &protocol.ActivateSlotResponse{}, nil
 }
 func (f *fakeNodeCtrl) ReleaseSlot(_ context.Context, _ *protocol.ReleaseSlotRequest) (*protocol.ReleaseSlotResponse, error) {
 	return &protocol.ReleaseSlotResponse{}, nil

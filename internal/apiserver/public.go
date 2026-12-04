@@ -13,6 +13,7 @@ import (
 // Public response types list the fields the HTTP API can disclose. Node and
 // store records also contain credentials and partially completed operations.
 type sandboxResponse struct {
+	EgressPolicy                *protocol.EgressPolicy `json:"egressPolicy,omitempty"`
 	ArenaTier                   string                 `json:"arenaTier,omitempty"`
 	RestoreViewCopiedBytes      *int64                 `json:"restoreViewCopiedBytes,omitempty"`
 	SandboxID                   string                 `json:"sandboxId"`
@@ -44,7 +45,7 @@ type sandboxResponse struct {
 }
 
 func publicSandbox(r *store.SandboxRecord) sandboxResponse {
-	response := sandboxResponse{ArenaTier: r.ArenaTier, RestoreViewCopiedBytes: r.RestoreViewCopiedBytes,
+	response := sandboxResponse{EgressPolicy: r.EgressPolicy.Clone(), ArenaTier: r.ArenaTier, RestoreViewCopiedBytes: r.RestoreViewCopiedBytes,
 		SandboxID:                   r.SandboxID,
 		TemplateID:                  r.TemplateID,
 		BaseImage:                   r.BaseImage,
@@ -78,6 +79,7 @@ func publicSandbox(r *store.SandboxRecord) sandboxResponse {
 }
 
 type snapshotResponse struct {
+	EgressPolicy     *protocol.EgressPolicy            `json:"egressPolicy,omitempty"`
 	SnapshotID       string                            `json:"snapshotId"`
 	Kind             protocol.SnapshotKind             `json:"kind"`
 	TemplateID       string                            `json:"templateId,omitempty"`
@@ -96,6 +98,7 @@ type snapshotResponse struct {
 
 func publicSnapshot(r *store.SnapshotRecord) snapshotResponse {
 	return snapshotResponse{
+		EgressPolicy:     r.EgressPolicy.Clone(),
 		SnapshotID:       r.SnapshotID,
 		Kind:             r.Kind,
 		TemplateID:       r.TemplateID,

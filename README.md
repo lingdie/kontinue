@@ -41,7 +41,7 @@ The main path starts at `POST /v1/sandboxes` and ends when the guest route is sa
 1. The caller submits a template or base image, resource limits, environment variables, volumes, and an idempotency key.
 2. The API Server creates a durable `CREATING` record with `ExecutionID=1` and a lifecycle identifier.
 3. Placement filters hardware compatibility, ranks snapshot locality, and claims an idle Carrier slot through Redis. An empty pool can request a cold Carrier through Kubernetes.
-4. The API Server calls `HydrateSlot` on the node daemon. The daemon prepares an L1, L2, L3, or cold restore path and asks the gVisor wrapper to start the guest inside the Carrier network namespace.
+4. The API Server calls `ActivateSlot` on the node daemon. The daemon prepares an L1, L2, L3, or cold restore path and asks the gVisor wrapper to start the guest inside the Carrier network namespace.
 5. `ktd` runs HeldInit. It validates the lifecycle fence, injects tenant environment, resets guest identity, and resumes the workload.
 6. The node reports activation. The API Server commits `RUNNING` in PostgreSQL and publishes a Redis route fenced by `ExecutionID`, slot identity, and lifecycle identity.
 7. The caller receives the sandbox response and its access token. Subsequent traffic goes through the Gateway directly to the guest route.
@@ -107,6 +107,42 @@ make kind-down
 Cordon a worker with `kubectl cordon <node>` to stop new sandbox assignments and Carrier Pod provisioning there. Existing guests continue serving and can still checkpoint. A previously assigned lifecycle completes on its original worker after an API retry. To move a guest, suspend it and resume it on an eligible compatible worker. Use `kubectl uncordon <node>` to admit new work again.
 
 Fresh placement reads the Kubernetes Node and requires Ready status, no deletion timestamp and compatible scheduling taints. The bundled Carrier tolerates `dedicated=kontinue-sandbox:NoSchedule`. If all workers are unavailable, the API returns HTTP 503 and its reconciler retries pending creations.
+
+### Carrier egress on Kubernetes
+
+The Kubernetes manifests mount the `kontinue-carrier-egress` ConfigMap on the workers and deny new outbound connections by default. Customize its `policy.json` before deploying. To use another ConfigMap, mount the directory and set `KONTINUE_EGRESS_POLICY_FILE` or `--egress-policy-file` on every worker. To permit a service, specify its destination network, protocol and ports. For example, this policy permits HTTPS to one address.
+
+```json
+{
+  "deny": ["169.254.0.0/16"],
+  "allow": [{"cidr": "192.0.2.10/32", "protocol": "tcp", "ports": [443]}]
+}
+```
+
+Explicit denies take precedence. Include both address families used by the deployment and grant DNS explicitly when required. Loopback, established inbound replies and IPv6 neighbor discovery remain available for guest operation. Every new cold start, template builder, fork and restore installs the current filter before starting the guest. Running executions keep their installed filter. To apply a change to them, suspend and resume them on updated workers. Wait for ConfigMap projection on each worker before resuming. An invalid projection fails worker readiness and blocks new executions until repaired.
+
+To narrow access for a tenant, add a `tenants` object to the same file. Keys are the tenant names in the API credentials. For example, adding `"tenants":{"offline":{"allow":[]}}` to the policy above blocks outbound HTTPS for the `offline` tenant. Listed tenants can reach a destination only when both their policy and the top-level policy permit it. Unlisted tenants use the top-level policy. The API supplies the owner recorded on the sandbox or template, including when the gateway wakes a sandbox or the reconciler retries a build.
+
+To restrict a single sandbox, send an authenticated `POST /v1/sandboxes` with its usual create options and an `egressPolicy`. For example, this guest can open HTTPS connections to one address when both operator policies also permit the connection.
+
+```json
+{
+  "baseImage": "docker.io/kontinue/python-agent:dev",
+  "egressPolicy": {
+    "allow": [{"cidr": "192.0.2.10/32", "protocol": "tcp", "ports": [443]}]
+  }
+}
+```
+
+A fork inherits its source policy. To narrow one or more children, send `POST /v1/sandboxes/{id}/fork` and set `children[].egressPolicy` on those children. Explicit snapshots retain the source policy, execution generation and Carrier tier. You can restore by snapshot ID after deleting the source sandbox and its template. Older snapshots use the original template tier when available, or the default tier unless the request supplies one. Restoring with an omitted policy inherits it, requesting a broader policy still yields the intersection, and `{"allow":[]}` blocks all new outbound connections. A sandbox or snapshot response includes its stored sandbox-level rules. Each policy, including the computed intersection, supports up to 256 allow and deny entries combined and 64 ports per allow entry.
+
+The Go, Python and TypeScript SDKs accept the policy on the same create and fork operations. If all workers lack sandbox-policy support, the restricted request returns HTTP 503 and keeps its original ID until a capable worker is available. This requirement also applies with `--require-egress-policy=false`.
+
+To verify the lifecycle, run `python3 hack/test-sandbox-egress.py --api "$API_URL" --gateway "$GW_URL"` with `KONTINUE_TENANT_TOKEN` set. The drill starts an echo service inside its own guest. Its cluster and tenant profiles must permit TCP and UDP to Carrier addresses on ports 23841 and 23842. On a dedicated two-worker cluster, add `--move-on-resume --kubeconfig "$KUBECONFIG" --context "$CONTEXT"` to temporarily cordon the source worker and verify the restored guest on the other node.
+
+The API defaults to `--require-egress-policy=true`. It selects workers advertising Carrier egress and requests a protected activation bound to the resource owner. If every worker is ineligible, new sandbox and template requests return HTTP 503. Their original IDs resume processing when a capable worker registers. Deploy workers and API replicas from the same release. Suspend and resume older running guests to apply the policy. For unrestricted local development, run the API with `--require-egress-policy=false` and omit the policy file on the workers.
+
+This configuration uses the standalone gVisor driver with host networking inside the Carrier Pod's own network namespace. With `KONTINUE_HOST_NSENTER=true`, the worker needs the node PID namespace and Linux 5.6 or later with nf_tables and conntrack. The worker image supplies `ip`, `nft` and `nsenter`. The daemon verifies the CRI assignment and Pod IP, then pins the namespace through startup. It accepts both a named CNI namespace and the sandbox PID reported by CRI. Before advertising egress support, and periodically afterward, the worker installs a test filter in a disposable network namespace. A failed check withdraws readiness and protected placement until it passes. Verify the Linux packet filter in disposable namespaces with `KONTINUE_TEST_NETNS=1 go test -count=1 ./internal/egress` on a host with iproute2, util-linux, nftables, CAP_SYS_ADMIN and CAP_NET_ADMIN.
 
 ### Tenant authentication and rotation
 
@@ -280,7 +316,7 @@ The development standards document lists the milestone gate, which includes the 
 
 The implemented path covers template bake, memory-snapshot clone, exec, files, WebSocket PTY, suspend, resume, fork, and cross-node restore through MinIO. Per-request CPU and memory limits apply to the host cgroup. User processes run as uid 1000 and cannot become root through a user namespace.
 
-Egress allowlists and cold-start tuning remain open work. See [`docs/PLAN.md`](docs/PLAN.md) for the current milestone state, [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for component details, [`docs/TEMPLATE_TO_SANDBOX.md`](docs/TEMPLATE_TO_SANDBOX.md) for the template-to-sandbox path, and [`docs/DEVELOPMENT_STANDARDS.md`](docs/DEVELOPMENT_STANDARDS.md) for cross-language contracts and tracing rules.
+Workers enforce cluster, tenant and per-sandbox egress allowlists. Cold-start tuning is ongoing. [Progress ledger](docs/PLAN.md) · [Architecture](docs/ARCHITECTURE.md) · [Template-to-sandbox path](docs/TEMPLATE_TO_SANDBOX.md) · [Development standards](docs/DEVELOPMENT_STANDARDS.md)
 
 ## Community
 

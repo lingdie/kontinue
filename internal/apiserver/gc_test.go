@@ -144,3 +144,69 @@ func TestDeleteSupersedesInterruptedSnapshotIntents(t *testing.T) {
 		t.Fatalf("interrupted snapshot intents were not made GC candidates: candidates=%+v err=%v", candidates, err)
 	}
 }
+
+type beforeSandboxInsert struct {
+	store.MetadataStore
+	before func(context.Context) error
+}
+
+func (m beforeSandboxInsert) CreateSandbox(ctx context.Context, sb *store.SandboxRecord) error {
+	if err := m.before(ctx); err != nil {
+		return err
+	}
+	return m.MetadataStore.CreateSandbox(ctx, sb)
+}
+
+func TestRestorePinsSnapshotBeforeGCRechecksReachability(t *testing.T) {
+	withMetadataStores(t, func(t *testing.T, meta store.MetadataStore) {
+		ctx := t.Context()
+		id := "restore-pin-" + randHex(6)
+		snap := &store.SnapshotRecord{SnapshotID: id, TenantID: localTenant, Kind: protocol.SnapshotKindPersistent, BaseImage: "image", SourceExecutionID: 3}
+		if err := meta.CreateSnapshot(ctx, snap); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = meta.DeleteSnapshot(t.Context(), id) })
+		hook := beforeSandboxInsert{MetadataStore: meta, before: func(ctx context.Context) error {
+			// DELETE can retire the snapshot after the create request selected it.
+			if err := meta.MarkSnapshotSuperseded(ctx, id); err != nil {
+				return err
+			}
+			check, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
+			defer cancel()
+			unlock, err := meta.LockSnapshotSet(check, true)
+			if err == nil {
+				unlock()
+				return errors.New("GC could delete objects before the sandbox pinned the snapshot")
+			}
+			if check.Err() != context.DeadlineExceeded {
+				return err
+			}
+			return nil
+		}}
+		server := NewServer(ServerConfig{Meta: hook, Catalog: store.NewMemoryRuntimeCatalog()})
+		defer server.Close()
+		_, err := server.CreateSandbox(ctx, CreateSandboxRequest{SandboxID: id, SnapshotID: id})
+		if !errors.Is(err, store.ErrNoIdleCarrierSlot) {
+			t.Fatalf("create did not reach placement: %v", err)
+		}
+		t.Cleanup(func() { _ = meta.DeleteSandbox(t.Context(), id) })
+		// The lock is released before placement. The durable CREATING row now
+		// protects the snapshot, including while there is no worker capacity.
+		check, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		unlock, err := meta.LockSnapshotSet(check, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		candidates, err := meta.ListGCandidateSnapshots(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, candidate := range candidates {
+			if candidate.SnapshotID == id {
+				t.Fatal("a pinned snapshot remained eligible for deletion")
+			}
+		}
+	})
+}

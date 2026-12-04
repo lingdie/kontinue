@@ -243,6 +243,15 @@ func (s *Server) prepareFork(ctx context.Context, sourceID string, req *ForkSand
 				childID := ""
 				if i < len(req.Children) {
 					childID = req.Children[i].SandboxID
+					// Save any requested refinement before capture so retries use the
+					// same policy and invalid requests leave no pending fork.
+					if req.Children[i].EgressPolicy != nil {
+						policy, err := protocol.RestrictEgress(src.EgressPolicy, req.Children[i].EgressPolicy)
+						if err != nil {
+							return nil, err
+						}
+						fork.Children[i].EgressPolicy = policy
+					}
 				}
 				if childID == "" {
 					childID = fmt.Sprintf("%s-fork-%d-%s", sourceID, i+1, randHex(8))
@@ -319,7 +328,11 @@ func (s *Server) prepareFork(ctx context.Context, sourceID string, req *ForkSand
 		if config.Volumes != nil {
 			volumes = slices.Clone(config.Volumes)
 		}
-		children = append(children, &store.SandboxRecord{
+		policy := src.EgressPolicy
+		if config.EgressPolicy != nil {
+			policy = config.EgressPolicy
+		}
+		children = append(children, &store.SandboxRecord{EgressPolicy: policy.Clone(),
 			TenantID: src.TenantID, SandboxID: id, ForkOperationID: fork.OperationID, TemplateID: src.TemplateID, BaseImage: src.BaseImage, Tier: src.Tier,
 			State: store.SandboxStateCreating, ExecutionID: src.ExecutionID + 1, LifecycleID: "life-" + randHex(6),
 			OriginNodeID: snapshot.OriginNodeID, ActiveSnapshotID: snapshot.SnapshotID, BootstrapToken: snapshot.BootstrapToken,

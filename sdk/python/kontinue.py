@@ -99,7 +99,7 @@ def _create_payload(template: str | dict[str, Any] | None, options: dict[str, An
         source["idleTimeoutSeconds"] = max(1, math.ceil(float(source.pop("timeout"))))
     if "timeout_ms" in source:
         source["idleTimeoutSeconds"] = max(1, math.ceil(int(source.pop("timeout_ms")) / 1000))
-    for key in ("base_image", "cpu_millis", "memory_bytes", "allow_filesystem_only_fallback"):
+    for key in ("base_image", "sandbox_id", "snapshot_id", "idle_timeout_seconds", "cpu_millis", "memory_bytes", "allow_filesystem_only_fallback", "egress_policy"):
         if key in source:
             parts = key.split("_")
             camel_key = parts[0] + "".join(part.capitalize() for part in parts[1:])
@@ -193,7 +193,7 @@ class Client:
                 raise APIError(error.code, problem.get("code", ""), detail) from error
 
     def create_sandbox(self, **options: Any) -> dict[str, Any]:
-        return self._request("POST", "/v1/sandboxes", options)
+        return self._request("POST", "/v1/sandboxes", _create_payload(None, options))
 
     def list_sandboxes(self, *, state: str = "", template_id: str = "", cursor: str = "", limit: int = 100) -> dict[str, Any]:
         query = urllib.parse.urlencode({k: v for k, v in {"state": state, "templateId": template_id, "cursor": cursor, "limit": limit}.items() if v})
@@ -225,7 +225,11 @@ class Client:
         if env_vars:
             payload["envVars"] = env_vars
         if children:
-            payload["children"] = children
+            configs = [dict(child) for child in children]
+            for child in configs:
+                if "egress_policy" in child:
+                    child["egressPolicy"] = child.pop("egress_policy")
+            payload["children"] = configs
         return self._request("POST", f"/v1/sandboxes/{urllib.parse.quote(sandbox_id)}/fork", payload)
 
     def signed_file_url(self, sandbox_id: str, path: str, operation: str, expires_in_seconds: int = 300) -> dict[str, Any]:
@@ -705,7 +709,7 @@ class Sandbox:
     @classmethod
     def create(cls, template: str | dict[str, Any] | None = None, *, client: Client | None = None, **options: Any) -> "Sandbox":
         active_client = client or Client()
-        return cls(active_client, active_client._request("POST", "/v1/sandboxes", _create_payload(template, options)))
+        return cls(active_client, active_client.create_sandbox(**_create_payload(template, options)))
 
     @classmethod
     def connect(cls, sandbox_id: str, *, client: Client | None = None) -> "Sandbox":

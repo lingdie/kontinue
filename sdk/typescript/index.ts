@@ -22,7 +22,13 @@ export class CommandExitError extends Error {
   }
 }
 
+export type EgressPolicy = {
+  allow: Array<{ cidr: string; protocol: "tcp" | "udp"; ports: number[] }>
+  deny?: string[]
+}
+
 export type SandboxInfo = {
+  egressPolicy?: EgressPolicy
   sandboxId: string
   templateId?: string
   activeSnapshotId?: string
@@ -68,6 +74,7 @@ export type WebSocketLike = {
 export type WebSocketConstructor = new (url: string, protocols?: string | string[]) => WebSocketLike
 
 export type SandboxCreateOptions = {
+  egressPolicy?: EgressPolicy
   template?: string
   templateId?: string
   snapshotId?: string
@@ -298,7 +305,9 @@ export class Client {
     return new APIError(status, problem.code ?? "", problem.error ?? text)
   }
 
-  createSandbox(options: Record<string, unknown> = {}) { return this.request<SandboxInfo>("POST", "/v1/sandboxes", options) }
+  createSandbox(options: Record<string, unknown> = {}) {
+    return this.request<SandboxInfo>("POST", "/v1/sandboxes", options)
+  }
   listSandboxes(options: { state?: string; templateId?: string; cursor?: string; limit?: number } = {}) {
     const query = new URLSearchParams()
     for (const [key, value] of Object.entries({ state: options.state, templateId: options.templateId, cursor: options.cursor, limit: options.limit })) {
@@ -744,7 +753,7 @@ export class Sandbox {
   static async create(templateOrOptions?: string | SandboxCreateOptions, options: SandboxCreateOptions & { clientOptions?: ClientOptions } = {}): Promise<Sandbox> {
     const client = options.clientOptions ? new Client(options.clientOptions) : new Client()
     const { clientOptions: _clientOptions, ...createOptions } = options
-    const info = await client.request<SandboxInfo>("POST", "/v1/sandboxes", normalizeCreateOptions(templateOrOptions, createOptions))
+    const info = await client.createSandbox(normalizeCreateOptions(templateOrOptions, createOptions))
     return new Sandbox(client, info)
   }
 
@@ -816,7 +825,7 @@ export class SandboxResource {
     this.client = client
   }
   async create(templateOrOptions?: string | SandboxCreateOptions, options: SandboxCreateOptions = {}) {
-    const info = await this.client.request<SandboxInfo>("POST", "/v1/sandboxes", normalizeCreateOptions(templateOrOptions, options))
+    const info = await this.client.createSandbox(normalizeCreateOptions(templateOrOptions, options))
     return new Sandbox(this.client, info)
   }
   async connect(sandboxId: string) {

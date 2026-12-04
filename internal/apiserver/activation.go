@@ -17,6 +17,17 @@ import (
 
 var errActivationAdvanced = errors.New("execution advanced while waiting for its Carrier")
 
+// A capability heartbeat may outlive a worker rollout. Use a distinct method
+// so an older worker cannot ignore a required policy on an assigned slot.
+func hydrateAssignedSlot(ctx context.Context, node *protocol.NodeControlClient, req *protocol.ActivateSlotRequest, owner string, required bool) (*protocol.ActivateSlotResponse, error) {
+	if owner == "" {
+		owner = localTenant
+	}
+	req.EgressTenant = owner
+	req.RequireEgressPolicy = required
+	return node.ActivateSlot(ctx, req)
+}
+
 type activationLock struct {
 	release func()
 }
@@ -93,7 +104,7 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 		return nil, err
 	}
 	if sb.PendingPlacement == nil {
-		request := PlacementRequest{LifecycleID: sb.LifecycleID, Tier: sb.Tier, SnapshotID: sb.ActiveSnapshotID, OriginNodeID: sb.OriginNodeID, AllowFilesystemOnlyFallback: sb.AllowFilesystemOnlyFallback}
+		request := PlacementRequest{RequireEgressPolicy: s.cfg.RequireEgressPolicy || sb.EgressPolicy != nil, LifecycleID: sb.LifecycleID, Tier: sb.Tier, SnapshotID: sb.ActiveSnapshotID, OriginNodeID: sb.OriginNodeID, AllowFilesystemOnlyFallback: sb.AllowFilesystemOnlyFallback}
 		if sb.ActiveSnapshotID != "" {
 			snapshot, err := s.cfg.Meta.GetSnapshot(ctx, sb.ActiveSnapshotID)
 			if err != nil {
@@ -141,7 +152,7 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 		} else {
 			slot := dec.Slot
 			slot.NodeID, slot.NodeIP, slot.NodeGRPCAddr = dec.Node.NodeID, dec.Node.NodeIP, dec.Node.GRPCAddr
-			sb.PendingPlacement = &store.ActivationPlacement{Slot: slot, RestoreMode: dec.RestoreMode}
+			sb.PendingPlacement = &store.ActivationPlacement{Slot: slot, RestoreMode: dec.RestoreMode, RequireEgressPolicy: request.RequireEgressPolicy}
 			sb.CurrentNodeID, sb.CurrentSlotID = slot.NodeID, slot.SlotID
 			sb.CarrierPodNamespace, sb.CarrierPodName = slot.PodNamespace, slot.PodName
 			sb.PodIP = slot.PodIP
@@ -158,7 +169,8 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 		return nil, err
 	}
 	p := sb.PendingPlacement
-	if !p.HydrationStarted {
+	if !p.HydrationStarted || (s.cfg.RequireEgressPolicy && !p.RequireEgressPolicy) {
+		p.RequireEgressPolicy = p.RequireEgressPolicy || s.cfg.RequireEgressPolicy
 		p.HydrationStarted = true
 		if err := s.cfg.Meta.SaveSandbox(ctx, sb); err != nil {
 			return nil, err
@@ -168,10 +180,10 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 	if err != nil {
 		return nil, err
 	}
-	req := &protocol.HydrateSlotRequest{Slot: p.Slot, SandboxID: sb.SandboxID, ExecutionID: sb.ExecutionID, LifecycleID: sb.LifecycleID,
+	req := &protocol.ActivateSlotRequest{EgressPolicy: sb.EgressPolicy, Slot: p.Slot, SandboxID: sb.SandboxID, ExecutionID: sb.ExecutionID, LifecycleID: sb.LifecycleID,
 		TemplateID: sb.TemplateID, SnapshotID: sb.ActiveSnapshotID, RestoreMode: p.RestoreMode,
 		BaseImage: sb.BaseImage, BootstrapToken: sb.BootstrapToken, AccessToken: sb.AccessToken, EnvVars: sb.EnvVars, Volumes: mounts, CPUMillis: sb.CPUMillis, MemoryBytes: sb.MemoryBytes, DeferRoutePublication: true}
-	result, err := node.HydrateSlot(ctx, req)
+	result, err := hydrateAssignedSlot(ctx, node, req, sb.TenantID, p.RequireEgressPolicy)
 	if err != nil {
 		if status.Code(err) == codes.FailedPrecondition {
 			sb.State = store.SandboxStateFailed

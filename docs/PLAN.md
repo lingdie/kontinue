@@ -10,6 +10,15 @@
 
 The production target is a vendor-neutral Kubernetes cluster. Verification so far uses two arm64 Kind workers running the real gVisor runtime, PostgreSQL, Redis and MinIO.
 
+- A sandbox cloned from a warmed template reached its test guest on TCP and UDP. Its first fork inherited both protocols and its second fork narrowed access to TCP. The narrowed child kept that restriction after a gateway wake on the other worker. After deleting the source of the persistent snapshot, three restores verified inheritance, an attempted expansion and deny-all. A control guest reached all four test endpoints before and after the exercise.
+- Revision `04a8e2f` restored a golden checkpoint and three persistent clones on the standard sandbox endpoints after the source template was deleted. The fork child resumed on a different worker, and its restored clones retained the captured execution generation, Carrier tier and TCP-only policy or a requested deny-all policy. The Go race suite, Rust workspace tests, PostgreSQL/Redis integration, `go vet` and Linux amd64 and arm64 builds passed. The stock suite woke eight concurrent callers in 337 ms on these two Kind workers.
+- A concurrent deletion can retire a checkpoint after a create request has selected it. Tests against both metadata stores held physical collection until the pending sandbox durably referenced the selected checkpoint. The stock drill also removed its template and released its golden snapshot for collection.
+- The public create and fork endpoints accept the optional policy directly. The API passes the stored owner and policy in the same worker activation RPC for sandbox creation, template build, fork and restore. With an invalid policy projected on both workers, a restricted create returned HTTP 503 and retained its original ID in CREATING. Repairing the projection brought both workers back to Ready and the same sandbox served a guest command under its original deny-all policy. A generation-two snapshot made before the database recorded capture generations restored its guest file after source deletion and survived a further suspend and resume.
+- An operator Carrier egress policy enforced allowed and denied TCP and UDP requests against healthy services on both worker addresses during cold start, fork, cross-worker resume, template warmup and template clone. An invalid projected policy held a new sandbox in CREATING. After repair the same ID reached RUNNING with deny-all while a prior execution kept its original rules. A separate Linux dual-stack fixture exercised IPv4 and IPv6, replies to inbound requests and atomic replacement of the filter. [Worker configuration](../README.md#carrier-egress-on-kubernetes)
+- The bundled deployment starts with a deny-all policy and requires a worker that can install the filter before it advertises capacity for protected executions.
+- Two authenticated tenants could each connect to their own TCP and UDP fixture. The other tenant's fixture and ports outside the cluster allowlist were blocked. The second tenant kept its restrictions during template warmup, memory clone, fork and a gateway-triggered wake on the other worker. A dual-stack Linux regression verifies that a tenant cannot widen the worker policy and that reassigning the namespace removes the prior tenant chain.
+- A worker image missing `nft` became unready and withdrew its egress capability while its existing guest kept serving. With the healthy node cordoned, a new sandbox remained in CREATING. Replacing the faulty worker image let the same ID run there and preserved the earlier guest. The Linux fixture also verified the CRI sandbox PID namespace path and the worker's isolated kernel capability probe.
+
 - The API verified both kubelet serving certificates using a fixture CA and node IP subject alternative names. The API, gateway and both worker daemons then used a TLS-only Redis service requiring client certificates and ACL credentials. The stock create, fork, suspend and wake suite passed with both transports secured. Eight concurrent requests completed the shared wake in 98 ms in that run.
 - After taking the origin daemon offline, a destination worker restored a guest with 1 GiB of random resident memory. The first echo took 483 ms and the full checksum matched in 4.01 s. The guest retained its PID. The backing view copied zero bytes at preparation.
 - Killing the API during deletion left recovery work for the replacement. A receiver verified one signed deletion event, including after the owner retried DELETE. An injected PostgreSQL enqueue failure also rolled back the metadata deletion and its receipt.
@@ -89,7 +98,7 @@ The earlier 16-request, four-concurrent run also had all warm hits (19 initially
 
 **Cross-node wake with 1 GiB of resident data.** Three trials on `2d2f1cc` took the origin daemon offline, then verified an echo and the entire random buffer on the destination through a mounted ArenaFS view. Echo completed in 367.36, 413.08 and 373.34 ms. The matching PID and full-buffer SHA-256 returned in 4.55, 3.71 and 4.34 s respectively. The final runtime repeated the test in the reverse direction of the first trial. Sandbox `restart-625d36320885` returned its first echo in 470.00 ms. At 2.68 s, guest PID 5 returned the original SHA-256 `fac5aaa7ca70e06624e15c111408c5e2b7571276378fb3e0bc69a8a870020d09`. Explicit deletion removed the healthy FUSE mount and staging. Two of the four echoes exceeded 400 ms. The timings include the host Docker exec that starts the NodePort client.
 
-**Scope of the result.** The public tenant API, gateway, guest Unix identity and process-replacement cases are covered here. The worker disk, Carrier and runsc must survive for adoption. Losing an ArenaFS serving process quarantines that allocation and withdraws traffic. Rebuilding base images and templates deploys a newer ktd. Guest memory snapshots retain the binary they captured. Per-tenant network egress, loss of worker storage and failover of the control-plane databases remain separate work.
+**Scope of the result.** The public tenant API, gateway, guest Unix identity and process-replacement cases are covered here. The worker disk, Carrier and runsc must survive for adoption. Losing an ArenaFS serving process quarantines that allocation and withdraws traffic. Rebuilding base images and templates deploys a newer ktd. Guest memory snapshots retain the binary they captured. See the Kubernetes verification above for tenant egress and worker loss. Control-plane database failover remains open.
 
 **Reproduction on the prepared test cluster.** Set `KUBECONFIG` to the dedicated cluster, with two tenants in the Kind credentials Secret. For HTTP clients on this workstation, two separate `kubectl -n kontinue-system port-forward` processes exposed `svc/kontinue-apiserver 38281:8081` and `svc/kontinue-gateway 38280:8080`. Export the local tenant credential as `KONTINUE_TENANT_TOKEN` for the benchmark and demo, and the admin trace credential as `KONTINUE_TRACE_TOKEN` to retrieve the demo traces. The two fault harnesses use the control plane’s NodePorts so service replacement can interrupt an in-flight request.
 
@@ -199,7 +208,7 @@ For offline analysis, run `python3 hack/measure-kind-carrier.py --directory tmp/
 | **M1: Single-node snapshot and fast clone** | **100%** | Closed | Kind + gVisor clone **23.7ms–48ms**. User processes are uid 1000. `/v1/pty` is a WebSocket terminal. | Egress allowlist is deferred |
 | **M2: Control plane and auto-resume** | **100%** | Complete | Postgres advisory leader lock and `kt:inflight` idle exemption verified on Kind. | None |
 | **M3: Cross-node ArenaFS, P2P, prefetch** | **95%** | Independent MinIO. The view stays until sandbox release. | 1GB of random data. SHA-256 before and after restore is `2bd667fa429401ad3eba5c13e372b44aba3f7ac5c1ad7ee423d0d7cf8c0e9121`. 515/515 chunks landed on the destination. | First-instruction time is still above the 400ms target |
-| **M4: Fallback, GC, and benchmarks** | **90%** | Cold fallback, physical GC, and node ownership reconciliation are in | Incompatible hardware uses the opt-in standalone filesystem-only path. The CRI overlay remains open. | Multi-tenant nftables and GPU remain deferred |
+| **M4: Fallback, GC, and benchmarks** | **90%** | Cold fallback, physical GC, and node ownership reconciliation are in | Incompatible hardware uses the opt-in standalone filesystem-only path. The CRI overlay remains open. | Cluster, tenant and sandbox egress verified on two workers. GPU remains deferred |
 
 ---
 
@@ -292,7 +301,8 @@ flowchart TB
 - [x] **M4.1 Cold carrier fallback.** When Redis has no idle slot, the API binds a new Carrier Pod to a compatible worker. Discovery assigns the ready Pod to its waiting lifecycle. The watcher uses CRI start events and a 100 ms polling fallback. The carrier image starts `pause`. See the cold burst follow-up for current results.
 - [x] **M4.2 GC and heal.** After Postgres metadata is deleted, `RunEvictionAndGCSweep` builds the live BLAKE3 set from remaining manifests and deletes unreferenced CAS objects. On startup, the node verifies each journaled owner against CRI, runsc, the guest, and the restore view before restoring routing. [Recovery evidence](NODE_RECOVERY.md)
 - [x] **M4.3 Manifests and benches.** `deploy/00` through `deploy/05`, `hack/deploy-kind.sh`, `hack/e2e-kind-test.sh`, `examples/demo_lifecycle.py`, and `hack/benchmark_overflow.py` (`overflow`, `warm-only`, `sustained-qps`, plus a JSON report with QPS, span rollup, and carrier RSS).
-- [ ] **After M4.** Per-sandbox nftables allowlists on the Carrier netns. GPU `cuda-checkpoint`.
+- [x] Per-sandbox nftables allowlists on the Carrier netns, including inheritance across fork, snapshot and restore.
+- [ ] **After M4.** GPU `cuda-checkpoint`.
 
 ---
 
@@ -305,7 +315,7 @@ Working path: template bake, memory clone, exec, files, suspend, resume, fork, g
 | Defect | Evidence | Status |
 | :--- | :--- | :--- |
 | Create after the warm pool is empty takes about 1.3–3.5s | Kind overflow bench. Time is in Kubelet and CNI. | Known limit. Not scheduled. |
-| A sandbox can reach the node Kubernetes API | A live connection to `192.168.97.4:6443` | Deferred until network isolation |
+| A sandbox can reach node-local services with unrestricted networking | A live connection to `192.168.97.4:6443` in the original setup | Configure the Carrier egress allowlist on each worker. The deny-all profile blocks new TCP and UDP connections to node addresses. |
 | Old templates break after a spec change | OCI args or capability changes fail `validateRestoreSpec` | Rebake templates after a spec change |
 
 ### 3.2 Unfinished code
@@ -315,7 +325,7 @@ Working path: template bake, memory clone, exec, files, suspend, resume, fork, g
 - Cold Carrier discovery uses CRI start events with periodic checks to cover missed events.
 - The 1GB random-buffer digest matches before and after restore, and all 515 chunks landed on the destination. The view unmounts when the sandbox is released, and that close deletes the view directory and the staging directory. An interrupted ArenaFS server leaves its allocation quarantined across daemon restart.
 
-Out of scope: CRI-compatible heterogeneous filesystem-only restore, `hostNetwork` Carriers, and GPU snapshots. The standalone gVisor driver supports the opt-in rootfs path. The network allowlist waits.
+Out of scope: CRI-compatible heterogeneous filesystem-only restore, `hostNetwork` Carriers, and GPU snapshots. The standalone gVisor driver supports the opt-in rootfs path and an operator Carrier egress policy.
 
 ### 3.3 Route, verified on Kind on 2026-11-20
 
@@ -323,7 +333,7 @@ Out of scope: CRI-compatible heterogeneous filesystem-only restore, `hostNetwork
 2. **No fake root inside the sandbox.** Before `exec`, the user process drops `DAC_OVERRIDE`, `KILL`, `NET_RAW`, `SYS_CHROOT`, and `MKNOD`. Seccomp rejects `unshare` and `clone` when the flags include `CLONE_NEWUSER`. If the kernel accepts seccomp user notifications, `ktd` also checks `clone3` flags. On Kind, `unshare --user` returns `Operation not permitted`. `CapBnd=0000000020000419` (`CHOWN`, `FOWNER`, `FSETID`, `NET_BIND_SERVICE`, `AUDIT_WRITE`). `/etc/shadow` is unreadable. Python threads still start.
 3. **Interactive terminal.** `GET /v1/pty` completes the WebSocket handshake and calls `openpty`. The gateway forwards the upgrade. Kind returned `101` and the command output `pty-ok`.
 4. **Cross-node restore.** `CAS_HTTP_URL` points at in-cluster MinIO. The ArenaFS view stays mounted after `runsc wait --restore` and is released with the sandbox, so a later read can still fetch a page from MinIO. A 1GB random buffer was checksummed, local chunks were deleted, and the origin node was taken offline. The same process hashed the buffer again and got `2bd667fa429401ad3eba5c13e372b44aba3f7ac5c1ad7ee423d0d7cf8c0e9121`. All 515 chunks were on the destination. The resume API returned in 0.40s.
-5. **Network isolation.** An egress allowlist on the Carrier netns. Not started.
+5. **Network isolation.** Each configured worker installs the applicable cluster, tenant and sandbox rules in the assigned Carrier netns before starting the guest.
 6. **Cold start.** Only if an empty warm pool becomes a real complaint. The lever is a pre-warmed sandbox pool, not more Kubelet tuning.
 
 ## 4. Kubelet sandbox cold path (not scheduled)
@@ -349,7 +359,6 @@ The following priority decision records the current delivery order. P0 items rem
 
 ### Deferred P0 security work
 
-- Per-sandbox egress allowlists and deny rules, including blocking access to the node Kubernetes API.
 - Secret management outside the guest and short-lived workload identity.
 - A security-boundary decision for moving from gVisor and Carrier Pod isolation to a per-sandbox microVM boundary, or documenting the supported threat model.
 

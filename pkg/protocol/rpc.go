@@ -61,6 +61,7 @@ type RouteRecord struct {
 
 // NodeHeartbeat is published periodically by kontinued into Redis for Best-of-K placement.
 type NodeHeartbeat struct {
+	CarrierEgress     bool                     `json:"carrierEgress,omitempty"`
 	FilesystemRestore bool                     `json:"filesystemRestore,omitempty"`
 	NodeID            string                   `json:"nodeId"`
 	NodeIP            string                   `json:"nodeIp"`
@@ -114,7 +115,10 @@ type ExecuteCheckpointResponse struct {
 	ArenaTier   string           `json:"arenaTier"`
 }
 
-type HydrateSlotRequest struct {
+type ActivateSlotRequest struct {
+	RequireEgressPolicy   bool              `json:"requireEgressPolicy,omitempty"`
+	EgressPolicy          *EgressPolicy     `json:"egressPolicy,omitempty"`
+	EgressTenant          string            `json:"egressTenant,omitempty"`
 	DeferRoutePublication bool              `json:"deferRoutePublication,omitempty"`
 	Slot                  CarrierSlot       `json:"slot"`
 	SandboxID             string            `json:"sandboxId"`
@@ -150,7 +154,7 @@ func (v VolumeMount) Valid() bool {
 	return ValidVolumeID(v.VolumeID) && path.IsAbs(v.MountPath) && !strings.ContainsRune(v.MountPath, 0)
 }
 
-type HydrateSlotResponse struct {
+type ActivateSlotResponse struct {
 	RestoreViewCopiedBytes *int64 `json:"restoreViewCopiedBytes,omitempty"`
 	SandboxID              string `json:"sandboxId"`
 	ExecutionID            int64  `json:"executionId"`
@@ -207,7 +211,7 @@ type ResyncIdleCarriersResponse struct {
 type NodeControlServer interface {
 	PrepareCheckpoint(context.Context, *PrepareCheckpointRequest) (*PrepareCheckpointResponse, error)
 	ExecuteCheckpoint(context.Context, *ExecuteCheckpointRequest) (*ExecuteCheckpointResponse, error)
-	HydrateSlot(context.Context, *HydrateSlotRequest) (*HydrateSlotResponse, error)
+	ActivateSlot(context.Context, *ActivateSlotRequest) (*ActivateSlotResponse, error)
 	ReleaseSlot(context.Context, *ReleaseSlotRequest) (*ReleaseSlotResponse, error)
 	PrewarmTemplate(context.Context, *PrewarmTemplateRequest) (*PrewarmTemplateResponse, error)
 	GetLatestSnapshotResult(context.Context, *GetLatestSnapshotResultRequest) (*GetLatestSnapshotResultResponse, error)
@@ -237,7 +241,7 @@ var NodeControlServiceDesc = grpc.ServiceDesc{
 	Methods: []grpc.MethodDesc{
 		{MethodName: "PrepareCheckpoint", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/PrepareCheckpoint", NodeControlServer.PrepareCheckpoint)},
 		{MethodName: "ExecuteCheckpoint", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/ExecuteCheckpoint", NodeControlServer.ExecuteCheckpoint)},
-		{MethodName: "HydrateSlot", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/HydrateSlot", NodeControlServer.HydrateSlot)},
+		{MethodName: "ActivateSlot", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/ActivateSlot", NodeControlServer.ActivateSlot)},
 		{MethodName: "ReleaseSlot", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/ReleaseSlot", NodeControlServer.ReleaseSlot)},
 		{MethodName: "PrewarmTemplate", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/PrewarmTemplate", NodeControlServer.PrewarmTemplate)},
 		{MethodName: "GetLatestSnapshotResult", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/GetLatestSnapshotResult", NodeControlServer.GetLatestSnapshotResult)},
@@ -275,8 +279,8 @@ func (c *NodeControlClient) ExecuteCheckpoint(ctx context.Context, req *ExecuteC
 	return invokeJSON[ExecuteCheckpointRequest, ExecuteCheckpointResponse](ctx, c.cc, "/kontinue.node.v1.NodeControlService/ExecuteCheckpoint", req, opts...)
 }
 
-func (c *NodeControlClient) HydrateSlot(ctx context.Context, req *HydrateSlotRequest, opts ...grpc.CallOption) (*HydrateSlotResponse, error) {
-	return invokeJSON[HydrateSlotRequest, HydrateSlotResponse](ctx, c.cc, "/kontinue.node.v1.NodeControlService/HydrateSlot", req, opts...)
+func (c *NodeControlClient) ActivateSlot(ctx context.Context, req *ActivateSlotRequest, opts ...grpc.CallOption) (*ActivateSlotResponse, error) {
+	return invokeJSON[ActivateSlotRequest, ActivateSlotResponse](ctx, c.cc, "/kontinue.node.v1.NodeControlService/ActivateSlot", req, opts...)
 }
 
 func (c *NodeControlClient) ReleaseSlot(ctx context.Context, req *ReleaseSlotRequest, opts ...grpc.CallOption) (*ReleaseSlotResponse, error) {

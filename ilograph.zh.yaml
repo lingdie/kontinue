@@ -239,7 +239,7 @@ perspectives:
         - to: Kontinue 节点守护进程
           label: 激活槽位
           description: |
-            API 发送 HydrateSlot 请求，包含槽位、快照、执行栅栏、访问令牌与环境变量。
+            API 发送 ActivateSlot 请求，包含槽位、快照、执行栅栏、访问令牌与环境变量。
             ##### internal/apiserver/activation.go:137
         - to: Arena 管理器
           label: 准备内存视图

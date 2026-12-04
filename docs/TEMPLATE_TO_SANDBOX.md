@@ -2,7 +2,7 @@
 
 > See [ARCHITECTURE.md](./ARCHITECTURE.md) for components, [PLAN.md](./PLAN.md) for progress, and [DEVELOPMENT_STANDARDS.md](./DEVELOPMENT_STANDARDS.md) for language rules.
 > APIs: `POST /v1/templates` bakes a template. `POST /v1/sandboxes` clones it.
-> Code: the template builder in `internal/apiserver/template.go`, `CreateSandbox` in `internal/apiserver/server.go`, `HydrateSlot` in `internal/node/hydrator/service.go`, `PrepareRestoreView` in `internal/node/arena/manager.go`, plus `crates/kontinue-runsc` and `crates/ktd`.
+> Code: the template builder in `internal/apiserver/template.go`, `CreateSandbox` in `internal/apiserver/server.go`, `ActivateSlot` in `internal/node/hydrator/service.go`, `PrepareRestoreView` in `internal/node/arena/manager.go`, plus `crates/kontinue-runsc` and `crates/ktd`.
 
 ---
 
@@ -31,7 +31,7 @@ sequenceDiagram
     API->>DB: Persist CREATING and generation
     API->>Redis: Reserve Carrier for this lifecycle
     API->>DB: Commit exact slot assignment
-    API->>Node: HydrateSlot
+    API->>Node: ActivateSlot
     Node->>Node: PrepareRestoreView L1, L2, or L3
     Node->>Runsc: OCI create and start
     Runsc->>Runsc: Rewrite start to runsc restore --background
@@ -83,7 +83,7 @@ Tenant secrets such as `OPENAI_API_KEY` are not in `pages.img`. `POST /internal/
 | Claim | Redis Lua `SPOP` |
 | Empty pool | Bind a new Carrier Pod with `pod.Spec.NodeName`, skipping the scheduler |
 
-The API calls `HydrateSlot` with the slot, snapshot, tokens, and env.
+The API calls `ActivateSlot` with the slot, snapshot, tokens, and env.
 
 ### 4.2 Build the restore view
 
@@ -134,7 +134,7 @@ The API commits `RUNNING` in PostgreSQL after the node acknowledges activation. 
 
 ## 5. Fork and resume
 
-Fork and resume use the same `HydrateSlot` path. Only the snapshot id and execution id change.
+Fork and resume use the same `ActivateSlot` path. Only the snapshot id and execution id change.
 
 | Call | Snapshot | ExecutionID |
 | :--- | :--- | :--- |
@@ -152,7 +152,7 @@ Fork and resume use the same `HydrateSlot` path. Only the snapshot id and execut
 | Create | `internal/apiserver/server.go` `CreateSandbox` |
 | Placement | `internal/apiserver/placement.go` `SelectAndClaimSlot` |
 | Replenish | `internal/apiserver/replenisher.go` |
-| Hydrate | `internal/node/hydrator/service.go` `HydrateSlot` |
+| Hydrate | `internal/node/hydrator/service.go` `ActivateSlot` |
 | gVisor driver | `internal/node/hydrator/driver_gvisor.go` |
 | Carrier watch | `internal/node/hydrator/watcher.go` |
 | Arena tiers | `internal/node/arena/manager.go` `PrepareRestoreView` |

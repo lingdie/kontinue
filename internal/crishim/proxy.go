@@ -185,7 +185,7 @@ func (p *Proxy) CheckpointContainer(ctx context.Context, req *runtimeapi.Checkpo
 }
 
 // ListContainers hides replaced Carrier Pod placeholder containers and aligns io.kubernetes.container.hash
-// so Kubelet PLEG never triggers unwanted container restarts after HydrateSlot.
+// so Kubelet PLEG never triggers unwanted container restarts after ActivateSlot.
 func (p *Proxy) ListContainers(ctx context.Context, req *runtimeapi.ListContainersRequest) (*runtimeapi.ListContainersResponse, error) {
 	resp, err := p.upstreamRuntime.ListContainers(ctx, req)
 	if err != nil {

@@ -200,7 +200,7 @@ func (m *MemoryMetadataStore) insertSnapshotLocked(snap *SnapshotRecord, event W
 	if err := m.buildWebhookLocked(snap.TenantID, event); err != nil {
 		return err
 	}
-	m.snapshots[snap.SnapshotID] = *snap
+	m.snapshots[snap.SnapshotID] = cloneSnapshot(*snap)
 	return nil
 }
 
@@ -211,7 +211,7 @@ func (m *MemoryMetadataStore) GetSnapshot(_ context.Context, snapshotID string) 
 	if !ok {
 		return nil, ErrNotFound
 	}
-	cp := s
+	cp := cloneSnapshot(s)
 	return &cp, nil
 }
 
@@ -251,7 +251,7 @@ func (m *MemoryMetadataStore) ListGCandidateSnapshots(_ context.Context) ([]Snap
 	var out []SnapshotRecord
 	for _, s := range m.snapshots {
 		if s.Superseded && !referencedBySandbox[s.SnapshotID] && !referencedAsParent[s.SnapshotID] && !referencedByTemplate[s.SnapshotID] {
-			out = append(out, s)
+			out = append(out, cloneSnapshot(s))
 		}
 	}
 	return out, nil
@@ -287,7 +287,7 @@ func (m *MemoryMetadataStore) ListAllSnapshots(_ context.Context) ([]SnapshotRec
 	defer m.mu.RUnlock()
 	out := make([]SnapshotRecord, 0, len(m.snapshots))
 	for _, s := range m.snapshots {
-		out = append(out, s)
+		out = append(out, cloneSnapshot(s))
 	}
 	return out, nil
 }
@@ -562,7 +562,13 @@ func (m *MemoryMetadataStore) DeleteVolume(_ context.Context, v *VolumeRecord) e
 	return nil
 }
 
+func cloneSnapshot(in SnapshotRecord) SnapshotRecord {
+	in.EgressPolicy = in.EgressPolicy.Clone()
+	return in
+}
+
 func cloneSandbox(in SandboxRecord) SandboxRecord {
+	in.EgressPolicy = in.EgressPolicy.Clone()
 	if in.RestoreViewCopiedBytes != nil {
 		size := *in.RestoreViewCopiedBytes
 		in.RestoreViewCopiedBytes = &size
@@ -601,6 +607,7 @@ func cloneForkChildren(children []ForkChildConfig) []ForkChildConfig {
 	out := make([]ForkChildConfig, len(children))
 	for i, child := range children {
 		out[i] = child
+		out[i].EgressPolicy = child.EgressPolicy.Clone()
 		out[i].EnvVars = maps.Clone(child.EnvVars)
 		out[i].Metadata = maps.Clone(child.Metadata)
 		out[i].Volumes = slices.Clone(child.Volumes)
