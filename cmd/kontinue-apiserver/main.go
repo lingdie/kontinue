@@ -32,6 +32,8 @@ func main() {
 		redisAddr       = config.EnvString(flag.CommandLine, "redis-addr", "Redis host:port or connection URL (REDIS_URL, REDIS_ADDR)", "REDIS_URL", "REDIS_ADDR")
 		namespace       = flag.String("carrier-namespace", "default", "Namespace hosting pre-warmed Carrier Pods")
 		carrierImg      = flag.String("carrier-image", "kontinue/carrier:dev", "Placeholder container image for Carrier Pods")
+		maxForkChildren = flag.Int("max-fork-children", apiserver.DefaultMaxForkChildren, "Maximum children in a newly accepted fork")
+		forkParallelism = flag.Int("fork-parallelism", apiserver.DefaultForkParallelism, "Concurrent branch activations across fork requests per API replica")
 		minIdleSlots    = flag.Int("min-idle-slots", 4, "Minimum pre-warmed Carrier Pods maintained per node")
 		idleBurstBuffer = flag.Int("idle-burst-buffer", 2, "Extra idle Carrier Pods above min-idle maintained asynchronously")
 		coldBurstExtra  = flag.Int("cold-burst-extra", 1, "Extra Carrier Pods created on each cold allocate")
@@ -41,6 +43,9 @@ func main() {
 		localCASRoot    = flag.String("local-cas-fallback", os.Getenv("LOCAL_CAS_ROOT"), "Local/shared CAS root for physical GC")
 	)
 	flag.Parse()
+	if *maxForkChildren < 1 || *forkParallelism < 1 {
+		log.Fatal("fork limits must be positive")
+	}
 	if *pgDSN == "" && !*allowMemory {
 		log.Fatal("configure POSTGRES_DSN or --postgres-dsn; local development can set --allow-in-memory-stores")
 	}
@@ -135,6 +140,8 @@ func main() {
 		log.Fatalf("configure kubelet checkpoint TLS: %v", err)
 	}
 	srv := apiserver.NewServer(apiserver.ServerConfig{
+		MaxForkChildren:  *maxForkChildren,
+		ForkParallelism:  *forkParallelism,
 		NodeRPC:          nodeRPC,
 		TraceCredentials: telemetry.OperatorCredentialsFromEnv(),
 		TenantKeyFile:    keys,

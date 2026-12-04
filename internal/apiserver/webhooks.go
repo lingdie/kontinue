@@ -142,36 +142,20 @@ func (s *Server) handleWebhookByID(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-type webhookEvent struct {
-	ID        string    `json:"id"`
-	Type      string    `json:"type"`
-	CreatedAt time.Time `json:"createdAt"`
-	Data      any       `json:"data"`
+func recordEvent[T, R any](kind string, record *T, project func(*T) R) store.WebhookBuilder {
+	return func() (store.WebhookEvent, error) { return store.NewWebhookEvent(kind, project(record)) }
 }
 
-func encodeWebhookEvent(eventType string, data any) (store.WebhookEvent, error) {
-	event := webhookEvent{ID: "evt-" + randHex(12), Type: eventType, CreatedAt: time.Now().UTC(), Data: data}
-	payload, err := json.Marshal(event)
-	return store.WebhookEvent{ID: event.ID, Type: event.Type, Payload: payload}, err
-}
-
-func (s *Server) emitWebhookEvent(ctx context.Context, tenant, eventType string, data any) {
-	event, err := encodeWebhookEvent(eventType, data)
+func (s *Server) enqueueWebhookEvent(ctx context.Context, tenant, eventType string, data any) error {
+	event, err := store.NewWebhookEvent(eventType, data)
 	if err != nil {
-		log.Printf("encode webhook event %s: %v", event.ID, err)
-		return
+		return err
 	}
-	// A client disconnect after the lifecycle write must not cancel enqueue.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
 	added, err := s.cfg.Meta.EnqueueWebhookEvent(ctx, tenant, event.ID, event.Type, event.Payload)
-	if err != nil {
-		log.Printf("enqueue webhook event %s: %v", event.ID, err)
-		return
-	}
-	if added {
+	if err == nil && added {
 		s.wakeWebhookWorker()
 	}
+	return err
 }
 
 func (s *Server) wakeWebhookWorker() {

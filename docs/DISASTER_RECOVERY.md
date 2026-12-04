@@ -6,7 +6,7 @@ This procedure recovers acknowledged, suspended sandboxes and their shared volum
 
 1. Keep an administrative path to the source API. Drain public traffic, including gateway requests that can wake guests, and stop external automation. Suspend each running sandbox through the API. Let template builds, pending forks, deletions and snapshot publication finish. Record the source replica counts and worker selection before stopping workloads.
 2. Stop the gateway, API replicas, maintenance jobs and worker daemons. Wait for their Pods to exit. Also quiesce any other writer to the volume root or bucket. Keep PostgreSQL and the storage services available to the backup client. Verify both queries below return zero. Investigate any returned work and repeat the quiesce after resolving it.
-3. Record the snapshot, sandbox, template and volume inventories with the backup. Supply PostgreSQL connection settings through a protected service file or mounted credentials. Dump the complete database, including outbox rows, ownership and deletion receipts. Copy the entire CAS prefix and the complete shared volume root to independent storage.
+3. Record the snapshot, sandbox, template and volume inventories with the backup. Supply PostgreSQL connection settings through a protected service file or mounted credentials. Dump the complete database, including snapshot name claims, pending fork notifications, outbox rows, ownership and deletion receipts. Copy the entire CAS prefix and the complete shared volume root to independent storage.
 4. Preserve the tenant credential configuration, the ordered file URL signing keys (including verification keys retained for unexpired links) and the secrets required by enabled integrations, including encryption or signing keys held outside PostgreSQL. Keep versioned deployment settings, compatible runsc and shim builds, worker architecture/CPU requirements and the exact guest and Carrier image digests available independently of the source registry. Encrypt the backup and secret copies and keep the checksum inventory in a separately trusted location.
 
 ```sql
@@ -15,6 +15,7 @@ WHERE b.state <> 'SUSPENDED'
    OR NOT EXISTS (SELECT 1 FROM kt_snapshots s WHERE s.snapshot_id = b.active_snapshot_id)
    OR coalesce(b.payload_json->>'currentSlotId', '') <> ''
    OR coalesce(b.payload_json->>'pendingSnapshotId', '') <> ''
+   OR coalesce(b.payload_json->>'pendingPersistentSnapshotId', '') <> ''
    OR b.payload_json->>'pendingPlacement' IS NOT NULL
    OR b.payload_json->>'pendingFork' IS NOT NULL;
 

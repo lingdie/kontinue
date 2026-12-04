@@ -134,7 +134,7 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 		dec, err := s.cfg.Placement.selectAndClaimSlot(ctx, request, wait)
 		if errors.Is(err, errActivationAdvanced) {
 			if sb.State == store.SandboxStateRunning {
-				return sb, nil
+				return s.replaySandbox(ctx, sb)
 			}
 		} else if err != nil {
 			return nil, err
@@ -196,10 +196,20 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 	sb.ArenaTier = result.ArenaTier
 	sb.RestoreViewCopiedBytes = result.RestoreViewCopiedBytes
 	sb.OriginNodeID = sb.CurrentNodeID
+	var event store.WebhookBuilder
+	switch {
+	case sb.State == store.SandboxStateResuming:
+		event = recordEvent("sandbox.resumed", sb, publicSandbox)
+	case sb.ForkOperationID == "":
+		event = recordEvent("sandbox.created", sb, publicSandbox)
+	}
 	sb.State = store.SandboxStateRunning
 	sb.PendingPlacement = nil
-	if err := s.cfg.Meta.SaveSandbox(ctx, sb); err != nil {
+	if err := s.cfg.Meta.SaveSandboxWithEvent(ctx, sb, event); err != nil {
 		return nil, err
+	}
+	if event != nil {
+		s.wakeWebhookWorker()
 	}
 	route := protocol.RouteRecord{NodeID: sb.CurrentNodeID, NodeIP: p.Slot.NodeIP, NodeGRPCAddr: p.Slot.NodeGRPCAddr, SlotID: sb.CurrentSlotID,
 		SandboxID: sb.SandboxID, ExecutionID: sb.ExecutionID, LifecycleID: sb.LifecycleID, CarrierPodName: sb.CarrierPodName, PodNamespace: sb.CarrierPodNamespace, PodIP: sb.PodIP, StartedAt: time.Now().UTC()}

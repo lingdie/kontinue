@@ -150,6 +150,7 @@ type SandboxRecord struct {
 	ExecutionID                 int64                  `json:"executionId"`
 	LifecycleID                 string                 `json:"lifecycleId"`
 	PendingSnapshotID           string                 `json:"pendingSnapshotId,omitempty"`
+	PendingPersistentSnapshotID string                 `json:"pendingPersistentSnapshotId,omitempty"`
 	ActiveSnapshotID            string                 `json:"activeSnapshotId,omitempty"`
 	CurrentNodeID               string                 `json:"currentNodeId,omitempty"`
 	OriginNodeID                string                 `json:"originNodeId,omitempty"`
@@ -218,12 +219,14 @@ type MetadataStore interface {
 	SaveTemplateBuild(ctx context.Context, tpl *TemplateRecord) error
 	ListPendingTemplateIDs(ctx context.Context) ([]string, error)
 	ListTemplates(ctx context.Context) ([]TemplateRecord, error)
-	UpdateTemplate(ctx context.Context, tpl *TemplateRecord) error
+	UpdateTemplate(ctx context.Context, tpl *TemplateRecord, event WebhookBuilder) error
 	DeleteTemplate(ctx context.Context, templateID string) error
 
 	// LockSnapshotSet lets publications overlap and excludes physical collection.
 	LockSnapshotSet(ctx context.Context, exclusive bool) (release func(), err error)
 	CreateSnapshot(ctx context.Context, snap *SnapshotRecord) error
+	ClaimSnapshot(ctx context.Context, c SnapshotCapture) (published bool, err error)
+	PublishSnapshot(ctx context.Context, c SnapshotCapture, snap *SnapshotRecord, event WebhookBuilder) error
 	GetSnapshot(ctx context.Context, snapshotID string) (*SnapshotRecord, error)
 	MarkSnapshotSuperseded(ctx context.Context, snapshotID string) error
 	ListGCandidateSnapshots(ctx context.Context) ([]SnapshotRecord, error)
@@ -235,9 +238,14 @@ type MetadataStore interface {
 	GetSandbox(ctx context.Context, sandboxID string) (*SandboxRecord, error)
 	ListSandboxes(ctx context.Context) ([]SandboxRecord, error)
 	ListSandboxPage(ctx context.Context, q SandboxPageQuery) ([]SandboxRecord, string, error)
+	SandboxNamesTaken(ctx context.Context, ids []string) (bool, error)
+	CancelConflictingFork(ctx context.Context, sourceID, operationID string) error
 	CommitFork(ctx context.Context, source *SandboxRecord, children []*SandboxRecord) error
+	ListForkEventIntents(ctx context.Context) ([]ForkEventIntent, error)
+	FinishForkEvent(ctx context.Context, operationID string, event WebhookBuilder) error
 	GetForkReceipt(ctx context.Context, sourceID, requestKey string) (*ForkReceipt, error)
 	SaveSandbox(ctx context.Context, sbx *SandboxRecord) error
+	SaveSandboxWithEvent(ctx context.Context, sbx *SandboxRecord, event WebhookBuilder) error
 	ListSandboxesToSweep(ctx context.Context) ([]SandboxRecord, error)
 	DeleteSandbox(ctx context.Context, sandboxID string) error
 	DeleteSandboxWithEvent(ctx context.Context, sandboxID string, event WebhookEvent) (queued bool, err error)

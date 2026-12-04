@@ -3,12 +3,73 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 )
+
+// WebhookBuilder projects the mutated record after its store-assigned timestamps
+// are set. The store commits the write and the encoded deliveries together.
+type WebhookBuilder func() (WebhookEvent, error)
+
+func (s *PostgresMetadataStore) writeAndEnqueue(ctx context.Context, tenant string, write func(sqlExecutor) error, build WebhookBuilder) error {
+	if build == nil {
+		return write(s.pool)
+	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := write(tx); err != nil {
+			return err
+		}
+		return enqueueBuiltWebhook(ctx, tx, tenant, build)
+	})
+}
+
+func enqueueBuiltWebhook(ctx context.Context, db sqlExecutor, tenant string, build WebhookBuilder) error {
+	if build == nil {
+		return nil
+	}
+	event, err := build()
+	if err != nil {
+		return err
+	}
+	_, err = enqueueWebhook(ctx, db, ownerID(tenant), event)
+	return err
+}
+
+// Call only after validating the write, immediately before changing the record
+// under the same mutex. Encoding can fail without publishing either result.
+func (m *MemoryMetadataStore) buildWebhookLocked(tenant string, build WebhookBuilder) error {
+	if build == nil {
+		return nil
+	}
+	event, err := build()
+	if err != nil {
+		return err
+	}
+	m.enqueueWebhookLocked(ownerID(tenant), event)
+	return nil
+}
+
+// NewWebhookEvent encodes the immutable payload delivered to each subscriber.
+func NewWebhookEvent(eventType string, data any) (WebhookEvent, error) {
+	var id [12]byte
+	rand.Read(id[:])
+	event := WebhookEvent{ID: "evt-" + hex.EncodeToString(id[:]), Type: eventType}
+	body := struct {
+		ID        string    `json:"id"`
+		Type      string    `json:"type"`
+		CreatedAt time.Time `json:"createdAt"`
+		Data      any       `json:"data"`
+	}{event.ID, eventType, time.Now().UTC(), data}
+	var err error
+	event.Payload, err = json.Marshal(body)
+	return event, err
+}
 
 // A subscription matches an event by exact name, namespace wildcard or "*".
 func webhookSelectors(eventType string) []string {
@@ -28,7 +89,11 @@ const enqueueWebhookSQL = `
 		ON CONFLICT DO NOTHING`
 
 func (s *PostgresMetadataStore) EnqueueWebhookEvent(ctx context.Context, tenant, eventID, eventType string, payload []byte) (bool, error) {
-	tag, err := s.pool.Exec(ctx, enqueueWebhookSQL, tenant, eventID, payload, webhookSelectors(eventType))
+	return enqueueWebhook(ctx, s.pool, tenant, WebhookEvent{ID: eventID, Type: eventType, Payload: payload})
+}
+
+func enqueueWebhook(ctx context.Context, db sqlExecutor, tenant string, event WebhookEvent) (bool, error) {
+	tag, err := db.Exec(ctx, enqueueWebhookSQL, tenant, event.ID, event.Payload, webhookSelectors(event.Type))
 	return tag.RowsAffected() > 0, err
 }
 
@@ -75,21 +140,21 @@ type queuedWebhook struct {
 func (m *MemoryMetadataStore) EnqueueWebhookEvent(_ context.Context, tenant, eventID, eventType string, payload []byte) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.enqueueWebhookLocked(tenant, eventID, eventType, payload), nil
+	return m.enqueueWebhookLocked(tenant, WebhookEvent{ID: eventID, Type: eventType, Payload: payload}), nil
 }
 
-func (m *MemoryMetadataStore) enqueueWebhookLocked(tenant, eventID, eventType string, payload []byte) bool {
+func (m *MemoryMetadataStore) enqueueWebhookLocked(tenant string, event WebhookEvent) bool {
 	added := false
-	selectors := webhookSelectors(eventType)
+	selectors := webhookSelectors(event.Type)
 	now := time.Now()
 	for _, hook := range m.webhooks {
 		if hook.TenantID != tenant || !slices.ContainsFunc(hook.Events, func(s string) bool { return slices.Contains(selectors, s) }) {
 			continue
 		}
-		key := [2]string{hook.WebhookID, eventID}
+		key := [2]string{hook.WebhookID, event.ID}
 		if m.deliveries[key] == nil {
 			m.deliveries[key] = &queuedWebhook{availableAt: now, delivery: WebhookDelivery{
-				WebhookID: hook.WebhookID, EventID: eventID, URL: hook.URL, Secret: hook.Secret, Payload: bytes.Clone(payload),
+				WebhookID: hook.WebhookID, EventID: event.ID, URL: hook.URL, Secret: hook.Secret, Payload: bytes.Clone(event.Payload),
 			}}
 			added = true
 		}

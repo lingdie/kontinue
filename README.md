@@ -146,7 +146,17 @@ The AWS SDK resolves signing credentials for each request through its credential
 
 For a rotating bucket account, set `CAS_S3_CREDENTIALS_FILE` to a file in a mounted Secret directory and set `CAS_S3_REGION`. Supply one JSON object containing `AccessKeyId`, `SecretAccessKey`, and optionally `SessionToken` and RFC 3339 `Expiration`. The API, workers and `ktctl` use the newly projected file on the next signed request. A missing, invalid or expired credential fails the request before transmission. Grant the replacement account the required bucket permissions, publish the entire credential document atomically, confirm projection on all clients, then revoke the old account. Mount the directory so Kubernetes can replace the file.
 
+Clients can set `snapshotId` on `POST /v1/sandboxes/{id}/snapshots` to retry a capture. A running execution reusing its own name receives the original published snapshot. Other executions and captures using retired names receive HTTP 409. A pending capture resumes after API replacement and holds off suspend and fork until publication. PostgreSQL retains one name claim per capture after garbage collection.
+
+When upgrading an installation that predates snapshot name claims, drain checkpoint-producing requests and allow pending captures to finish. Stop the old API replicas before allowing the upgraded replicas to publish to the same bucket. Existing snapshot records remain readable and restorable.
+
 After restoring PostgreSQL and the bucket, run `ktctl verify-snapshots` to read and checksum the checkpoint artifacts and memory chunks referenced by the restored metadata. The cross-cluster drill also verifies live guest memory, volume data and existing credentials. [Disaster recovery procedure](./docs/DISASTER_RECOVERY.md)
+
+### Sandbox forks on Kubernetes
+
+Use an `Idempotency-Key` when retrying `POST /v1/sandboxes/{id}/fork` after a disconnected request. The API returns the original branch identities. Each new fork records one `sandbox.forked` event for matching subscriptions, including after API recovery. Receivers can deduplicate delivery attempts by event ID. For an upgrade from the earlier fork notification handler, finish in-flight forks and switch all API replicas before resuming fork traffic.
+
+The API accepts up to 64 children per new fork by default. Set `--max-fork-children` to change that limit. A request over the limit receives HTTP 422 before reserving names or capturing the parent. Lowering the limit preserves accepted operations and their keyed retries. Each API replica dispatches up to eight branch workers across concurrent fork requests. Set `--fork-parallelism` to tune that concurrency for the available worker capacity.
 
 ### Shared sandbox volumes on Kubernetes
 

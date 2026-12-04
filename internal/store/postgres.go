@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +34,12 @@ CREATE TABLE IF NOT EXISTS kt_templates (
 ALTER TABLE kt_templates ADD COLUMN IF NOT EXISTS build JSONB;
 ALTER TABLE kt_templates ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'local';
 ALTER TABLE kt_templates ADD COLUMN IF NOT EXISTS details JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+CREATE TABLE IF NOT EXISTS kt_snapshot_claims (
+    snapshot_id TEXT PRIMARY KEY,
+    capture_key BYTEA NOT NULL,
+    published BOOLEAN NOT NULL DEFAULT FALSE
+);
 
 CREATE TABLE IF NOT EXISTS kt_snapshots (
     snapshot_id        TEXT PRIMARY KEY,
@@ -76,6 +81,13 @@ CREATE TABLE IF NOT EXISTS kt_sandboxes (
     updated_at            TIMESTAMPTZ NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_kt_pending_suspend_name ON kt_sandboxes ((payload_json->>'pendingSnapshotId'))
+    WHERE payload_json ? 'pendingSnapshotId';
+CREATE INDEX IF NOT EXISTS idx_kt_pending_fork_name ON kt_sandboxes ((payload_json->'pendingFork'->>'snapshotId'))
+    WHERE payload_json ? 'pendingFork';
+CREATE INDEX IF NOT EXISTS idx_kt_template_build_snapshot ON kt_templates ((build->>'snapshotId'))
+    WHERE build IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS kt_sandbox_delete_receipts (
     sandbox_id TEXT NOT NULL,
     tenant_id TEXT NOT NULL,
@@ -83,6 +95,12 @@ CREATE TABLE IF NOT EXISTS kt_sandbox_delete_receipts (
     PRIMARY KEY (sandbox_id, tenant_id)
 );
 CREATE INDEX IF NOT EXISTS idx_kt_sandbox_delete_expiry ON kt_sandbox_delete_receipts(expires_at);
+
+CREATE TABLE IF NOT EXISTS kt_fork_events (
+    operation_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    child_ids TEXT[] NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS kt_fork_receipts (
     source_id TEXT NOT NULL REFERENCES kt_sandboxes(sandbox_id) ON DELETE CASCADE,
@@ -244,7 +262,7 @@ func (s *PostgresMetadataStore) TryLeader(ctx context.Context, name string) (fun
 }
 
 func (s *PostgresMetadataStore) CreateTemplate(ctx context.Context, tpl *TemplateRecord) error {
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	if tpl.CreatedAt.IsZero() {
 		tpl.CreatedAt = now
 	}
@@ -260,6 +278,10 @@ func (s *PostgresMetadataStore) CreateTemplate(ctx context.Context, tpl *Templat
 		tpl.TemplateID, tpl.Name, tpl.BaseImage, tpl.WarmupScript, tpl.Tier, tpl.PinInL1Tmpfs,
 		tpl.TraceHotPages, tpl.Phase, tpl.GoldenSnapshotID, tpl.StatusMessage, tpl.CreatedAt, tpl.UpdatedAt, tpl.Build, tpl.TenantID, marshalTemplateDetails(tpl),
 	)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return ErrTransitionLocked
+	}
 	return err
 }
 
@@ -287,7 +309,7 @@ func (s *PostgresMetadataStore) GetTemplate(ctx context.Context, templateID stri
 }
 
 func (s *PostgresMetadataStore) SaveTemplateBuild(ctx context.Context, t *TemplateRecord) error {
-	t.UpdatedAt = time.Now().UTC()
+	t.UpdatedAt = time.Now().UTC().Truncate(time.Microsecond)
 	tag, err := s.pool.Exec(ctx, `UPDATE kt_templates SET phase=$2,golden_snapshot_id=$3,status_message=$4,build=$5,details=$6,updated_at=$7 WHERE template_id=$1`, t.TemplateID, t.Phase, t.GoldenSnapshotID, t.StatusMessage, t.Build, marshalTemplateDetails(t), t.UpdatedAt)
 	if err == nil && tag.RowsAffected() != 1 {
 		return ErrNotFound
@@ -295,26 +317,39 @@ func (s *PostgresMetadataStore) SaveTemplateBuild(ctx context.Context, t *Templa
 	return err
 }
 
-func (s *PostgresMetadataStore) UpdateTemplate(ctx context.Context, t *TemplateRecord) error {
-	t.UpdatedAt = time.Now().UTC()
-	tag, err := s.pool.Exec(ctx, `
+func (s *PostgresMetadataStore) UpdateTemplate(ctx context.Context, t *TemplateRecord, event WebhookBuilder) error {
+	t.UpdatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	return s.writeAndEnqueue(ctx, t.TenantID, func(db sqlExecutor) error {
+		tag, err := db.Exec(ctx, `
 		UPDATE kt_templates SET name=$2,base_image=$3,warmup_script=$4,tier=$5,pin_in_l1_tmpfs=$6,
 		trace_hot_pages=$7,phase=$8,golden_snapshot_id=$9,status_message=$10,build=$11,details=$12,updated_at=$13
-		WHERE template_id=$1`,
-		t.TemplateID, t.Name, t.BaseImage, t.WarmupScript, t.Tier, t.PinInL1Tmpfs,
-		t.TraceHotPages, t.Phase, t.GoldenSnapshotID, t.StatusMessage, t.Build, marshalTemplateDetails(t), t.UpdatedAt)
-	if err == nil && tag.RowsAffected() != 1 {
-		return ErrNotFound
-	}
-	return err
+		WHERE template_id=$1 AND tenant_id=$14`,
+			t.TemplateID, t.Name, t.BaseImage, t.WarmupScript, t.Tier, t.PinInL1Tmpfs,
+			t.TraceHotPages, t.Phase, t.GoldenSnapshotID, t.StatusMessage, t.Build, marshalTemplateDetails(t), t.UpdatedAt, t.TenantID)
+		if err == nil && tag.RowsAffected() != 1 {
+			return ErrNotFound
+		}
+		return err
+	}, event)
 }
 
 func (s *PostgresMetadataStore) DeleteTemplate(ctx context.Context, templateID string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM kt_templates WHERE template_id=$1`, templateID)
-	if err == nil && tag.RowsAffected() != 1 {
-		return ErrNotFound
+	event, err := NewWebhookEvent("template.deleted", map[string]string{"templateId": templateID})
+	if err != nil {
+		return err
 	}
-	return err
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var owner string
+		err := tx.QueryRow(ctx, `DELETE FROM kt_templates WHERE template_id=$1 RETURNING tenant_id`, templateID).Scan(&owner)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		_, err = enqueueWebhook(ctx, tx, ownerID(owner), event)
+		return err
+	})
 }
 
 func (s *PostgresMetadataStore) ListPendingTemplateIDs(ctx context.Context) ([]string, error) {
@@ -374,12 +409,16 @@ func (s *PostgresMetadataStore) LockSnapshotSet(ctx context.Context, exclusive b
 }
 
 func (s *PostgresMetadataStore) CreateSnapshot(ctx context.Context, snap *SnapshotRecord) error {
+	return insertSnapshot(ctx, s.pool, snap)
+}
+
+func insertSnapshot(ctx context.Context, db sqlExecutor, snap *SnapshotRecord) error {
 	if snap.CreatedAt.IsZero() {
-		snap.CreatedAt = time.Now().UTC()
+		snap.CreatedAt = time.Now().UTC().Truncate(time.Microsecond)
 	}
 	snap.OwnerBound = snap.TenantID != ""
 	fpRaw, _ := json.Marshal(snap.Fingerprint)
-	_, err := s.pool.Exec(ctx, `
+	_, err := db.Exec(ctx, `
 		INSERT INTO kt_snapshots (
 			snapshot_id, tenant_id, owner_bound, kind, template_id, source_sandbox_id, parent_snapshot_id,
 			base_image, manifest_uri, origin_node_id, origin_peer_addr,
@@ -471,7 +510,7 @@ func (s *PostgresMetadataStore) UnpublishedSnapshot(ctx context.Context) (string
 	var id string
 	err := s.pool.QueryRow(ctx, `
         SELECT p.id FROM kt_sandboxes AS b
-        CROSS JOIN LATERAL (VALUES (b.payload_json->>'pendingSnapshotId'),
+        CROSS JOIN LATERAL (VALUES (b.payload_json->>'pendingSnapshotId'), (b.payload_json->>'pendingPersistentSnapshotId'),
                                    (b.payload_json->'pendingFork'->>'snapshotId')) AS p(id)
         WHERE p.id <> '' AND NOT EXISTS (SELECT 1 FROM kt_snapshots s WHERE s.snapshot_id=p.id)
         UNION ALL
@@ -517,19 +556,21 @@ func (s *PostgresMetadataStore) ListAllSnapshots(ctx context.Context) ([]Snapsho
 }
 
 func (s *PostgresMetadataStore) DeleteSnapshot(ctx context.Context, snapshotID string) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM kt_snapshots WHERE snapshot_id = $1`, snapshotID)
+	_, err := s.pool.Exec(ctx, `WITH deleted AS (DELETE FROM kt_snapshots WHERE snapshot_id=$1 RETURNING snapshot_id)
+        INSERT INTO kt_snapshot_claims(snapshot_id,capture_key,published)
+        SELECT snapshot_id,''::bytea,true FROM deleted ON CONFLICT DO NOTHING`, snapshotID)
 	return err
 }
 
 func (s *PostgresMetadataStore) CreateSandbox(ctx context.Context, sbx *SandboxRecord) error {
-	return s.writeWithVolumes(ctx, sbx, insertSandbox)
+	return s.writeWithVolumes(ctx, sbx, insertSandbox, nil)
 }
 
-type sandboxWriter interface {
+type sqlExecutor interface {
 	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
 }
 
-func insertSandbox(ctx context.Context, db sandboxWriter, sbx *SandboxRecord) error {
+func insertSandbox(ctx context.Context, db sqlExecutor, sbx *SandboxRecord) error {
 	now := time.Now().UTC()
 	if sbx.CreatedAt.IsZero() {
 		sbx.CreatedAt = now
@@ -589,14 +630,18 @@ func (s *PostgresMetadataStore) ListSandboxes(ctx context.Context) ([]SandboxRec
 }
 
 func (s *PostgresMetadataStore) SaveSandbox(ctx context.Context, sbx *SandboxRecord) error {
-	// Cleanup must also work for legacy records with dangling volume references.
-	if sbx.State == SandboxStateFailed || sbx.State == SandboxStateDeleting {
-		return updateSandbox(ctx, s.pool, sbx)
-	}
-	return s.writeWithVolumes(ctx, sbx, updateSandbox)
+	return s.SaveSandboxWithEvent(ctx, sbx, nil)
 }
 
-func updateSandbox(ctx context.Context, db sandboxWriter, sbx *SandboxRecord) error {
+func (s *PostgresMetadataStore) SaveSandboxWithEvent(ctx context.Context, sbx *SandboxRecord, event WebhookBuilder) error {
+	// Cleanup must also work for legacy records with dangling volume references.
+	if sbx.State == SandboxStateFailed || sbx.State == SandboxStateDeleting {
+		return s.writeAndEnqueue(ctx, sbx.TenantID, func(db sqlExecutor) error { return updateSandbox(ctx, db, sbx) }, event)
+	}
+	return s.writeWithVolumes(ctx, sbx, updateSandbox, event)
+}
+
+func updateSandbox(ctx context.Context, db sqlExecutor, sbx *SandboxRecord) error {
 	sbx.UpdatedAt = time.Now().UTC()
 	raw, err := json.Marshal(sbx)
 	if err != nil {
@@ -640,6 +685,10 @@ func (s *PostgresMetadataStore) CommitFork(ctx context.Context, source *SandboxR
 			if err := insertSandbox(ctx, tx, child); err != nil {
 				return err
 			}
+		}
+		intent := forkEventIntent(source, children)
+		if _, err := tx.Exec(ctx, `INSERT INTO kt_fork_events(operation_id,tenant_id,child_ids) VALUES ($1,$2,$3)`, intent.OperationID, intent.TenantID, intent.ChildIDs); err != nil {
+			return err
 		}
 		if fork.RequestKey != "" {
 			raw, err := json.Marshal(fork.ForkReceipt)
@@ -701,8 +750,7 @@ func (s *PostgresMetadataStore) DeleteSandboxWithEvent(ctx context.Context, id s
 		if err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, enqueueWebhookSQL, tenant, event.ID, event.Payload, webhookSelectors(event.Type))
-		queued = tag.RowsAffected() > 0
+		queued, err = enqueueWebhook(ctx, tx, tenant, event)
 		return err
 	})
 	return queued && err == nil, err
@@ -721,22 +769,26 @@ func (s *PostgresMetadataStore) PruneSandboxDeleteReceipts(ctx context.Context) 
 }
 
 func (s *PostgresMetadataStore) CreateVolume(ctx context.Context, volume *VolumeRecord) error {
-	now := time.Now().UTC()
-	if volume.CreatedAt.IsZero() {
-		volume.CreatedAt = now
+	event, err := volume.prepareCreation()
+	if err != nil {
+		return err
 	}
-	volume.UpdatedAt = now
-	volume.StorageID = "data-" + rand.Text()
 	raw, err := json.Marshal(volume)
 	if err != nil {
 		return err
 	}
-	_, err = s.pool.Exec(ctx, `INSERT INTO kt_volumes (volume_id, tenant_id, payload_json, updated_at, storage_id) VALUES ($1,$2,$3,$4,$5)`, volume.VolumeID, volume.TenantID, raw, volume.UpdatedAt, volume.StorageID)
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-		return ErrVolumeExists
-	}
-	return err
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO kt_volumes (volume_id, tenant_id, payload_json, updated_at, storage_id) VALUES ($1,$2,$3,$4,$5)`, volume.VolumeID, volume.TenantID, raw, volume.UpdatedAt, volume.StorageID)
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return ErrVolumeExists
+		}
+		if err != nil {
+			return err
+		}
+		_, err = enqueueWebhook(ctx, tx, ownerID(volume.TenantID), event)
+		return err
+	})
 }
 
 func (s *PostgresMetadataStore) GetVolume(ctx context.Context, volumeID string) (*VolumeRecord, error) {
@@ -804,7 +856,14 @@ func (s *PostgresMetadataStore) DeleteVolume(ctx context.Context, v *VolumeRecor
 		if attached {
 			return ErrTransitionLocked
 		}
-		_, err = tx.Exec(ctx, `DELETE FROM kt_volumes WHERE volume_id=$1`, id)
+		if _, err := tx.Exec(ctx, `DELETE FROM kt_volumes WHERE volume_id=$1`, id); err != nil {
+			return err
+		}
+		event, err := v.deletionEvent()
+		if err != nil {
+			return err
+		}
+		_, err = enqueueWebhook(ctx, tx, ownerID(v.TenantID), event)
 		return err
 	})
 }

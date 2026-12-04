@@ -24,6 +24,7 @@ import (
 	"github.com/kontinue-sh/kontinue/pkg/storage"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
 	"go.opentelemetry.io/otel/attribute"
+	"golang.org/x/sync/semaphore"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
@@ -33,6 +34,8 @@ import (
 )
 
 type ServerConfig struct {
+	MaxForkChildren  int
+	ForkParallelism  int
 	NodeRPC          *noderpc.Identity
 	TraceCredentials telemetry.OperatorCredentials
 	TenantKeys       TenantKeys
@@ -56,6 +59,7 @@ type ServerConfig struct {
 
 // Server implements kontinue-apiserver's synchronous REST lifecycle API, idle evictor, and snapshot GC.
 type Server struct {
+	forkWorkers    *semaphore.Weighted
 	cfg            ServerConfig
 	ktdClient      *protocol.KtdClient
 	mux            *http.ServeMux
@@ -67,6 +71,12 @@ type Server struct {
 }
 
 func NewServer(cfg ServerConfig) *Server {
+	if cfg.MaxForkChildren <= 0 {
+		cfg.MaxForkChildren = DefaultMaxForkChildren
+	}
+	if cfg.ForkParallelism <= 0 {
+		cfg.ForkParallelism = DefaultForkParallelism
+	}
 	if cfg.SandboxDom == "" {
 		cfg.SandboxDom = "sandbox.local"
 	}
@@ -86,6 +96,7 @@ func NewServer(cfg ServerConfig) *Server {
 		staticKeys = config.SecretList{[]byte(key)}
 	}
 	s := &Server{
+		forkWorkers:    semaphore.NewWeighted(int64(cfg.ForkParallelism)),
 		cfg:            cfg,
 		ktdClient:      protocol.NewKtdClient(30 * time.Second),
 		mux:            http.NewServeMux(),
@@ -217,7 +228,6 @@ func (s *Server) handleTemplates(w http.ResponseWriter, r *http.Request) {
 			writeLifecycleError(w, r, err)
 			return
 		}
-		s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "template.created", publicTemplate(tpl))
 		writeJSON(w, http.StatusCreated, publicTemplate(tpl))
 	default:
 		writeProblem(w, r, methodNotAllowed, nil)
@@ -246,7 +256,6 @@ func (s *Server) handleTemplateByID(w http.ResponseWriter, r *http.Request) {
 				writeLifecycleError(w, r, err)
 				return
 			}
-			s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "template.build.created", publicTemplate(rebuilt))
 			writeJSON(w, http.StatusCreated, publicTemplate(rebuilt))
 			return
 		}
@@ -316,15 +325,19 @@ func (s *Server) handleTemplateByID(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, r, resourceNotFound, store.ErrNotFound)
 			return
 		}
+		if tpl.Tags[req.Tag] == snapshotID {
+			writeJSON(w, http.StatusOK, publicTemplate(tpl))
+			return
+		}
 		if tpl.Tags == nil {
 			tpl.Tags = make(map[string]string)
 		}
 		tpl.Tags[req.Tag] = snapshotID
-		if err := s.cfg.Meta.UpdateTemplate(r.Context(), tpl); err != nil {
+		if err := s.cfg.Meta.UpdateTemplate(r.Context(), tpl, recordEvent("template.tag.updated", tpl, publicTemplate)); err != nil {
 			writeLifecycleError(w, r, err)
 			return
 		}
-		s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "template.tag.updated", publicTemplate(tpl))
+		s.wakeWebhookWorker()
 		writeJSON(w, http.StatusOK, publicTemplate(tpl))
 		return
 	}
@@ -362,7 +375,7 @@ func (s *Server) handleTemplateByID(w http.ResponseWriter, r *http.Request) {
 			writeLifecycleError(w, r, err)
 			return
 		}
-		s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "template.deleted", map[string]string{"templateId": id})
+		s.wakeWebhookWorker()
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		writeProblem(w, r, methodNotAllowed, nil)
@@ -422,7 +435,7 @@ func (s *Server) handleVolumes(w http.ResponseWriter, r *http.Request) {
 			writeLifecycleError(w, r, err)
 			return
 		}
-		s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "volume.created", volume)
+		s.wakeWebhookWorker()
 		writeJSON(w, http.StatusCreated, volume)
 	default:
 		writeProblem(w, r, methodNotAllowed, nil)
@@ -448,7 +461,7 @@ func (s *Server) handleVolumeByID(w http.ResponseWriter, r *http.Request) {
 			writeLifecycleError(w, r, err)
 			return
 		}
-		s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "volume.deleted", map[string]string{"volumeId": id})
+		s.wakeWebhookWorker()
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		writeProblem(w, r, methodNotAllowed, nil)
@@ -542,7 +555,6 @@ func (s *Server) handleSandboxes(w http.ResponseWriter, r *http.Request) {
 		writeLifecycleError(w, r, err)
 		return
 	}
-	s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "sandbox.created", publicSandbox(sbx))
 	writeJSON(w, http.StatusCreated, issueSandbox(sbx))
 }
 
@@ -667,7 +679,6 @@ func (s *Server) handleSandboxActions(w http.ResponseWriter, r *http.Request) {
 			writeLifecycleError(w, r, err)
 			return
 		}
-		s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "sandbox.suspended", publicSnapshot(snap))
 		writeJSON(w, http.StatusOK, publicSnapshot(snap))
 	case "resume":
 		sbx, err := s.ResumeSandbox(r.Context(), sandboxID)
@@ -675,7 +686,6 @@ func (s *Server) handleSandboxActions(w http.ResponseWriter, r *http.Request) {
 			writeLifecycleError(w, r, err)
 			return
 		}
-		s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "sandbox.resumed", publicSandbox(sbx))
 		writeJSON(w, http.StatusOK, publicSandbox(sbx))
 	case "fork":
 		var fReq ForkSandboxRequest
@@ -698,24 +708,18 @@ func (s *Server) handleSandboxActions(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		_, event := forkResponse(forks, publicSandbox)
-		s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "sandbox.forked", event)
 		status, response := forkResponse(forks, issueSandbox)
 		writeJSON(w, status, response)
 	case "connect":
-		sbx, err := s.sandbox(r.Context(), sandboxID)
+		sbx, err := s.ResumeSandbox(r.Context(), sandboxID)
 		if err != nil {
 			writeLifecycleError(w, r, err)
 			return
 		}
-		if sbx.State == store.SandboxStateSuspended {
-			sbx, err = s.ResumeSandbox(r.Context(), sandboxID)
-			if err != nil {
-				writeLifecycleError(w, r, err)
-				return
-			}
+		if err := s.enqueueWebhookEvent(r.Context(), tenantID(r.Context()), "sandbox.connected", publicSandbox(sbx)); err != nil {
+			writeLifecycleError(w, r, err)
+			return
 		}
-		s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "sandbox.connected", publicSandbox(sbx))
 		writeJSON(w, http.StatusOK, issueSandbox(sbx))
 	case "timeout":
 		var timeoutReq UpdateSandboxTimeoutRequest
@@ -728,7 +732,6 @@ func (s *Server) handleSandboxActions(w http.ResponseWriter, r *http.Request) {
 			writeLifecycleError(w, r, err)
 			return
 		}
-		s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "sandbox.timeout.updated", publicSandbox(sbx))
 		writeJSON(w, http.StatusOK, publicSandbox(sbx))
 	case "snapshots":
 		var snapshotReq CreateSnapshotRequest
@@ -743,7 +746,6 @@ func (s *Server) handleSandboxActions(w http.ResponseWriter, r *http.Request) {
 			writeLifecycleError(w, r, err)
 			return
 		}
-		s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "sandbox.snapshot.created", publicSnapshot(snapshot))
 		writeJSON(w, http.StatusCreated, publicSnapshot(snapshot))
 	default:
 		writeProblem(w, r, unknownSandboxAction, nil)
@@ -811,7 +813,7 @@ func (s *Server) CreateSandbox(ctx context.Context, req CreateSandboxRequest) (_
 			if existing.State == store.SandboxStateCreating {
 				return s.advanceActivation(ctx, existing, lock)
 			}
-			return existing, nil
+			return s.replaySandbox(ctx, existing)
 		}
 		return nil, store.ErrSandboxExists
 	} else if !errors.Is(err, store.ErrNotFound) {
@@ -901,14 +903,25 @@ func (s *Server) UpdateSandboxTimeout(ctx context.Context, sandboxID string, idl
 	if err != nil {
 		return nil, err
 	}
+	if sbx.IdleTimeoutSeconds == idleTimeoutSeconds {
+		return sbx, nil
+	}
 	sbx.IdleTimeoutSeconds = idleTimeoutSeconds
-	if err := s.cfg.Meta.SaveSandbox(ctx, sbx); err != nil {
+	if err := s.cfg.Meta.SaveSandboxWithEvent(ctx, sbx, recordEvent("sandbox.timeout.updated", sbx, publicSandbox)); err != nil {
 		return nil, err
 	}
+	s.wakeWebhookWorker()
 	return sbx, nil
 }
 
 func (s *Server) CreatePersistentSnapshot(ctx context.Context, sandboxID, requestedID string) (*store.SnapshotRecord, error) {
+	return s.createPersistentSnapshot(ctx, sandboxID, requestedID, "")
+}
+
+func (s *Server) createPersistentSnapshot(ctx context.Context, sandboxID, requestedID, observedLife string) (*store.SnapshotRecord, error) {
+	if requestedID != "" && !protocol.ValidSnapshotID(requestedID) {
+		return nil, errInvalidSnapshotID
+	}
 	unlock, err := s.lockExecution(ctx, sandboxID)
 	if err != nil {
 		return nil, err
@@ -918,18 +931,20 @@ func (s *Server) CreatePersistentSnapshot(ctx context.Context, sandboxID, reques
 	if err != nil {
 		return nil, err
 	}
-	if sbx.State != store.SandboxStateRunning {
-		return nil, fmt.Errorf("cannot snapshot sandbox in state %s", sbx.State)
+	if observedLife != "" && (sbx.LifecycleID != observedLife || sbx.PendingPersistentSnapshotID != requestedID) {
+		return nil, store.ErrStaleExecutionFence
 	}
-	route, err := s.routeForExecution(ctx, sbx)
-	if err != nil {
-		return nil, err
+	if sbx.State != store.SandboxStateRunning {
+		return nil, store.ErrTransitionLocked
 	}
 	snapshotID := requestedID
 	if snapshotID == "" {
+		snapshotID = sbx.PendingPersistentSnapshotID
+	}
+	if snapshotID == "" {
 		snapshotID = "snap-persistent-" + randHex(12)
 	}
-	return s.captureSandbox(ctx, sbx, route, snapshotID, protocol.SnapshotKindPersistent, checkpointCaptureIfMissing)
+	return s.captureSandbox(ctx, sbx, nil, snapshotID, protocol.SnapshotKindPersistent, checkpointCaptureIfMissing)
 }
 
 // A session-scoped lock covers checkpoint, upload and commit, regardless of their duration.
@@ -969,7 +984,7 @@ func (s *Server) suspendSandbox(ctx context.Context, sandboxID string, observed 
 		retErr = err
 		return nil, err
 	}
-	if sbx.PendingFork != nil {
+	if sbx.PendingFork != nil || sbx.PendingPersistentSnapshotID != "" {
 		return nil, store.ErrTransitionLocked
 	}
 	if observed != nil && (sbx.ExecutionID != observed.ExecutionID || sbx.State != observed.State || sbx.LifecycleID != observed.LifecycleID) {
@@ -1002,7 +1017,7 @@ func (s *Server) suspendSandbox(ctx context.Context, sandboxID string, observed 
 	if sbx.PendingSnapshotID == "" {
 		return nil, fmt.Errorf("suspending sandbox has no pending snapshot")
 	}
-	snapRec, err := s.cfg.Meta.GetSnapshot(ctx, sbx.PendingSnapshotID)
+	snapRec, err := s.capturedSnapshot(ctx, sbx.PendingSnapshotID, sbx.TenantID, sbx.SandboxID, sbx.BootstrapToken, protocol.SnapshotKindSessionSuspend)
 	if errors.Is(err, store.ErrNotFound) {
 		snapRec, err = s.captureSandbox(ctx, sbx, route, sbx.PendingSnapshotID, protocol.SnapshotKindSessionSuspend, checkpointCaptureIfMissing)
 	}
@@ -1023,9 +1038,10 @@ func (s *Server) commitSuspendedSnapshot(ctx context.Context, sbx *store.Sandbox
 	sbx.PendingSnapshotID = ""
 	sbx.OriginNodeID = originNodeID
 	// Preserve the old allocation until node cleanup is acknowledged.
-	if err := s.cfg.Meta.SaveSandbox(ctx, sbx); err != nil {
+	if err := s.cfg.Meta.SaveSandboxWithEvent(ctx, sbx, recordEvent("sandbox.suspended", snapRec, publicSnapshot)); err != nil {
 		return err
 	}
+	s.wakeWebhookWorker()
 	if previous != "" {
 		if snap, err := s.cfg.Meta.GetSnapshot(ctx, previous); err == nil && snap.Kind == protocol.SnapshotKindSessionSuspend {
 			_ = s.cfg.Meta.MarkSnapshotSuperseded(ctx, previous)
@@ -1078,6 +1094,21 @@ const (
 	checkpointRecoverOnly
 )
 
+// Upgrade recovery may find a published row from before per-execution claims.
+func (s *Server) capturedSnapshot(ctx context.Context, id, owner, source, bootstrap string, kind protocol.SnapshotKind) (*store.SnapshotRecord, error) {
+	snap, err := s.cfg.Meta.GetSnapshot(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if owner == "" {
+		owner = localTenant
+	}
+	if snap.Kind != kind || snap.SourceSandboxID != source || snap.BootstrapToken != bootstrap || (snap.OwnerBound && snap.TenantID != owner) {
+		return nil, store.ErrSnapshotExists
+	}
+	return snap, nil
+}
+
 func (s *Server) captureSandbox(ctx context.Context, sbx *store.SandboxRecord, route *protocol.RouteRecord, newSnapID string, kind protocol.SnapshotKind, mode checkpointMode) (*store.SnapshotRecord, error) {
 	prep := &protocol.PrepareCheckpointRequest{
 		SandboxID:        sbx.SandboxID,
@@ -1088,22 +1119,50 @@ func (s *Server) captureSandbox(ctx context.Context, sbx *store.SandboxRecord, r
 		SlotID:           sbx.CurrentSlotID,
 		PodNamespace:     sbx.CarrierPodNamespace,
 		PodName:          sbx.CarrierPodName,
-		PodIP:            route.PodIP,
 		TargetSnapshotID: newSnapID,
 		ParentSnapshotID: sbx.ActiveSnapshotID,
 		Kind:             kind,
 		LeaveRunning:     true,
 		BootstrapToken:   sbx.BootstrapToken,
 	}
-	return s.publishCheckpoint(ctx, prep, sbx.TenantID, route.NodeID, route.NodeIP, route.NodeGRPCAddr, route.NodeGRPCAddr, mode)
+	return s.withSnapshotClaim(ctx, prep, sbx.TenantID, func(c store.SnapshotCapture) (*store.SnapshotRecord, error) {
+		if route == nil {
+			var err error
+			route, err = s.routeForExecution(ctx, sbx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		prep.PodIP = route.PodIP
+		return s.publishCheckpoint(ctx, prep, c, route.NodeID, route.NodeIP, route.NodeGRPCAddr, route.NodeGRPCAddr, mode)
+	})
 }
 
-func (s *Server) publishCheckpoint(ctx context.Context, prep *protocol.PrepareCheckpointRequest, owner, nodeID, nodeIP, grpcAddr, peerAddr string, mode checkpointMode) (*store.SnapshotRecord, error) {
+func (s *Server) withSnapshotClaim(ctx context.Context, prep *protocol.PrepareCheckpointRequest, owner string, publish func(store.SnapshotCapture) (*store.SnapshotRecord, error)) (*store.SnapshotRecord, error) {
 	releaseSnapshots, err := s.cfg.Meta.LockSnapshotSet(ctx, false)
 	if err != nil {
 		return nil, err
 	}
 	defer releaseSnapshots()
+	if owner == "" {
+		owner = localTenant
+	}
+	capture := store.SnapshotCapture{SnapshotID: prep.TargetSnapshotID, SourceID: prep.SandboxID, TenantID: owner, LifecycleID: prep.LifecycleID, ExecutionID: prep.ExecutionID, SlotID: prep.SlotID, Kind: prep.Kind}
+	published, err := s.cfg.Meta.ClaimSnapshot(ctx, capture)
+	if err != nil {
+		return nil, err
+	}
+	if published {
+		snap, err := s.capturedSnapshot(ctx, capture.SnapshotID, owner, prep.SandboxID, prep.BootstrapToken, prep.Kind)
+		if errors.Is(err, store.ErrNotFound) || (err == nil && prep.Kind == protocol.SnapshotKindPersistent && snap.Superseded) {
+			return nil, store.ErrSnapshotExists
+		}
+		return snap, err
+	}
+	return publish(capture)
+}
+
+func (s *Server) publishCheckpoint(ctx context.Context, prep *protocol.PrepareCheckpointRequest, capture store.SnapshotCapture, nodeID, nodeIP, grpcAddr, peerAddr string, mode checkpointMode) (*store.SnapshotRecord, error) {
 	nodeClient, err := s.nodeClient(ctx, nodeID, grpcAddr)
 	if err != nil {
 		return nil, err
@@ -1138,12 +1197,9 @@ func (s *Server) publishCheckpoint(ctx context.Context, prep *protocol.PrepareCh
 
 	}
 
-	if owner == "" {
-		owner = localTenant // Sources created before tenant credentials were introduced.
-	}
 	snapRec := &store.SnapshotRecord{
 		SnapshotID:       newSnapID,
-		TenantID:         owner,
+		TenantID:         capture.TenantID,
 		Kind:             prep.Kind,
 		TemplateID:       prep.TemplateID,
 		SourceSandboxID:  prep.SandboxID,
@@ -1159,10 +1215,16 @@ func (s *Server) publishCheckpoint(ctx context.Context, prep *protocol.PrepareCh
 		BootstrapToken:   prep.BootstrapToken,
 		Fingerprint:      snapRes.Manifest.Fingerprint,
 	}
-	if err := s.cfg.Meta.CreateSnapshot(ctx, snapRec); err != nil {
+	var event store.WebhookBuilder
+	if prep.Kind == protocol.SnapshotKindPersistent {
+		event = recordEvent("sandbox.snapshot.created", snapRec, publicSnapshot)
+	}
+	if err := s.cfg.Meta.PublishSnapshot(ctx, capture, snapRec, event); err != nil {
 		return nil, err
 	}
-
+	if event != nil {
+		s.wakeWebhookWorker()
+	}
 	return snapRec, nil
 }
 
@@ -1177,7 +1239,11 @@ func (s *Server) ResumeSandbox(ctx context.Context, sandboxID string) (*store.Sa
 
 	lock, err := s.lockActivation(ctx, sandboxID)
 	if err != nil {
-		retErr = err
+		if errors.Is(err, store.ErrTransitionLocked) {
+			if _, lookupErr := s.sandbox(ctx, sandboxID); lookupErr != nil {
+				return nil, lookupErr
+			}
+		}
 		return nil, err
 	}
 	defer lock.close()
@@ -1188,10 +1254,7 @@ func (s *Server) ResumeSandbox(ctx context.Context, sandboxID string) (*store.Sa
 		return nil, err
 	}
 	if sbx.State == store.SandboxStateRunning {
-		if err := s.ensureRunningRoute(ctx, sbx); err != nil {
-			return nil, err
-		}
-		return sbx, nil
+		return s.replaySandbox(ctx, sbx)
 	}
 
 	if sbx.State == store.SandboxStateCreating || sbx.State == store.SandboxStateResuming {
@@ -1213,13 +1276,53 @@ func (s *Server) ResumeSandbox(ctx context.Context, sandboxID string) (*store.Sa
 	return s.advanceActivation(ctx, sbx, lock)
 }
 
-// ensureRunningRoute repairs a missing route for a verified RUNNING record
-// while the caller holds the sandbox lifecycle lock.
+// A retry can find RUNNING metadata after route publication failed.
+func (s *Server) replaySandbox(ctx context.Context, sb *store.SandboxRecord) (*store.SandboxRecord, error) {
+	if sb.State == store.SandboxStateRunning {
+		if err := s.ensureRunningRoute(ctx, sb); err != nil {
+			return nil, err
+		}
+	}
+	return sb, nil
+}
+
+func sameRouteExecution(r *protocol.RouteRecord, sb *store.SandboxRecord) bool {
+	return r.SandboxID == sb.SandboxID && r.ExecutionID == sb.ExecutionID && r.LifecycleID == sb.LifecycleID && r.SlotID == sb.CurrentSlotID && r.NodeID == sb.CurrentNodeID
+}
+
+func matchesRunningRoute(r *protocol.RouteRecord, sb *store.SandboxRecord) bool {
+	// Older routes authorize through the API and can lack the digest and owner key.
+	return sameRouteExecution(r, sb) && r.PodIP == sb.PodIP &&
+		(r.AccessDigest == "" || r.AccessDigest == protocol.AccessDigest(sb.AccessToken)) &&
+		(r.OwnerKey == "" || r.OwnerKey == store.OwnerKey(*r))
+}
+
+// Call with the lifecycle lock held. A newer or competing execution keeps its
+// fence. A missing or obsolete route requires a direct check of the recorded guest.
 func (s *Server) ensureRunningRoute(ctx context.Context, sbx *store.SandboxRecord) error {
-	if _, err := s.cfg.Catalog.GetRoute(ctx, sbx.SandboxID); !errors.Is(err, store.ErrNotFound) {
+	existing, err := s.cfg.Catalog.GetRoute(ctx, sbx.SandboxID)
+	switch {
+	case err == nil:
+		if matchesRunningRoute(existing, sbx) {
+			if existing.OwnerKey == "" {
+				return nil
+			}
+			report, err := s.cfg.Catalog.ExecutionReport(ctx, *existing)
+			if errors.Is(err, store.ErrNotFound) || (err == nil && report.State != store.OwnerReady) {
+				return status.Error(codes.Unavailable, "worker has not confirmed route ownership")
+			}
+			return err
+		}
+		if existing.ExecutionID >= sbx.ExecutionID && !sameRouteExecution(existing, sbx) {
+			return store.ErrStaleExecutionFence
+		}
+	case !errors.Is(err, store.ErrNotFound):
 		return err
 	}
-	r, err := s.routeForExecution(ctx, sbx)
+	r, err := s.recordedExecutionRoute(ctx, sbx)
+	if errors.Is(err, store.ErrNotFound) {
+		return status.Error(codes.Unavailable, "worker heartbeat unavailable")
+	}
 	if err != nil {
 		return err
 	}
@@ -1237,7 +1340,7 @@ func (s *Server) ensureRunningRoute(ctx context.Context, sbx *store.SandboxRecor
 
 func (s *Server) routeForExecution(ctx context.Context, sbx *store.SandboxRecord) (*protocol.RouteRecord, error) {
 	if existing, err := s.cfg.Catalog.GetRoute(ctx, sbx.SandboxID); err == nil {
-		if existing.ExecutionID != sbx.ExecutionID || existing.SlotID != sbx.CurrentSlotID || existing.LifecycleID != sbx.LifecycleID || existing.NodeID != sbx.CurrentNodeID {
+		if !sameRouteExecution(existing, sbx) {
 			return nil, store.ErrStaleExecutionFence
 		}
 		return existing, nil
@@ -1247,6 +1350,10 @@ func (s *Server) routeForExecution(ctx context.Context, sbx *store.SandboxRecord
 	if sbx.PodIP == "" || sbx.CurrentNodeID == "" {
 		return nil, store.ErrNotFound
 	}
+	return s.recordedExecutionRoute(ctx, sbx)
+}
+
+func (s *Server) recordedExecutionRoute(ctx context.Context, sbx *store.SandboxRecord) (*protocol.RouteRecord, error) {
 	nodes, err := s.cfg.Catalog.ListHealthyNodes(ctx)
 	if err != nil {
 		return nil, err
@@ -1326,7 +1433,7 @@ func (s *Server) finishDelete(ctx context.Context, sbx, observed *store.SandboxR
 	if err := s.releaseForDeletion(ctx, sbx); err != nil {
 		return err
 	}
-	event, err := encodeWebhookEvent("sandbox.deleted", publicSandbox(observed))
+	event, err := store.NewWebhookEvent("sandbox.deleted", publicSandbox(observed))
 	if err != nil {
 		return err
 	}
@@ -1479,6 +1586,13 @@ func (s *Server) RunEvictionAndGCSweep(ctx context.Context) {
 			if s.reconcileSandbox(ctx, &sbx) {
 				continue
 			}
+			if sbx.PendingPersistentSnapshotID != "" {
+				_, err := s.createPersistentSnapshot(ctx, sbx.SandboxID, sbx.PendingPersistentSnapshotID, sbx.LifecycleID)
+				if err != nil && !errors.Is(err, store.ErrStaleExecutionFence) && !errors.Is(err, store.ErrTransitionLocked) {
+					log.Printf("reconcile persistent snapshot %q: %v", sbx.PendingPersistentSnapshotID, err)
+				}
+				continue
+			}
 			if sbx.PendingFork != nil {
 				_, _ = s.prepareFork(ctx, sbx.SandboxID, nil, sbx.PendingFork.OperationID)
 				continue
@@ -1503,6 +1617,7 @@ func (s *Server) RunEvictionAndGCSweep(ctx context.Context) {
 		}
 	}
 
+	s.reconcileForkEvents(ctx)
 	if err := s.collectSnapshots(ctx); err != nil {
 		log.Printf("snapshot GC: %v", err)
 	}
@@ -1574,7 +1689,7 @@ func (s *Server) reconcileSandbox(ctx context.Context, observed *store.SandboxRe
 		if observed.State != store.SandboxStateRunning {
 			return false
 		}
-		if _, err := s.cfg.Catalog.GetRoute(ctx, observed.SandboxID); !errors.Is(err, store.ErrNotFound) {
+		if existing, err := s.cfg.Catalog.GetRoute(ctx, observed.SandboxID); err == nil && matchesRunningRoute(existing, observed) {
 			return false
 		}
 	case store.OwnerFailed:
@@ -1600,6 +1715,8 @@ func (s *Server) reconcileSandbox(ctx context.Context, observed *store.SandboxRe
 	var kind protocol.SnapshotKind
 	if sb.State == store.SandboxStateSuspending {
 		pendingID, kind = sb.PendingSnapshotID, protocol.SnapshotKindSessionSuspend
+	} else if sb.PendingPersistentSnapshotID != "" {
+		pendingID, kind = sb.PendingPersistentSnapshotID, protocol.SnapshotKindPersistent
 	} else if sb.PendingFork != nil {
 		pendingID, kind = sb.PendingFork.SnapshotID, protocol.SnapshotKindLiveFork
 	}
@@ -1624,6 +1741,7 @@ func (s *Server) reconcileSandbox(ctx context.Context, observed *store.SandboxRe
 			return false
 		}
 	}
+	sb.PendingPersistentSnapshotID = ""
 	sb.State, sb.FailureReason = store.SandboxStateFailed, report.Reason
 	if err := s.cfg.Meta.SaveSandbox(ctx, sb); err != nil {
 		log.Printf("persist recovery failure for %s: %v", sb.SandboxID, err)
@@ -1636,7 +1754,7 @@ func (s *Server) reconcileSandbox(ctx context.Context, observed *store.SandboxRe
 // A lost runtime may have completed the checkpoint before its owner went away.
 // Consult the original node's durable result without asking kubelet to capture again.
 func (s *Server) recoverPendingCheckpoint(ctx context.Context, sb *store.SandboxRecord, id string, kind protocol.SnapshotKind) (*store.SnapshotRecord, error) {
-	if snapshot, err := s.cfg.Meta.GetSnapshot(ctx, id); !errors.Is(err, store.ErrNotFound) {
+	if snapshot, err := s.capturedSnapshot(ctx, id, sb.TenantID, sb.SandboxID, sb.BootstrapToken, kind); !errors.Is(err, store.ErrNotFound) {
 		return snapshot, err
 	}
 	route, err := s.routeForExecution(ctx, sb)

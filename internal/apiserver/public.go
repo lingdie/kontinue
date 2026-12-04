@@ -109,7 +109,7 @@ func publicSnapshot(r *store.SnapshotRecord) snapshotResponse {
 		ReusedChunks:     r.ReusedChunks,
 		Superseded:       r.Superseded,
 		Fingerprint:      r.Fingerprint,
-		CreatedAt:        r.CreatedAt,
+		CreatedAt:        r.CreatedAt.UTC(),
 	}
 }
 
@@ -140,8 +140,8 @@ func publicTemplate(r *store.TemplateRecord) templateResponse {
 		TraceHotPages:    r.TraceHotPages,
 		Phase:            r.Phase,
 		GoldenSnapshotID: r.GoldenSnapshotID,
-		CreatedAt:        r.CreatedAt,
-		UpdatedAt:        r.UpdatedAt,
+		CreatedAt:        r.CreatedAt.UTC(),
+		UpdatedAt:        r.UpdatedAt.UTC(),
 	}
 }
 

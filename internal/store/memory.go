@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"crypto/rand"
 	"maps"
 	"slices"
 	"strings"
@@ -25,11 +24,13 @@ type MemoryMetadataStore struct {
 	mu             sync.RWMutex
 	templates      map[string]TemplateRecord
 	snapshots      map[string]SnapshotRecord
+	snapshotClaims map[string]snapshotClaim
 	sandboxes      map[string]SandboxRecord
 	volumes        map[string]VolumeRecord
 	deliveries     map[[2]string]*queuedWebhook
 	webhooks       map[string]WebhookRecord
 	deleteReceipts map[[2]string]time.Time
+	forkEvents     map[string]ForkEventIntent
 	forkReceipts   map[[2]string]ForkReceipt
 	leaders        map[string]bool
 }
@@ -39,11 +40,13 @@ func NewMemoryMetadataStore() *MemoryMetadataStore {
 		snapshotLocks:  semaphore.NewWeighted(snapshotLockCapacity),
 		templates:      make(map[string]TemplateRecord),
 		snapshots:      make(map[string]SnapshotRecord),
+		snapshotClaims: make(map[string]snapshotClaim),
 		sandboxes:      make(map[string]SandboxRecord),
 		volumes:        make(map[string]VolumeRecord),
 		deliveries:     make(map[[2]string]*queuedWebhook),
 		webhooks:       make(map[string]WebhookRecord),
 		deleteReceipts: make(map[[2]string]time.Time),
+		forkEvents:     make(map[string]ForkEventIntent),
 		forkReceipts:   make(map[[2]string]ForkReceipt),
 		leaders:        make(map[string]bool),
 	}
@@ -70,7 +73,7 @@ func (m *MemoryMetadataStore) Migrate(_ context.Context) error { return nil }
 func (m *MemoryMetadataStore) CreateTemplate(_ context.Context, tpl *TemplateRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	if tpl.CreatedAt.IsZero() {
 		tpl.CreatedAt = now
 	}
@@ -110,35 +113,38 @@ func cloneTemplate(t TemplateRecord) TemplateRecord {
 	return t
 }
 
-func (m *MemoryMetadataStore) SaveTemplateBuild(_ context.Context, tpl *TemplateRecord) error {
+func (m *MemoryMetadataStore) SaveTemplateBuild(ctx context.Context, t *TemplateRecord) error {
+	return m.UpdateTemplate(ctx, t, nil)
+}
+
+func (m *MemoryMetadataStore) UpdateTemplate(_ context.Context, t *TemplateRecord, event WebhookBuilder) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.templates[tpl.TemplateID]; !ok {
+	current, ok := m.templates[t.TemplateID]
+	if !ok || current.TenantID != t.TenantID {
 		return ErrNotFound
 	}
-	tpl.UpdatedAt = time.Now().UTC()
-	m.templates[tpl.TemplateID] = cloneTemplate(*tpl)
+	t.UpdatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	if err := m.buildWebhookLocked(current.TenantID, event); err != nil {
+		return err
+	}
+	m.templates[t.TemplateID] = cloneTemplate(*t)
 	return nil
 }
 
-func (m *MemoryMetadataStore) UpdateTemplate(_ context.Context, tpl *TemplateRecord) error {
+func (m *MemoryMetadataStore) DeleteTemplate(_ context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.templates[tpl.TemplateID]; !ok {
+	current, ok := m.templates[id]
+	if !ok {
 		return ErrNotFound
 	}
-	tpl.UpdatedAt = time.Now().UTC()
-	m.templates[tpl.TemplateID] = cloneTemplate(*tpl)
-	return nil
-}
-
-func (m *MemoryMetadataStore) DeleteTemplate(_ context.Context, templateID string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if _, ok := m.templates[templateID]; !ok {
-		return ErrNotFound
+	event, err := NewWebhookEvent("template.deleted", map[string]string{"templateId": id})
+	if err != nil {
+		return err
 	}
-	delete(m.templates, templateID)
+	delete(m.templates, id)
+	m.enqueueWebhookLocked(ownerID(current.TenantID), event)
 	return nil
 }
 
@@ -180,13 +186,20 @@ func (m *MemoryMetadataStore) LockSnapshotSet(ctx context.Context, exclusive boo
 func (m *MemoryMetadataStore) CreateSnapshot(_ context.Context, snap *SnapshotRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.insertSnapshotLocked(snap, nil)
+}
+
+func (m *MemoryMetadataStore) insertSnapshotLocked(snap *SnapshotRecord, event WebhookBuilder) error {
 	if snap.CreatedAt.IsZero() {
-		snap.CreatedAt = time.Now().UTC()
+		snap.CreatedAt = time.Now().UTC().Truncate(time.Microsecond)
 	}
 	if _, exists := m.snapshots[snap.SnapshotID]; exists {
 		return ErrSnapshotExists
 	}
 	snap.OwnerBound = snap.TenantID != ""
+	if err := m.buildWebhookLocked(snap.TenantID, event); err != nil {
+		return err
+	}
 	m.snapshots[snap.SnapshotID] = *snap
 	return nil
 }
@@ -255,8 +268,8 @@ func (m *MemoryMetadataStore) UnpublishedSnapshot(_ context.Context) (string, er
 		}
 	}
 	for _, sb := range m.sandboxes {
-		if id := sb.PendingSnapshotID; id != "" {
-			if _, ok := m.snapshots[id]; !ok {
+		for _, id := range []string{sb.PendingSnapshotID, sb.PendingPersistentSnapshotID} {
+			if _, ok := m.snapshots[id]; id != "" && !ok {
 				return id, nil
 			}
 		}
@@ -282,7 +295,12 @@ func (m *MemoryMetadataStore) ListAllSnapshots(_ context.Context) ([]SnapshotRec
 func (m *MemoryMetadataStore) DeleteSnapshot(_ context.Context, snapshotID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.snapshots, snapshotID)
+	if _, exists := m.snapshots[snapshotID]; exists {
+		if _, claimed := m.snapshotClaims[snapshotID]; !claimed {
+			m.snapshotClaims[snapshotID] = snapshotClaim{published: true}
+		}
+		delete(m.snapshots, snapshotID)
+	}
 	return nil
 }
 
@@ -344,7 +362,11 @@ func (m *MemoryMetadataStore) ListSandboxes(_ context.Context) ([]SandboxRecord,
 	return out, nil
 }
 
-func (m *MemoryMetadataStore) SaveSandbox(_ context.Context, sbx *SandboxRecord) error {
+func (m *MemoryMetadataStore) SaveSandbox(ctx context.Context, sbx *SandboxRecord) error {
+	return m.SaveSandboxWithEvent(ctx, sbx, nil)
+}
+
+func (m *MemoryMetadataStore) SaveSandboxWithEvent(_ context.Context, sbx *SandboxRecord, event WebhookBuilder) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, exists := m.sandboxes[sbx.SandboxID]; !exists {
@@ -356,6 +378,9 @@ func (m *MemoryMetadataStore) SaveSandbox(_ context.Context, sbx *SandboxRecord)
 		}
 	}
 	sbx.UpdatedAt = time.Now().UTC()
+	if err := m.buildWebhookLocked(sbx.TenantID, event); err != nil {
+		return err
+	}
 	m.sandboxes[sbx.SandboxID] = cloneSandbox(*sbx)
 	return nil
 }
@@ -388,6 +413,11 @@ func (m *MemoryMetadataStore) CommitFork(_ context.Context, source *SandboxRecor
 	if _, ok := m.sandboxes[source.SandboxID]; !ok {
 		return ErrNotFound
 	}
+	intent := forkEventIntent(source, children)
+	if _, exists := m.forkEvents[intent.OperationID]; exists {
+		return ErrTransitionLocked
+	}
+	m.forkEvents[intent.OperationID] = intent
 	for _, child := range children {
 		m.insertSandbox(child)
 	}
@@ -433,7 +463,7 @@ func (m *MemoryMetadataStore) DeleteSandboxWithEvent(_ context.Context, id strin
 	if !ok {
 		return false, nil
 	}
-	return m.enqueueWebhookLocked(tenant, event.ID, event.Type, event.Payload), nil
+	return m.enqueueWebhookLocked(tenant, event), nil
 }
 
 func (m *MemoryMetadataStore) deleteSandboxLocked(sandboxID string) (string, bool) {
@@ -472,13 +502,12 @@ func (m *MemoryMetadataStore) CreateVolume(_ context.Context, volume *VolumeReco
 	if _, exists := m.volumes[volume.VolumeID]; exists {
 		return ErrVolumeExists
 	}
-	now := time.Now().UTC()
-	if volume.CreatedAt.IsZero() {
-		volume.CreatedAt = now
+	event, err := volume.prepareCreation()
+	if err != nil {
+		return err
 	}
-	volume.StorageID = "data-" + rand.Text()
-	volume.UpdatedAt = now
 	m.volumes[volume.VolumeID] = cloneVolume(*volume)
+	m.enqueueWebhookLocked(ownerID(volume.TenantID), event)
 	return nil
 }
 
@@ -524,7 +553,12 @@ func (m *MemoryMetadataStore) DeleteVolume(_ context.Context, v *VolumeRecord) e
 			return ErrTransitionLocked
 		}
 	}
+	event, err := v.deletionEvent()
+	if err != nil {
+		return err
+	}
 	delete(m.volumes, v.VolumeID)
+	m.enqueueWebhookLocked(ownerID(current.TenantID), event)
 	return nil
 }
 
@@ -858,7 +892,7 @@ func (c *MemoryRuntimeCatalog) PublishRoute(_ context.Context, route protocol.Ro
 		return ErrStaleExecutionFence
 	}
 	if cur, ok := c.routes[route.SandboxID]; ok {
-		if cur.ExecutionID > route.ExecutionID || (cur.ExecutionID == route.ExecutionID && (cur.SlotID != route.SlotID || cur.LifecycleID != route.LifecycleID)) {
+		if cur.ExecutionID > route.ExecutionID || (cur.ExecutionID == route.ExecutionID && (cur.NodeID != route.NodeID || cur.SlotID != route.SlotID || cur.LifecycleID != route.LifecycleID)) {
 			return ErrStaleExecutionFence
 		}
 	}

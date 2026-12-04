@@ -46,9 +46,12 @@ func writeLifecycleError(w http.ResponseWriter, r *http.Request, err error) {
 	writeProblem(w, r, lifecycleErrorProblem(err), err)
 }
 
+var errInvalidForkOptions = errors.New("invalid fork options")
+var errInvalidSnapshotID = errors.New("invalid snapshot ID")
 var errNoFilesystemLayer = errors.New("snapshot has no declared filesystem layer")
 
 func lifecycleErrorProblem(err error) lifecycleProblem {
+	var forkLimit forkLimitError
 	switch {
 	case errors.Is(err, errOtherTenant), errors.Is(err, store.ErrNotFound):
 		return resourceNotFound
@@ -62,6 +65,14 @@ func lifecycleErrorProblem(err error) lifecycleProblem {
 		return invalidSandboxCredential
 	case errors.Is(err, store.ErrSandboxExists):
 		return sandboxAlreadyExists
+	case errors.As(err, &forkLimit):
+		return lifecycleProblem{http.StatusUnprocessableEntity, publicError{"fork_limit_exceeded", forkLimit.Error()}}
+	case errors.Is(err, errInvalidForkOptions):
+		return lifecycleProblem{http.StatusBadRequest, publicError{"invalid_fork_options", "invalid fork count or child configuration"}}
+	case errors.Is(err, errInvalidSnapshotID):
+		return lifecycleProblem{http.StatusBadRequest, publicError{"invalid_snapshot_id", "invalid snapshot ID"}}
+	case errors.Is(err, store.ErrSnapshotExists):
+		return lifecycleProblem{http.StatusConflict, publicError{"snapshot_exists", "snapshot ID is already in use"}}
 	case errors.Is(err, store.ErrVolumeExists):
 		return lifecycleProblem{http.StatusConflict, publicError{"volume_exists", "volume ID is already in use"}}
 	case errors.Is(err, store.ErrTransitionLocked):

@@ -49,7 +49,9 @@ func TestWebhookDeliverySignsMatchingLifecycleEvent(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s.StartBackgroundWorkers(ctx, time.Hour)
-	s.emitWebhookEvent(ctx, localTenant, "sandbox.created", map[string]string{"sandboxId": "sbx-test"})
+	if err := s.enqueueWebhookEvent(ctx, localTenant, "sandbox.created", map[string]string{"sandboxId": "sbx-test"}); err != nil {
+		t.Fatal(err)
+	}
 
 	select {
 	case received := <-deliveries:
@@ -59,7 +61,7 @@ func TestWebhookDeliverySignsMatchingLifecycleEvent(t *testing.T) {
 		if received.header != expected {
 			t.Fatalf("signature = %q, want %q", received.header, expected)
 		}
-		var event webhookEvent
+		var event struct{ Type string }
 		if err := json.Unmarshal(received.payload, &event); err != nil {
 			t.Fatal(err)
 		}
@@ -165,7 +167,9 @@ func TestWebhookRetriesStopAfterThreeUnsuccessfulDeliveries(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := NewServer(ServerConfig{Meta: m, Catalog: store.NewMemoryRuntimeCatalog()})
-	s.emitWebhookEvent(ctx, localTenant, "volume.created", map[string]string{"volumeId": "example"})
+	if err := s.enqueueWebhookEvent(ctx, localTenant, "volume.created", map[string]string{"volumeId": "example"}); err != nil {
+		t.Fatal(err)
+	}
 	go s.runWebhookWorker(ctx)
 	for _, want := range []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 0} {
 		select {

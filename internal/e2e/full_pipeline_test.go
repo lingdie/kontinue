@@ -268,6 +268,10 @@ type interruptedSuspend struct {
 }
 
 func (m *interruptedSuspend) SaveSandbox(ctx context.Context, sbx *store.SandboxRecord) error {
+	return m.SaveSandboxWithEvent(ctx, sbx, nil)
+}
+
+func (m *interruptedSuspend) SaveSandboxWithEvent(ctx context.Context, sbx *store.SandboxRecord, event store.WebhookBuilder) error {
 	if sbx.State == store.SandboxStateSuspended && m.interrupted.CompareAndSwap(false, true) {
 		_, err := m.catalog.AdmitRoute(ctx, sbx.SandboxID, "after-capture")
 		if !errors.Is(err, store.ErrNotFound) {
@@ -282,7 +286,7 @@ func (m *interruptedSuspend) SaveSandbox(ctx context.Context, sbx *store.Sandbox
 		}
 		return errors.New("injected suspend commit failure")
 	}
-	return m.MetadataStore.SaveSandbox(ctx, sbx)
+	return m.MetadataStore.SaveSandboxWithEvent(ctx, sbx, event)
 }
 
 func TestFullPolyglotPipeline_GoldenTemplate_Clone_Fork_Suspend_CrossNodeP2PResume_And_Traces(t *testing.T) {
@@ -324,6 +328,11 @@ func TestFullPolyglotPipeline_GoldenTemplate_Clone_Fork_Suspend_CrossNodeP2PResu
 		db = pg
 	}
 	meta := &interruptedSuspend{MetadataStore: db, catalog: catalog}
+	hook := store.WebhookRecord{WebhookID: "e2e-lifecycle", TenantID: "local", Events: []string{"sandbox.created", "sandbox.suspended", "sandbox.resumed"}}
+	if err := meta.CreateWebhook(ctx, &hook); err != nil {
+		t.Fatal(err)
+	}
+	defer meta.DeleteWebhook(ctx, hook.WebhookID)
 	sharedCAS, _ := storage.NewLocalFSBackend(t.TempDir())
 	sharedFP := protocol.CompatibilityFingerprint{
 		Architecture:   "arm64",
@@ -698,6 +707,32 @@ func TestFullPolyglotPipeline_GoldenTemplate_Clone_Fork_Suspend_CrossNodeP2PResu
 		t.Fatalf("concurrent auto-resume caller failed: %v", e)
 	}
 
+	// An interrupted suspend, a resume of an already-running guest and concurrent
+	// gateway wake calls should produce one notification for each durable change.
+	expected := map[string]bool{"sandbox.created": true, "sandbox.suspended": true, "sandbox.resumed": true}
+	for range 3 {
+		d, err := meta.ClaimWebhookDelivery(ctx, time.Minute)
+		if err != nil || d == nil || d.WebhookID != hook.WebhookID {
+			t.Fatalf("missing lifecycle delivery: %v", err)
+		}
+		var event struct {
+			Type string
+			Data map[string]any
+		}
+		if err := json.Unmarshal(d.Payload, &event); err != nil || !expected[event.Type] {
+			t.Fatalf("unexpected lifecycle event: %s", event.Type)
+		}
+		if event.Data["sandboxId"] != sbx.SandboxID && event.Data["sourceSandboxId"] != sbx.SandboxID {
+			t.Fatal("wrong sandbox in notification")
+		}
+		if bytes.Contains(d.Payload, []byte(sbx.AccessToken)) || bytes.Contains(d.Payload, []byte("sk-tenant-secret-never-in-template")) {
+			t.Fatal("notification included a private credential")
+		}
+		delete(expected, event.Type)
+	}
+	if d, err := meta.ClaimWebhookDelivery(ctx, time.Minute); d != nil || err != nil {
+		t.Fatal("extra lifecycle delivery")
+	}
 	resumedSbx, err := meta.GetSandbox(ctx, sbx.SandboxID)
 	if err != nil {
 		t.Fatalf("GetSandbox: %v", err)

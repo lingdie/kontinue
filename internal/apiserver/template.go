@@ -73,7 +73,7 @@ func (s *Server) RebuildGoldenTemplate(ctx context.Context, templateID string, r
 	t.StatusMessage = ""
 	t.BuildLogs = []string{fmt.Sprintf("build %d requested", t.Version)}
 	t.Build = &store.TemplateBuild{SnapshotID: "snap-golden-" + randHex(12), LifecycleID: "life-" + randHex(12), AccessToken: "warmup-" + randHex(16), BootstrapToken: "boot-" + randHex(16), StartedAt: time.Now().UTC()}
-	if err := s.cfg.Meta.UpdateTemplate(ctx, t); err != nil {
+	if err := s.cfg.Meta.UpdateTemplate(ctx, t, nil); err != nil {
 		return nil, err
 	}
 	return s.advanceTemplateBuild(ctx, t)
@@ -249,11 +249,19 @@ func (s *Server) advanceTemplateBuild(ctx context.Context, t *store.TemplateReco
 		default:
 			return nil, fmt.Errorf("unexpected template build phase %q", t.Phase)
 		}
+		if t.Phase == "Ready" {
+			eventType := "template.created"
+			if t.Version > 1 {
+				eventType = "template.build.created"
+			}
+			if err := s.cfg.Meta.UpdateTemplate(ctx, t, recordEvent(eventType, t, publicTemplate)); err != nil {
+				return nil, err
+			}
+			s.wakeWebhookWorker()
+			return t, nil
+		}
 		if err := s.cfg.Meta.SaveTemplateBuild(ctx, t); err != nil {
 			return nil, err
-		}
-		if t.Phase == "Ready" {
-			return t, nil
 		}
 		if t.Phase == "Failed" {
 			return nil, errors.New(t.StatusMessage)
@@ -263,14 +271,16 @@ func (s *Server) advanceTemplateBuild(ctx context.Context, t *store.TemplateReco
 
 func (s *Server) captureTemplate(ctx context.Context, t *store.TemplateRecord) error {
 	b := t.Build
-	if _, err := s.cfg.Meta.GetSnapshot(ctx, b.SnapshotID); err == nil {
+	if _, err := s.capturedSnapshot(ctx, b.SnapshotID, t.TenantID, "builder-"+t.TemplateID, b.BootstrapToken, protocol.SnapshotKindGoldenTemplate); err == nil {
 		return nil
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
 	prep := &protocol.PrepareCheckpointRequest{SandboxID: "builder-" + t.TemplateID, ExecutionID: 1, LifecycleID: b.LifecycleID, SlotID: b.Slot.SlotID, PodNamespace: b.Slot.PodNamespace, PodName: b.Slot.PodName, PodIP: b.Slot.PodIP,
 		TargetSnapshotID: b.SnapshotID, Kind: protocol.SnapshotKindGoldenTemplate, TemplateID: t.TemplateID, BaseImage: t.BaseImage, BootstrapToken: b.BootstrapToken, LeaveRunning: true, TraceHotPages: t.TraceHotPages}
-	_, err := s.publishCheckpoint(ctx, prep, t.TenantID, b.Slot.NodeID, b.Slot.NodeIP, b.Slot.NodeGRPCAddr, b.PeerAddr, checkpointCaptureIfMissing)
+	_, err := s.withSnapshotClaim(ctx, prep, t.TenantID, func(c store.SnapshotCapture) (*store.SnapshotRecord, error) {
+		return s.publishCheckpoint(ctx, prep, c, b.Slot.NodeID, b.Slot.NodeIP, b.Slot.NodeGRPCAddr, b.PeerAddr, checkpointCaptureIfMissing)
+	})
 	return err
 }
 

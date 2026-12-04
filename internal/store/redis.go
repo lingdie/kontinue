@@ -45,7 +45,7 @@ if cur then
     local parsed = cjson.decode(cur)
     local generation = tonumber(parsed.executionId)
     if generation > tonumber(ARGV[1]) or
-       (generation == tonumber(ARGV[1]) and ((parsed.slotId or "") ~= ARGV[4] or (parsed.lifecycleId or "") ~= ARGV[5])) then
+       (generation == tonumber(ARGV[1]) and ((parsed.slotId or "") ~= ARGV[4] or (parsed.lifecycleId or "") ~= ARGV[5] or (parsed.nodeId or "") ~= ARGV[7])) then
         return 0
     end
 end
@@ -261,7 +261,7 @@ func (c *RedisRuntimeCatalog) PublishRoute(ctx context.Context, route protocol.R
 		return err
 	}
 	res, err := luaPublishRouteFenced.Run(ctx, c.rdb, []string{protocol.RouteKey(route.SandboxID), OwnerKey(route)},
-		route.ExecutionID, string(raw), int((24 * time.Hour).Seconds()), route.SlotID, route.LifecycleID, route.OwnerKey).Int()
+		route.ExecutionID, string(raw), int((24 * time.Hour).Seconds()), route.SlotID, route.LifecycleID, route.OwnerKey, route.NodeID).Int()
 	if err != nil {
 		return err
 	}

@@ -86,10 +86,14 @@ type failSandboxSaveMetadata struct {
 }
 
 func (m *failSandboxSaveMetadata) SaveSandbox(ctx context.Context, sbx *store.SandboxRecord) error {
+	return m.SaveSandboxWithEvent(ctx, sbx, nil)
+}
+
+func (m *failSandboxSaveMetadata) SaveSandboxWithEvent(ctx context.Context, sbx *store.SandboxRecord, event store.WebhookBuilder) error {
 	if m.saves.Add(1) == m.failOn {
 		return errors.New("injected sandbox save failure")
 	}
-	return m.MetadataStore.SaveSandbox(ctx, sbx)
+	return m.MetadataStore.SaveSandboxWithEvent(ctx, sbx, event)
 }
 
 func (n *releaseReplayNode) ReleaseSlot(_ context.Context, req *protocol.ReleaseSlotRequest) (*protocol.ReleaseSlotResponse, error) {
@@ -205,6 +209,9 @@ func TestLostOwnerRecoversPublishedCheckpointBeforeFailing(t *testing.T) {
 	}{
 		{"published suspend", "found", protocol.SnapshotKindSessionSuspend},
 		{"published fork", "found", protocol.SnapshotKindLiveFork},
+		{"published persistent", "found", protocol.SnapshotKindPersistent},
+		{"missing persistent", "missing", protocol.SnapshotKindPersistent},
+		{"persistent journal unavailable", "unavailable", protocol.SnapshotKindPersistent},
 		{"no capture", "missing", protocol.SnapshotKindSessionSuspend},
 		{"worker temporarily unavailable", "unavailable", protocol.SnapshotKindSessionSuspend},
 	} {
@@ -228,6 +235,8 @@ func TestLostOwnerRecoversPublishedCheckpointBeforeFailing(t *testing.T) {
 			if tc.kind == protocol.SnapshotKindLiveFork {
 				box.State, box.PendingSnapshotID = store.SandboxStateRunning, ""
 				box.PendingFork = &store.PendingFork{SnapshotID: "pending"}
+			} else if tc.kind == protocol.SnapshotKindPersistent {
+				box.State, box.PendingSnapshotID, box.PendingPersistentSnapshotID = store.SandboxStateRunning, "", "pending"
 			}
 			if err := meta.CreateSandbox(ctx, box); err != nil {
 				t.Fatal(err)
@@ -257,6 +266,9 @@ func TestLostOwnerRecoversPublishedCheckpointBeforeFailing(t *testing.T) {
 				}
 			} else if tc.result == "missing" {
 				state = store.SandboxStateFailed
+				if tc.kind == protocol.SnapshotKindPersistent {
+					pending = ""
+				}
 			}
 			got, err := meta.GetSandbox(ctx, "box")
 			if err != nil || got.State != state {
@@ -436,5 +448,66 @@ func TestFailedSandboxSweepReturnsUnstartedPlacement(t *testing.T) {
 	}
 	if _, err := catalog.ReserveIdleSlot(ctx, slot.NodeID, slot.Tier, "retry", false); err != nil {
 		t.Fatalf("failed placement was not returned to the pool: %v", err)
+	}
+}
+
+func TestRunningReplayFencesRouteRepair(t *testing.T) {
+	ctx := context.Background()
+	var frozen atomic.Bool
+	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(protocol.HealthResponse{SandboxID: "box", ExecutionID: 2, LifecycleID: "life", Healthy: true, Frozen: frozen.Load()})
+	}))
+	defer guest.Close()
+	sb := store.SandboxRecord{SandboxID: "box", ExecutionID: 2, LifecycleID: "life", CurrentNodeID: "node", CurrentSlotID: "slot", PodIP: strings.TrimPrefix(guest.URL, "http://"), AccessToken: "fixture", State: store.SandboxStateRunning}
+	current := protocol.RouteRecord{SandboxID: sb.SandboxID, ExecutionID: sb.ExecutionID, LifecycleID: sb.LifecycleID, NodeID: sb.CurrentNodeID, SlotID: sb.CurrentSlotID, PodIP: sb.PodIP}
+	for _, tc := range []struct {
+		name     string
+		change   func(*protocol.RouteRecord)
+		frozen   bool
+		conflict bool
+	}{
+		{"older generation", func(r *protocol.RouteRecord) { r.ExecutionID-- }, false, false},
+		{"obsolete address", func(r *protocol.RouteRecord) { r.PodIP = "127.0.0.1:1" }, false, false},
+		{"wrong credential digest", func(r *protocol.RouteRecord) { r.AccessDigest = "obsolete" }, false, false},
+		{"higher generation", func(r *protocol.RouteRecord) { r.ExecutionID++ }, false, true},
+		{"competing worker", func(r *protocol.RouteRecord) { r.NodeID = "other" }, false, true},
+		{"competing lifecycle", func(r *protocol.RouteRecord) { r.LifecycleID = "other" }, false, true},
+		{"frozen guest", func(r *protocol.RouteRecord) { r.ExecutionID-- }, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := store.NewMemoryMetadataStore()
+			cat := store.NewMemoryRuntimeCatalog()
+			s := NewServer(ServerConfig{Meta: meta, Catalog: cat})
+			defer s.Close()
+			frozen.Store(tc.frozen)
+			if err := meta.CreateSandbox(ctx, &sb); err != nil {
+				t.Fatal(err)
+			}
+			if err := cat.UpsertNodeHeartbeat(ctx, protocol.NodeHeartbeat{NodeID: sb.CurrentNodeID, GRPCAddr: "node:8081"}, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			if err := cat.ReportExecution(ctx, current, store.ExecutionReport{State: store.OwnerReady}); err != nil {
+				t.Fatal(err)
+			}
+			existing := current
+			tc.change(&existing)
+			if err := cat.PublishRoute(ctx, existing); err != nil {
+				t.Fatal(err)
+			}
+			res, err := s.ResumeSandbox(ctx, sb.SandboxID)
+			route, getErr := cat.GetRoute(ctx, sb.SandboxID)
+			if getErr != nil {
+				t.Fatal(getErr)
+			}
+			if tc.conflict {
+				if !errors.Is(err, store.ErrStaleExecutionFence) || res != nil || *route != existing {
+					t.Fatal("replay accepted or replaced a conflicting route", err)
+				}
+				return
+			}
+			if err != nil || res == nil || !matchesRunningRoute(route, &sb) || route.OwnerKey != store.OwnerKey(current) || route.AccessDigest != protocol.AccessDigest(sb.AccessToken) {
+				t.Fatal("replay did not repair the verified execution", err)
+			}
+		})
 	}
 }

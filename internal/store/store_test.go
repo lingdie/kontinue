@@ -193,6 +193,15 @@ func checkFailedOwnership(t *testing.T, cat store.RuntimeCatalog) {
 	if err := cat.PublishRoute(ctx, old); err != nil {
 		t.Fatal(err)
 	}
+	otherNode := old
+	otherNode.NodeID = "other-worker"
+	otherNode.OwnerKey = store.OwnerKey(otherNode)
+	if err := cat.ReportExecution(ctx, otherNode, store.ExecutionReport{State: store.OwnerReady}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.PublishRoute(ctx, otherNode); !errors.Is(err, store.ErrStaleExecutionFence) {
+		t.Fatal("competing worker replaced route in the same execution", err)
+	}
 	if _, err := cat.AdmitRoute(ctx, id, "in-flight"); err != nil {
 		t.Fatal(err)
 	}

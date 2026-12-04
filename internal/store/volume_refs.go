@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -28,6 +30,20 @@ func ownerID(tenant string) string {
 		return "local"
 	}
 	return tenant
+}
+
+func (v *VolumeRecord) prepareCreation() (WebhookEvent, error) {
+	now := time.Now().UTC()
+	if v.CreatedAt.IsZero() {
+		v.CreatedAt = now
+	}
+	v.UpdatedAt = now
+	v.StorageID = "data-" + rand.Text()
+	return NewWebhookEvent("volume.created", v)
+}
+
+func (v *VolumeRecord) deletionEvent() (WebhookEvent, error) {
+	return NewWebhookEvent("volume.deleted", map[string]string{"volumeId": v.VolumeID})
 }
 
 func (v *VolumeRecord) OwnedBy(tenant string) bool {
@@ -66,15 +82,18 @@ func lockOwnedVolumes(ctx context.Context, tx pgx.Tx, owner string, ids []string
 	return nil
 }
 
-func (s *PostgresMetadataStore) writeWithVolumes(ctx context.Context, sbx *SandboxRecord, write func(context.Context, sandboxWriter, *SandboxRecord) error) error {
+func (s *PostgresMetadataStore) writeWithVolumes(ctx context.Context, sbx *SandboxRecord, write func(context.Context, sqlExecutor, *SandboxRecord) error, event WebhookBuilder) error {
 	ids := sbx.volumeIDs()
 	if len(ids) == 0 {
-		return write(ctx, s.pool, sbx)
+		return s.writeAndEnqueue(ctx, sbx.TenantID, func(db sqlExecutor) error { return write(ctx, db, sbx) }, event)
 	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if err := lockOwnedVolumes(ctx, tx, sbx.TenantID, ids); err != nil {
 			return err
 		}
-		return write(ctx, tx, sbx)
+		if err := write(ctx, tx, sbx); err != nil {
+			return err
+		}
+		return enqueueBuiltWebhook(ctx, tx, sbx.TenantID, event)
 	})
 }
