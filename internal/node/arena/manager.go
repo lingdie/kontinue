@@ -77,6 +77,11 @@ func fallbackMaterializeDir(ctx context.Context, dir string, ckptBytes, metaByte
 		}
 		dst := filepath.Join(dir, protocol.GVisorPagesImg)
 		src := reader.sparseFile.Name()
+		if filepath.Dir(src) == dir {
+			// A pin is built in one private directory. Rename its backing file
+			// so materialization also works with exactly four tmpfs inodes.
+			return os.Rename(src, dst)
+		}
 		if os.Link(src, dst) != nil {
 			in, err := os.Open(src)
 			if err != nil {
@@ -121,9 +126,9 @@ type Manager struct {
 	pageServerID string
 
 	releases    singleflight.Group
-	pins        singleflight.Group
+	pinMu       sync.RWMutex
 	mu          sync.RWMutex
-	l1Pinned    map[string]string
+	l1Pinned    map[string]verifiedPin
 	l2Manifests map[string]*protocol.SnapshotManifest
 	activeViews map[string]ViewCloser
 
@@ -147,7 +152,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	m := &Manager{
 		cfg:          cfg,
 		pageServerID: rand.Text(),
-		l1Pinned:     make(map[string]string),
+		l1Pinned:     make(map[string]verifiedPin),
 		l2Manifests:  make(map[string]*protocol.SnapshotManifest),
 		activeViews:  make(map[string]ViewCloser),
 	}
@@ -515,59 +520,80 @@ func validateManifestSnapshot(mf *protocol.SnapshotManifest, snapshotID string) 
 }
 
 func (m *Manager) PrewarmToL1Tmpfs(ctx context.Context, mf *protocol.SnapshotManifest) (path string, err error) {
+	if mf == nil || !protocol.ValidSnapshotID(mf.SnapshotID) {
+		return "", errors.New("invalid prewarm manifest")
+	}
 	ctx, span := telemetry.StartSpan(ctx, "kontinue-arena", "arena.prewarm_l1_tmpfs",
 		attribute.String(telemetry.AttrSnapshotID, mf.SnapshotID),
 	)
 	defer func() { telemetry.EndSpan(span, err) }()
 
+	if m.cfg.L1TmpfsDir == "" {
+		return "", errors.New("L1 pin directory is not configured")
+	}
+	if err := mf.ValidatePageMap(); err != nil {
+		return "", err
+	}
 	key, err := pinPath(m.cfg.L1TmpfsDir, mf)
 	if err != nil {
 		return "", err
 	}
-	value, err, _ := m.pins.Do(key, func() (any, error) {
-		_, statErr := os.Stat(key)
-		if statErr == nil && verifyPinnedCore(key, mf) != nil {
-			// Existing views hold hardlinks and keep their own file references.
-			if err := os.RemoveAll(key); err != nil {
-				return "", err
-			}
-			statErr = os.ErrNotExist
-		}
-		if errors.Is(statErr, os.ErrNotExist) {
-			tmp, err := os.MkdirTemp(m.cfg.L1TmpfsDir, ".pin-")
-			if err != nil {
-				return "", err
-			}
-			defer os.RemoveAll(tmp)
-			ckpt, meta, err := m.loadCoreArtifacts(ctx, mf)
-			if err != nil {
-				return "", err
-			}
-			// Place the sparse backing file on tmpfs so materialization can link it.
-			reader, err := NewLazyPageReader(LazyReaderOptions{Manifest: mf, LocalCASDir: m.cfg.L2CASDir, BackingFile: filepath.Join(tmp, "backing"), RemoteStore: m.cfg.RemoteStore, NodeRPC: m.cfg.NodeRPC, OriginPeerAddr: m.originPeer(ctx, mf)})
-			if err != nil {
-				return "", err
-			}
-			err = fallbackMaterializeDir(ctx, tmp, ckpt, meta, reader)
-			err = errors.Join(err, reader.Close())
-			if err != nil {
-				return "", err
-			}
-			if err = os.Rename(tmp, key); err != nil {
-				return "", err
-			}
-		} else if statErr != nil {
-			return "", statErr
-		}
-		m.mu.Lock()
-		m.l1Pinned[mf.SnapshotID] = key
-		m.mu.Unlock()
-		return key, nil
-	})
+	build, err := lockPinBuilder(ctx, m.cfg.L1TmpfsDir)
 	if err != nil {
 		return "", err
 	}
-	return value.(string), nil
+	defer build.Close()
+	tmp := filepath.Join(m.cfg.L1TmpfsDir, ".pin-building")
+	// A stopped builder may have left this private directory on the host tmpfs.
+	if err := os.RemoveAll(tmp); err != nil {
+		return "", err
+	}
+	if _, err := os.Lstat(key); err == nil {
+		pin, verifyErr := m.verifyPin(ctx, key, key, mf)
+		if verifyErr == nil {
+			m.notePin(mf.SnapshotID, pin)
+			return key, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		m.pinMu.Lock()
+		err = m.removePin(key)
+		m.pinMu.Unlock()
+		if err != nil {
+			return "", err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if err := m.makePinSpace(ctx, mf); err != nil {
+		return "", err
+	}
+	if err := os.Mkdir(tmp, 0700); err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmp)
+	ckpt, meta, err := m.loadCoreArtifacts(ctx, mf)
+	if err != nil {
+		return "", err
+	}
+	reader, err := NewLazyPageReader(LazyReaderOptions{Manifest: mf, LocalCASDir: m.cfg.L2CASDir, BackingFile: filepath.Join(tmp, "backing"), RemoteStore: m.cfg.RemoteStore, NodeRPC: m.cfg.NodeRPC, OriginPeerAddr: m.originPeer(ctx, mf)})
+	if err != nil {
+		return "", err
+	}
+	err = fallbackMaterializeDir(ctx, tmp, ckpt, meta, reader)
+	if err = errors.Join(err, reader.Close()); err != nil {
+		return "", err
+	}
+	pin, err := m.verifyPin(ctx, tmp, key, mf)
+	if err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, key); err != nil {
+		return "", err
+	}
+	m.notePin(mf.SnapshotID, pin)
+	return key, nil
 }
 
 func verifyPinnedCore(dir string, mf *protocol.SnapshotManifest) error {
@@ -585,13 +611,6 @@ func verifyPinnedCore(dir string, mf *protocol.SnapshotManifest) error {
 		if err != nil {
 			return err
 		}
-	}
-	pages, err := os.Stat(filepath.Join(dir, protocol.GVisorPagesImg))
-	if err != nil {
-		return err
-	}
-	if !pages.Mode().IsRegular() || pages.Size() != mf.PagesImgTotalSize {
-		return fmt.Errorf("pinned page image does not match manifest %s", mf.SnapshotID)
 	}
 	return nil
 }
@@ -639,7 +658,7 @@ func (m *Manager) CanRestoreLocally(ctx context.Context, snapshotID string) (boo
 		if err != nil {
 			return false, err
 		}
-		if verifyPinnedCore(pin, mf) == nil {
+		if _, err := m.verifyPin(ctx, pin, pin, mf); err == nil {
 			return true, nil
 		}
 	}
@@ -693,29 +712,13 @@ func (m *Manager) PrepareRestoreView(ctx context.Context, mf *protocol.SnapshotM
 	if !filepath.IsLocal(viewID) || filepath.Base(viewID) != viewID || viewID == "." {
 		return "", "", 0, fmt.Errorf("invalid view ID %q", viewID)
 	}
-	pin, err := pinPath(m.cfg.L1TmpfsDir, mf)
-	if err != nil {
-		return "", "", 0, err
-	}
-	if info, statErr := os.Stat(pin); statErr == nil && info.IsDir() {
-		viewDir := filepath.Join(m.cfg.L1TmpfsDir, ".views", viewID)
-		if err := os.MkdirAll(filepath.Dir(viewDir), 0700); err != nil {
+	if m.cfg.L1TmpfsDir != "" {
+		path, err := m.linkPin(ctx, mf, viewID)
+		if err != nil {
 			return "", "", 0, err
 		}
-		if err := os.Mkdir(viewDir, 0700); err != nil {
-			return "", "", 0, err
-		}
-		createdViewPath = viewDir
-		if linkErr := cloneDirHardlinks(pin, viewDir); linkErr == nil && verifyPinnedCore(viewDir, mf) == nil {
-			m.trackView(viewDir, &plainDirHandle{dir: viewDir})
-			retainedView = true
-			m.mu.Lock()
-			m.l1Pinned[snapshotID] = pin
-			m.mu.Unlock()
-			return viewDir, TierL1Tmpfs, 0, nil
-		}
-		if err := os.RemoveAll(viewDir); err != nil {
-			return "", "", 0, err
+		if path != "" {
+			return path, TierL1Tmpfs, 0, nil
 		}
 	}
 	viewDir := filepath.Join(m.cfg.ViewsDir, viewID)

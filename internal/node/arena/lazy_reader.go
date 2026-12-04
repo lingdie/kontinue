@@ -1,6 +1,7 @@
 package arena
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -205,12 +206,9 @@ func (r *LazyPageReader) ensureChunk(ctx context.Context, idx int) error {
 		if r.ready[idx].Load() {
 			return "already_ready", nil
 		}
-		data, source, fetchErr := r.fetchChunkBytes(ctx, ch.Blake3Hash)
+		data, source, fetchErr := r.fetchChunkBytes(ctx, ch)
 		if fetchErr != nil {
 			return "", fetchErr
-		}
-		if len(data) != int(ch.Length) {
-			return "", fmt.Errorf("chunk %d length mismatch", idx)
 		}
 		n, wErr := r.sparseFile.WriteAt(data, ch.Offset)
 		r.copiedBytes.Add(int64(n))
@@ -230,13 +228,29 @@ func (r *LazyPageReader) ensureChunk(ctx context.Context, idx int) error {
 	return nil
 }
 
-func (r *LazyPageReader) fetchChunkBytes(ctx context.Context, hash string) ([]byte, string, error) {
-	localPath := filepath.Join(r.localCASDir, storage.ChunkKey(hash))
-	if data, err := os.ReadFile(localPath); err == nil {
-		if validChunkData(data, hash) {
+// The manifest supplies the expected length. Verify the stream before caching
+// or exposing it, reading at most one extra byte to detect an extended object.
+func readVerifiedChunk(src io.Reader, ch protocol.ChunkRef) ([]byte, error) {
+	var data bytes.Buffer
+	data.Grow(min(int(ch.Length), protocol.DefaultChunkSize))
+	if err := storage.CopyVerifiedBlob(&data, src, ch.Blake3Hash, ch.Blake3Hash, int64(ch.Length)); err != nil {
+		return nil, err
+	}
+	return data.Bytes(), nil
+}
+
+func (r *LazyPageReader) fetchChunkBytes(ctx context.Context, ch protocol.ChunkRef) ([]byte, string, error) {
+	hash := ch.Blake3Hash
+	key := storage.ChunkKey(hash)
+	localPath := filepath.Join(r.localCASDir, key)
+	if f, err := os.Open(localPath); err == nil {
+		data, err := readVerifiedChunk(f, ch)
+		_ = f.Close()
+		if err == nil {
 			return data, "local_cas", nil
 		}
-		_ = os.Remove(localPath)
+		// The pathname may now name a valid chunk committed by a concurrent
+		// capture. Replace it only after obtaining the verified bytes.
 	}
 
 	// Priority 1: Stream directly from OriginNode's L1/L2 Arena over gRPC P2P.
@@ -248,7 +262,7 @@ func (r *LazyPageReader) fetchChunkBytes(ctx context.Context, hash string) ([]by
 		}
 		resp, err := r.peerClient.GetChunk(peerCtx, &protocol.GetChunkRequest{Blake3Hash: hash})
 		cancel()
-		if err == nil && validChunkData(resp.Data, hash) {
+		if err == nil && len(resp.Data) == int(ch.Length) && validChunkData(resp.Data, hash) {
 			_ = writeAtomicFile(localPath, resp.Data)
 			return resp.Data, "p2p_peer", nil
 		}
@@ -259,17 +273,17 @@ func (r *LazyPageReader) fetchChunkBytes(ctx context.Context, hash string) ([]by
 
 	// Priority 2: Fetch from durable Object Storage CAS (S3/MinIO).
 	if r.remoteStore != nil {
-		data, err := r.remoteStore.GetBlob(ctx, storage.ChunkKey(hash))
-		if err == nil {
-			if !validChunkData(data, hash) {
-				return nil, "", fmt.Errorf("chunk %s failed BLAKE3 verification from remote CAS", hash)
-			}
-			if cacheErr := writeAtomicFile(localPath, data); cacheErr == nil {
-				return data, "s3_cas", nil
-			}
-			return data, "s3_cas", nil
+		f, err := storage.OpenBlob(ctx, r.remoteStore, key)
+		if err != nil {
+			return nil, "", fmt.Errorf("fetch chunk %s from remote CAS: %w", hash, err)
 		}
-		return nil, "", fmt.Errorf("fetch chunk %s from remote CAS: %w", hash, err)
+		defer f.Close()
+		data, err := readVerifiedChunk(f, ch)
+		if err != nil {
+			return nil, "", fmt.Errorf("verify remote chunk %s: %w", hash, err)
+		}
+		_ = writeAtomicFile(localPath, data)
+		return data, "s3_cas", nil
 	}
 
 	return nil, "", fmt.Errorf("chunk %s unavailable in local CAS, P2P, or remote store", hash)

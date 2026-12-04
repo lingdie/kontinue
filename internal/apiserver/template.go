@@ -11,6 +11,8 @@ import (
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
 	"go.opentelemetry.io/otel/attribute"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func (s *Server) BuildGoldenTemplate(ctx context.Context, req CreateTemplateRequest) (_ *store.TemplateRecord, retErr error) {
@@ -184,6 +186,13 @@ func (s *Server) advanceTemplateBuild(ctx context.Context, t *store.TemplateReco
 			}
 			req := &protocol.ActivateSlotRequest{Slot: b.Slot, SandboxID: "builder-" + t.TemplateID, ExecutionID: 1, LifecycleID: b.LifecycleID, TemplateID: t.TemplateID, BaseImage: t.BaseImage, RestoreMode: protocol.RestoreModeCold, BootstrapToken: b.BootstrapToken, AccessToken: b.AccessToken, DeferRoutePublication: true}
 			res, err := hydrateAssignedSlot(ctx, nc, req, t.TenantID, b.RequireEgressPolicy)
+			if status.Code(err) == codes.FailedPrecondition {
+				b.Failed = true
+				t.StatusMessage = "template builder activation failed"
+				t.Phase = "Releasing"
+				appendTemplateLog(t, t.StatusMessage)
+				break
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -229,7 +238,7 @@ func (s *Server) advanceTemplateBuild(ctx context.Context, t *store.TemplateReco
 			if err != nil {
 				return nil, err
 			}
-			receipt, err := nc.ReleaseSlot(ctx, &protocol.ReleaseSlotRequest{SlotID: b.Slot.SlotID, SandboxID: "builder-" + t.TemplateID, ExecutionID: 1, LifecycleID: b.LifecycleID, ReuseSlot: s.cfg.ReuseSlots})
+			receipt, err := nc.ReleaseSlot(ctx, &protocol.ReleaseSlotRequest{SlotID: b.Slot.SlotID, PodUID: b.Slot.PodUID, SandboxID: "builder-" + t.TemplateID, ExecutionID: 1, LifecycleID: b.LifecycleID, ReuseSlot: s.cfg.ReuseSlots})
 			if err != nil {
 				return nil, err
 			}

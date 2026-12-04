@@ -418,8 +418,12 @@ func (s *Service) RefreshOwnership(ctx context.Context, pager string) {
 		// A paging process can exit while this controller keeps running.
 		// Withdraw only its dependent routes and revalidate outside the
 		// heartbeat so a slow sandbox cannot hold up unrelated leases.
-		recheck := current && verified && st.Phase == activeExecution && !st.pagesLoaded &&
+		pagerChanged := verified && st.Phase == activeExecution && !st.pagesLoaded &&
 			st.View != nil && st.View.PageServerID != "" && st.View.PageServerID != pager
+		// Hydration holds releaseMu for the entire attempt. A preparing claim
+		// observed here has already returned to its caller. Inspect it exactly
+		// once, even if the original worker process is still running.
+		recheck := current && (pagerChanged || (st.Phase == preparing && !st.restored))
 		if recheck {
 			s.mu.Lock()
 			delete(s.byContainer, st.ContainerID)

@@ -138,10 +138,12 @@ func TestReplayActivationAfterLostReplyAndDaemonReplacement(t *testing.T) {
 
 func TestRecoverInterruptedActivation(t *testing.T) {
 	for _, tc := range []struct {
-		name, lifecycle, carrierUID string
-		initialized, expired        bool
-		wantReady                   bool
+		name, lifecycle, carrierUID      string
+		initialized, expired, liveWorker bool
+		wantReady                        bool
 	}{
+		{name: "original worker after lost HeldInit reply", lifecycle: "life", carrierUID: "uid", initialized: true, liveWorker: true, wantReady: true},
+		{name: "original worker after failed start", lifecycle: "life", carrierUID: "uid", liveWorker: true},
 		{name: "HeldInit completed", lifecycle: "life", carrierUID: "uid", initialized: true, wantReady: true},
 		{name: "same execution number but wrong lifecycle", lifecycle: "other", carrierUID: "uid", initialized: true},
 		{name: "legacy guest without lifecycle proof", carrierUID: "uid", initialized: true},
@@ -197,6 +199,27 @@ func TestRecoverInterruptedActivation(t *testing.T) {
 				s.activeSlots[slot.SlotID] = st
 				if err := s.reconcile(ctx, st); err != nil {
 					t.Fatalf("failed to record expired activation: %v", err)
+				}
+			} else if tc.liveWorker {
+				st := &activeSlotState{ownership: claim}
+				s.activeSlots[slot.SlotID] = st
+				st.releaseMu.Lock()
+				s.RefreshOwnership(ctx, "")
+				if st.restored {
+					t.Fatal("heartbeat started recovery during an active hydration")
+				}
+				st.releaseMu.Unlock()
+				s.RefreshOwnership(ctx, "")
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					report, err := catalog.ExecutionReport(ctx, claim.route(s.cfg))
+					if err == nil && (report.State == store.OwnerReady || report.State == store.OwnerFailed) {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("heartbeat did not settle the interrupted activation")
+					}
+					time.Sleep(5 * time.Millisecond)
 				}
 			} else if err := recoverAndWait(ctx, s); err != nil {
 				t.Fatal(err)

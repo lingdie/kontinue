@@ -3,9 +3,13 @@ package arena
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -60,6 +64,71 @@ func TestLazyReaderVerifiesLocalAndRemoteChunkContent(t *testing.T) {
 	defer badReader.Close()
 	if _, err := badReader.ReadAt(context.Background(), make([]byte, len(good)), 0); err == nil {
 		t.Fatal("accepted a remote chunk with the wrong BLAKE3 hash")
+	}
+}
+
+func TestDamagedPageReadPreservesConcurrentPublication(t *testing.T) {
+	good := []byte("published")
+	hash := fmt.Sprintf("%x", blake3.Sum256(good))
+	reader := &LazyPageReader{localCASDir: t.TempDir()}
+	path := filepath.Join(reader.localCASDir, storage.ChunkKey(hash))
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// An open FIFO lets us replace the directory entry after the reader
+	// opened the old inode but before it finishes verifying those bytes.
+	if err := syscall.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := reader.fetchChunkBytes(t.Context(), protocol.ChunkRef{Length: int32(len(good)), Blake3Hash: hash})
+		done <- err
+	}()
+	old, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	if err := writeAtomicFile(path, good); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Write([]byte("different")); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err == nil {
+		t.Fatal("served bytes from the damaged inode")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != string(good) {
+		t.Fatalf("concurrently published page = %q, %v", got, err)
+	}
+}
+
+type streamingChunk struct {
+	storage.Backend
+	source *strings.Reader
+}
+
+func (b streamingChunk) OpenBlob(context.Context, string) (io.ReadCloser, error) {
+	return io.NopCloser(b.source), nil
+}
+
+func TestPageFaultBoundsOversizedRemoteRead(t *testing.T) {
+	const chunk = "good"
+	body := chunk + strings.Repeat("x", 1<<20)
+	source := strings.NewReader(body)
+	hash := fmt.Sprintf("%x", blake3.Sum256([]byte(chunk)))
+	r := LazyPageReader{localCASDir: t.TempDir(), remoteStore: streamingChunk{source: source}}
+	data, _, err := r.fetchChunkBytes(t.Context(), protocol.ChunkRef{Length: int32(len(chunk)), Blake3Hash: hash})
+	if data != nil || !errors.Is(err, storage.ErrBlobIntegrity) || len(body)-source.Len() != len(chunk)+1 {
+		t.Fatalf("oversized object: read %d, returned %d, %v", len(body)-source.Len(), len(data), err)
+	}
+	if _, err := os.Stat(filepath.Join(r.localCASDir, storage.ChunkKey(hash))); !os.IsNotExist(err) {
+		t.Fatalf("cached oversized page: %v", err)
 	}
 }
 
