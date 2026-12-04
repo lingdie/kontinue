@@ -22,26 +22,7 @@ Use the [Python or TypeScript SDK](sdk/README.md) or the [Go client](pkg/sdk) to
 
 The API Server manages sandbox lifecycles. The Gateway carries application traffic. A sandbox keeps its ID across suspend and resume, even when the worker, Carrier Pod and IP change.
 
-```mermaid
-flowchart TB
-    client[Agent / SDK]
-    client -->|Create, suspend, resume, fork| api[API Server]
-    client -->|Commands, files, HTTP, WebSocket| gw[Gateway]
-    api --> pg[(PostgreSQL)]
-    api --> redis[(Redis)]
-    gw -->|Look up route| redis
-    api -->|Activate| node
-    gw -->|Forward to Pod IP| active
-    subgraph worker[Linux worker]
-        node[kontinued]
-        pool[Idle Carrier Pods]
-        active[Carrier Pod with a gVisor sandbox]
-        node -->|Restore with runsc| active
-        pool -.->|Assign one Pod| active
-        node --> arena[Arena snapshot cache]
-    end
-    arena <--> store[(S3-compatible storage)]
-```
+[![Kontinue runtime topology showing clients, the control plane, Kubernetes, worker processes, the guest runtime and storage](docs/images/runtime-topology.png)](docs/images/runtime-topology.png)
 
 **Build a template.** The [template builder](internal/apiserver/template.go) runs the initialization script and requests a kubelet checkpoint. The Kontinue CRI shim forwards the request to the worker. gVisor captures the process state, which workers can cache and restore many times.
 

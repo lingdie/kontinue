@@ -22,26 +22,7 @@ Kontinue 在每个节点维护一个 **Carrier Pod 热池**。池里的通用 Po
 
 API Server 管理沙箱生命周期，Gateway 转发应用流量。暂停后再恢复，沙箱 ID 保持不变，承载它的节点、Carrier Pod 和 IP 都可以变化。
 
-```mermaid
-flowchart TB
-    client[Agent / SDK]
-    client -->|创建、暂停、恢复、分叉| api[API Server]
-    client -->|命令、文件、HTTP、WebSocket| gw[Gateway]
-    api --> pg[(PostgreSQL)]
-    api --> redis[(Redis)]
-    gw -->|查询路由| redis
-    api -->|激活沙箱| node
-    gw -->|转发到 Pod IP| active
-    subgraph worker[Linux 工作节点]
-        node[kontinued]
-        pool[空闲 Carrier Pod 池]
-        active[运行 gVisor 沙箱的 Carrier Pod]
-        node -->|调用 runsc 恢复进程| active
-        pool -.->|分配一个 Pod| active
-        node --> arena[Arena 快照缓存]
-    end
-    arena <--> store[(S3 兼容对象存储)]
-```
+[![Kontinue 运行时拓扑，展示客户端、控制面、Kubernetes、工作节点、沙箱运行时与存储之间的依赖关系](docs/images/runtime-topology.zh.png)](docs/images/runtime-topology.zh.png)
 
 **构建模板。** [模板构建器](internal/apiserver/template.go)执行初始化脚本，等应用就绪后请求 kubelet 创建检查点。Kontinue CRI shim 将请求转交给节点服务，由 gVisor 保存进程状态。多个节点可以缓存同一份快照，反复用它创建沙箱。
 
