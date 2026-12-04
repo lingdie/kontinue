@@ -66,7 +66,7 @@ def main():
         f"{API_BASE}/v1/templates",
         body={
             "name": "agent-python-web-demo",
-            "baseImage": os.environ.get("BASE_IMAGE", "docker.io/kontinue/python-agent:dev"),
+            "baseImage": os.environ.get("BASE_IMAGE", "ghcr.io/lingdie/kontinue/python-agent:dev"),
             "warmupScript": (
                 "python3 -c 'import json; "
                 "open(\"/root/golden_env.json\", \"w\").write(json.dumps({\"framework\": \"kontinue\", \"prewarmed\": True}))'"

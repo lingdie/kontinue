@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from drill_client import request, run_guest
 
 PORTS = [23841, 23842]
-IMAGE = "docker.io/kontinue/python-agent:dev"
+IMAGE = "ghcr.io/lingdie/kontinue/python-agent:dev"
 
 SERVER = """
 import pathlib, socket, sys, threading, time

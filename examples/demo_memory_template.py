@@ -51,7 +51,7 @@ def main():
     with ExitStack() as cleanup:
         _, template, _, _ = http_call("POST", f"{API_BASE}/v1/templates", {
             "name": "python-memory-demo",
-            "baseImage": os.environ.get("BASE_IMAGE", "docker.io/kontinue/python-agent:dev"),
+            "baseImage": os.environ.get("BASE_IMAGE", "ghcr.io/lingdie/kontinue/python-agent:dev"),
             "warmupScript": warmup,
             "pinInL1Tmpfs": True,
         })

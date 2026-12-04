@@ -402,7 +402,7 @@ def bake_template():
         f"{API_BASE}/v1/templates",
         body={
             "name": f"bench-{BENCH_MODE}",
-            "baseImage": os.environ.get("BASE_IMAGE", "docker.io/kontinue/python-agent:dev"),
+            "baseImage": os.environ.get("BASE_IMAGE", "ghcr.io/lingdie/kontinue/python-agent:dev"),
             "warmupScript": "python3 -c 'open(\"/tmp/tpl_ready\",\"w\").write(\"ok\")'",
             "pinInL1Tmpfs": True,
             "traceHotPages": True,

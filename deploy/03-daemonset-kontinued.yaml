@@ -32,7 +32,7 @@ spec:
           effect: NoSchedule
       containers:
         - name: kontinued
-          image: kontinue/kontinued:dev
+          image: ghcr.io/lingdie/kontinue/kontinued:dev
           imagePullPolicy: IfNotPresent
           args:
             - "--arenafs-socket=/run/kontinue/arenafs/pages.sock"
@@ -159,7 +159,7 @@ spec:
         - {key: dedicated, operator: Equal, value: kontinue-sandbox, effect: NoSchedule}
       containers:
         - name: arenafs
-          image: kontinue/kontinued:dev
+          image: ghcr.io/lingdie/kontinue/kontinued:dev
           imagePullPolicy: IfNotPresent
           securityContext: {privileged: true}
           args: ["--serve-arenafs", "--arenafs-socket=/run/kontinue/arenafs/pages.sock", "--node-rpc-insecure=true"]

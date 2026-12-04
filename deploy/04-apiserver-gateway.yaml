@@ -16,7 +16,7 @@ spec:
       serviceAccountName: kontinue-apiserver
       containers:
         - name: apiserver
-          image: kontinue/kontinue-apiserver:dev
+          image: ghcr.io/lingdie/kontinue/kontinue-apiserver:dev
           imagePullPolicy: IfNotPresent
           args:
             - "--listen=:8081"
@@ -25,7 +25,7 @@ spec:
             - "--kubelet-insecure-tls=true"
             - "--tenant-keys-file=/etc/kontinue/auth/tenants.json"
             - "--carrier-namespace=kontinue-sandboxes"
-            - "--carrier-image=kontinue/carrier:dev"
+            - "--carrier-image=ghcr.io/lingdie/kontinue/carrier:dev"
             - "--min-idle-slots=12"
             - "--idle-burst-buffer=8"
             - "--cold-burst-extra=0"
@@ -104,7 +104,7 @@ spec:
     spec:
       containers:
         - name: gateway
-          image: kontinue/kontinue-gateway:dev
+          image: ghcr.io/lingdie/kontinue/kontinue-gateway:dev
           imagePullPolicy: IfNotPresent
           env:
             - name: KONTINUE_TRACE_TOKEN

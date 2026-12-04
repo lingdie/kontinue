@@ -19,7 +19,7 @@ from kontinue import APIError, Client, Sandbox
 
 PROFILES = json.loads((HERE / "profiles.json").read_text())
 SUITES = ("schedule-burst", "cold-start", "steady-churn", "pause-resume", "stateful-fork", "wake-storm")
-IMAGE = "docker.io/kontinue/python-agent:dev"
+IMAGE = "ghcr.io/lingdie/kontinue/python-agent:dev"
 
 
 def elapsed(start):

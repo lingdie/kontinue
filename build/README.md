@@ -1,0 +1,16 @@
+# Kontinue container images
+
+The Kind deployment builds and imports images under `ghcr.io/lingdie/kontinue/`. Docker can build them locally without logging in to GHCR.
+
+| Image | Contents |
+| --- | --- |
+| python-agent | Guest root filesystem with ktd as PID 1, Python, Bash and curl |
+| carrier | Unprivileged pause binary for the Carrier Pod |
+| kontinue-apiserver, kontinue-gateway, kontinued | Lifecycle API, gateway and worker daemon |
+| postgres, redis | Development stores used by Kind |
+
+From the checkout root, run `hack/build-images.sh runtime` to build the guest and Carrier for your Docker engine's native architecture. Use `hack/build-images.sh all` for all seven. The default tag is `dev`. Set `IMAGE_TAG` to keep another build alongside it. The host needs Docker, and the full build also needs the Go version in go.mod.
+
+The [image workflow](../.github/workflows/images.yml) builds on Linux amd64 and arm64 runners. It pushes per-architecture SHA tags and verifies the multi-platform index before promoting a channel. Main publishes development images. A software version tag such as v1.2.3 publishes matching versioned images. Documentation snapshot tags are independent of this workflow.
+
+The `codex/ghcr-runtime-images` branch lets the two runtime images ship independently while the platform is in development. See the completed run's summary for registry digests. Use digests in the production Helm values. Package access is controlled in GitHub Packages. Workers pulling private guest images need containerd registry access or an image preloaded in the k8s.io namespace.

@@ -53,45 +53,19 @@ kubectl config use-context "kind-${CLUSTER_NAME}" >/dev/null
 echo "==> [2/7] Building host & Linux (${GO_ARCH}) Go + Rust binaries..."
 make -C "${ROOT_DIR}" build build-linux-go
 
-docker build -f "${ROOT_DIR}/build/Dockerfile.rust-linux" -t kontinue/rust-artifacts:dev "${ROOT_DIR}"
-CID="$(docker create kontinue/rust-artifacts:dev)"
-docker cp "${CID}:/out/ktd" "${ROOT_DIR}/bin/linux-${GO_ARCH}/ktd"
-docker cp "${CID}:/out/kontinue-runsc" "${ROOT_DIR}/bin/linux-${GO_ARCH}/kontinue-runsc"
-docker cp "${CID}:/out/kontinue-arena-helper" "${ROOT_DIR}/bin/linux-${GO_ARCH}/kontinue-arena-helper"
-docker rm "${CID}" >/dev/null
-chmod +x "${ROOT_DIR}/bin/linux-${GO_ARCH}/"{ktd,kontinue-runsc,kontinue-arena-helper}
-
-echo "==> [3/7] Building Kontinue service, infra, Carrier pause & Python Agent images..."
-docker build --provenance=false -f "${ROOT_DIR}/build/Dockerfile.carrier" -t kontinue/carrier:dev "${ROOT_DIR}"
-docker build --provenance=false -f "${ROOT_DIR}/build/Dockerfile.infra-redis" -t kontinue/redis:dev "${ROOT_DIR}"
-docker build --provenance=false -f "${ROOT_DIR}/build/Dockerfile.infra-postgres" -t kontinue/postgres:dev "${ROOT_DIR}"
-
-docker build --provenance=false -f "${ROOT_DIR}/build/Dockerfile.go-service" \
-  --build-arg "BINARY_PATH=bin/linux-${GO_ARCH}/kontinue-apiserver" \
-  -t kontinue/kontinue-apiserver:dev "${ROOT_DIR}"
-
-docker build --provenance=false -f "${ROOT_DIR}/build/Dockerfile.go-service" \
-  --build-arg "BINARY_PATH=bin/linux-${GO_ARCH}/kontinue-gateway" \
-  -t kontinue/kontinue-gateway:dev "${ROOT_DIR}"
-
-docker build --provenance=false -f "${ROOT_DIR}/build/Dockerfile.go-service" \
-  --build-arg "BINARY_PATH=bin/linux-${GO_ARCH}/kontinued" \
-  -t kontinue/kontinued:dev "${ROOT_DIR}"
-
-cp "${ROOT_DIR}/bin/linux-${GO_ARCH}/ktd" "${ROOT_DIR}/examples/python-agent-template/ktd"
-docker build --provenance=false -t kontinue/python-agent:dev "${ROOT_DIR}/examples/python-agent-template"
-rm -f "${ROOT_DIR}/examples/python-agent-template/ktd"
+echo "==> [3/7] Building service, Carrier and guest images under the GHCR names..."
+KONTINUE_PREBUILT_GO=1 IMAGE_TAG=dev "${ROOT_DIR}/hack/build-images.sh" all
 
 echo "==> [4/7] Importing images into all Kind nodes..."
 for NODE in $(kind get nodes --name "${CLUSTER_NAME}"); do
   docker save \
-    kontinue/carrier:dev \
-    kontinue/redis:dev \
-    kontinue/postgres:dev \
-    kontinue/kontinue-apiserver:dev \
-    kontinue/kontinue-gateway:dev \
-    kontinue/kontinued:dev \
-    kontinue/python-agent:dev | docker exec -i "${NODE}" ctr -n k8s.io images import - >/dev/null
+    ghcr.io/lingdie/kontinue/carrier:dev \
+    ghcr.io/lingdie/kontinue/redis:dev \
+    ghcr.io/lingdie/kontinue/postgres:dev \
+    ghcr.io/lingdie/kontinue/kontinue-apiserver:dev \
+    ghcr.io/lingdie/kontinue/kontinue-gateway:dev \
+    ghcr.io/lingdie/kontinue/kontinued:dev \
+    ghcr.io/lingdie/kontinue/python-agent:dev | docker exec -i "${NODE}" ctr -n k8s.io images import - >/dev/null
 done
 
 echo "==> [5/7] Provisioning Kind worker nodes (gVisor bundle + kontinue-cri-shim + Kubelet CRI switch)..."

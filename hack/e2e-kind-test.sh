@@ -54,7 +54,7 @@ kubectl -n kontinue-sandboxes get pods -o wide
 
 echo ""
 echo "==> [Step 1] Building Golden Memory Template (Python3 + Pre-baked state via Kubelet :10250/checkpoint)..."
-export BASE_IMAGE="${BASE_IMAGE:-docker.io/kontinue/python-agent:dev}"
+export BASE_IMAGE="${BASE_IMAGE:-ghcr.io/lingdie/kontinue/python-agent:dev}"
 TPL_JSON="$(api_curl -fsS -X POST "${API_URL}/v1/templates" \
   -H "Content-Type: application/json" \
   --data-binary @- <<JSON

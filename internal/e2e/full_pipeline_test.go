@@ -464,7 +464,7 @@ func TestFullPolyglotPipeline_GoldenTemplate_Clone_Fork_Suspend_CrossNodeP2PResu
 	// =========================================================================
 	tplReqBody, _ := json.Marshal(apiserver.CreateTemplateRequest{
 		Name:          "python-agent-v1",
-		BaseImage:     "kontinue/python-agent:3.12",
+		BaseImage:     "ghcr.io/lingdie/kontinue/python-agent:dev",
 		WarmupScript:  "printf 'baked-in-golden-memory' > ./golden_marker.txt",
 		PinInL1Tmpfs:  true,
 		TraceHotPages: true,

@@ -6,4 +6,5 @@ target
 bin/*
 !bin/linux-arm64
 !bin/linux-amd64
+tmp
 benchmark/reports

@@ -127,7 +127,7 @@ parser.add_argument("action", choices=["prepare", "suspend", "verify", "cleanup"
 parser.add_argument("--api", required=True)
 parser.add_argument("--gateway", required=True)
 parser.add_argument("--receipt", type=Path, required=True, help="private client receipt shared between prepare and verify")
-parser.add_argument("--base-image", default="docker.io/kontinue/python-agent:dev")
+parser.add_argument("--base-image", default="ghcr.io/lingdie/kontinue/python-agent:dev")
 parser.add_argument("--memory-mib", type=int, default=64)
 parser.add_argument("--keep-running", action="store_true", help="prepare a live guest for a database failover drill")
 parser.add_argument("--expected-node")

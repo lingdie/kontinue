@@ -177,7 +177,7 @@ def bake_named_template(name: str, tracked: set[str]):
         f"{bo.API_BASE}/v1/templates",
         body={
             "name": name,
-            "baseImage": os.environ.get("BASE_IMAGE", "docker.io/kontinue/python-agent:dev"),
+            "baseImage": os.environ.get("BASE_IMAGE", "ghcr.io/lingdie/kontinue/python-agent:dev"),
             "warmupScript": "python3 -c 'open(\"/tmp/tpl_ready\",\"w\").write(\"ok\")'",
             "pinInL1Tmpfs": True,
             "traceHotPages": True,
