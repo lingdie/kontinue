@@ -65,6 +65,7 @@ pub struct KtdService {
     state: Mutex<InnerState>,
     #[cfg(target_os = "linux")]
     pty_sessions: Mutex<HashMap<u32, Arc<pty::PtyProcess>>>,
+    checkpoint_transition: Mutex<()>,
     spawn_cv: Condvar,
     recorder: FlightRecorder,
 }
@@ -92,6 +93,7 @@ impl KtdService {
                 process_outputs: HashMap::new(),
                 process_children: HashMap::new(),
             }),
+            checkpoint_transition: Mutex::new(()),
             spawn_cv: Condvar::new(),
             cfg,
         })
@@ -210,6 +212,9 @@ impl KtdService {
     }
 
     pub fn freeze(&self, req: FreezeRequest) -> Result<FreezeResponse, String> {
+        // A disconnected freeze request can still be draining guest I/O when
+        // the controller sends its compensating thaw. Order both transitions.
+        let _transition = self.checkpoint_transition.lock().map_err(|_| "poisoned checkpoint lock")?;
         let start = Instant::now();
         let wait_ms = if req.wait_in_flight_timeout > 0 {
             req.wait_in_flight_timeout as u64
@@ -220,11 +225,13 @@ impl KtdService {
 
         let active_procs = {
             let mut g = self.state.lock().map_err(|_| "poisoned state lock")?;
+            let was_frozen = g.frozen;
             g.frozen = true;
             let deadline = Instant::now() + timeout;
             while g.in_flight_spawns > 0 {
                 let now = Instant::now();
                 if now >= deadline {
+                    g.frozen = was_frozen;
                     return Err("workload operations are still in progress".into());
                 }
                 let (next_g, _) = self
@@ -256,14 +263,16 @@ impl KtdService {
     }
 
     pub fn thaw(&self) -> Result<(), String> {
-        {
-            let mut g = self.state.lock().map_err(|_| "poisoned state lock")?;
-            g.frozen = false;
-        }
-        platform::set_cgroup_freeze(&self.cfg.workload_cgroup_dir, false)
+        let _transition = self.checkpoint_transition.lock().map_err(|_| "poisoned checkpoint lock")?;
+        let mut g = self.state.lock().map_err(|_| "poisoned state lock")?;
+        platform::set_cgroup_freeze(&self.cfg.workload_cgroup_dir, false)?;
+        g.frozen = false;
+        Ok(())
     }
 
     pub fn apply_init(&self, payload: InitPayload) -> Result<InitResponse, (u16, String)> {
+        let _transition = self.checkpoint_transition.lock()
+            .map_err(|_| (500u16, "poisoned checkpoint lock".to_string()))?;
         let local_now = now_unix_nanos();
         // Keep health from observing the new identity before HeldInit finishes.
         let mut g = self
@@ -279,6 +288,7 @@ impl KtdService {
                 ),
             ));
         }
+        g.initialized = false;
         if !payload.sandbox_id.is_empty() {
             g.sandbox_id = payload.sandbox_id.clone();
         }
@@ -327,15 +337,14 @@ impl KtdService {
             false
         };
 
-        let thawed = if !payload.skip_thaw {
-            platform::set_cgroup_freeze(&self.cfg.workload_cgroup_dir, false).is_ok()
-        } else {
-            false
-        };
-        g.initialized = true;
-        if !payload.skip_thaw {
+        let thawed = !payload.skip_thaw;
+        if thawed {
+            g.frozen = true;
+            platform::set_cgroup_freeze(&self.cfg.workload_cgroup_dir, false)
+                .map_err(|e| (500u16, e))?;
             g.frozen = false;
         }
+        g.initialized = true;
 
         let delta_ms = if payload.wall_clock_unix_n > 0 {
             (payload.wall_clock_unix_n - local_now) / 1_000_000
@@ -1405,6 +1414,45 @@ mod tests {
         assert_eq!(stale.expect_err("stale rejected").0, 409);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_transitions_preserve_guest_admission_and_health() {
+        let dir = std::env::temp_dir().join(format!("ktd-transition-{}", now_unix_nanos()));
+        fs::create_dir_all(&dir).unwrap();
+        let freezer = dir.join("cgroup.freeze");
+        fs::write(&freezer, b"0").unwrap();
+        let svc = KtdService::new(KtdConfig {
+            version: String::new(),
+            sandbox_id: "source".into(),
+            bootstrap_token: "boot".into(),
+            initial_access_token: "access".into(),
+            machine_id_path: String::new(),
+            workload_cgroup_dir: dir.to_string_lossy().into_owned(),
+            control_port: 49983,
+        });
+        let request = FreezeRequest { wait_in_flight_timeout: 1, ..Default::default() };
+        svc.state.lock().unwrap().in_flight_spawns = 1;
+        assert!(svc.freeze(request.clone()).is_err());
+        assert!(!svc.health().frozen);
+        svc.state.lock().unwrap().in_flight_spawns = 0;
+        svc.freeze(request).unwrap();
+
+        // A directory at the control file produces a write error even as root.
+        fs::remove_file(&freezer).unwrap();
+        fs::create_dir(&freezer).unwrap();
+        assert!(svc.thaw().is_err());
+        assert!(svc.health().frozen);
+        let init = InitPayload { sandbox_id: "restored".into(), execution_id: 2, ..Default::default() };
+        assert!(svc.apply_init(init.clone()).is_err());
+        let health = svc.health();
+        assert!(health.frozen && !health.initialized);
+        fs::remove_dir(&freezer).unwrap();
+        fs::write(&freezer, b"1").unwrap();
+        assert!(svc.apply_init(init).unwrap().thawed);
+        let health = svc.health();
+        assert!(health.initialized && !health.frozen);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

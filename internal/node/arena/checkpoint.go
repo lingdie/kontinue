@@ -87,10 +87,7 @@ func (m *Manager) publishCheckpointManifest(ctx context.Context, mf *protocol.Sn
 // RecoverCheckpoint verifies the manifest against the owner's staged result.
 // The remote manifest is the last write, after all referenced blobs are uploaded.
 func (m *Manager) RecoverCheckpoint(ctx context.Context, mf *protocol.SnapshotManifest, uri string) error {
-	if mf == nil || !protocol.ValidSnapshotID(mf.SnapshotID) {
-		return fmt.Errorf("invalid checkpoint identity")
-	}
-	if err := mf.ValidatePageMap(); err != nil {
+	if err := mf.ValidateCheckpoint(); err != nil {
 		return err
 	}
 	if uri != m.checkpointManifestURI(mf.SnapshotID) {
@@ -141,9 +138,6 @@ func sameCheckpointManifest(a, b *protocol.SnapshotManifest) bool {
 }
 
 func (m *Manager) verifyCheckpointBlobs(ctx context.Context, mf *protocol.SnapshotManifest, remote bool) error {
-	if mf.IncludeMemory && (mf.CheckpointImgHash == "" || mf.PagesMetaImgHash == "") {
-		return fmt.Errorf("checkpoint %s is missing its core artifacts", mf.SnapshotID)
-	}
 	blobs := checkpointArtifacts(mf)
 	for _, chunk := range mf.Chunks {
 		if !chunk.ZeroChunk {

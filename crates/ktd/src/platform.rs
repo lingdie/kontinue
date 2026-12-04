@@ -40,7 +40,7 @@ pub fn set_cgroup_freeze(cgroup_dir: &str, freeze: bool) -> Result<(), String> {
         return Ok(());
     }
     let freeze_file = Path::new(cgroup_dir).join("cgroup.freeze");
-    if !freeze_file.exists() {
+    if !freeze_file.try_exists().map_err(|e| format!("stat {:?}: {}", freeze_file, e))? {
         return Ok(());
     }
     let val = if freeze { b"1\n" } else { b"0\n" };

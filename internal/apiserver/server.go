@@ -1182,7 +1182,6 @@ func (s *Server) captureSandbox(ctx context.Context, sbx *store.SandboxRecord, r
 		TargetSnapshotID: newSnapID,
 		ParentSnapshotID: sbx.ActiveSnapshotID,
 		Kind:             kind,
-		LeaveRunning:     true,
 		BootstrapToken:   sbx.BootstrapToken,
 	}
 	return s.withSnapshotClaim(ctx, prep, sbx.TenantID, func(c store.SnapshotCapture) (*store.SnapshotRecord, error) {

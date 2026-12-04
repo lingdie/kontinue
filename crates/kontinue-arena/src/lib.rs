@@ -95,7 +95,8 @@ pub fn chunk_and_diff_snapshot(input: ChunkDiffInput<'_>) -> Result<SnapshotMani
     let mut reused_count: i32 = 0;
     let mut zero_count: i32 = 0;
 
-    if pages_path.exists() {
+    let include_memory = pages_path.try_exists().map_err(|e| format!("stat pages.img: {}", e))?;
+    if include_memory {
         let f = File::open(&pages_path).map_err(|e| format!("open pages.img: {}", e))?;
         let mut reader = BufReader::with_capacity(DEFAULT_CHUNK_SIZE, f);
         let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
@@ -147,19 +148,10 @@ pub fn chunk_and_diff_snapshot(input: ChunkDiffInput<'_>) -> Result<SnapshotMani
         }
     }
 
-    let rootfs_src = input.raw_ckpt_dir.join("rootfs-upper.tar");
-    let (rootfs_hash, rootfs_size) = if rootfs_src.exists() {
-        stage_artifact(
-            &rootfs_src,
-            &input
-                .cas_root
-                .join("snapshots")
-                .join(input.snapshot_id)
-                .join("rootfs-upper.tar"),
-        )?
-    } else {
-        (String::new(), 0)
-    };
+    let (rootfs_hash, rootfs_size) = stage_artifact(
+        &input.raw_ckpt_dir.join("rootfs-upper.tar"),
+        &input.cas_root.join("snapshots").join(input.snapshot_id).join("rootfs-upper.tar"),
+    )?;
 
     Ok(SnapshotManifest {
         schema_version: 1,
@@ -172,7 +164,7 @@ pub fn chunk_and_diff_snapshot(input: ChunkDiffInput<'_>) -> Result<SnapshotMani
             .map(|p| p.snapshot_id.clone())
             .unwrap_or_default(),
         created_at: format_rfc3339_utc(SystemTime::now()),
-        include_memory: pages_path.exists(),
+        include_memory,
         chunk_size: DEFAULT_CHUNK_SIZE as i32,
         checkpoint_img_hash: ckpt_hash,
         checkpoint_img_size: ckpt_size,
@@ -259,10 +251,11 @@ fn read_full_chunk<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize>
 }
 
 fn stage_artifact(src: &Path, dst: &Path) -> Result<(String, i64), String> {
-    if !src.exists() {
-        return Ok((String::new(), 0));
-    }
-    let bytes = fs::read(src).map_err(|e| format!("read {:?}: {}", src, e))?;
+    let bytes = match fs::read(src) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((String::new(), 0)),
+        Err(e) => return Err(format!("read {:?}: {}", src, e)),
+    };
     let hash = blake3::hash(&bytes).to_hex().to_string();
     atomic_write(dst, &bytes)?;
     Ok((hash, bytes.len() as i64))

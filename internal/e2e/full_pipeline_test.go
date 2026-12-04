@@ -164,7 +164,7 @@ func (d *realRustKtdDriver) SwapAndStartSandboxContainer(ctx context.Context, op
 	return cid, addr, nil
 }
 
-func (d *realRustKtdDriver) CheckpointSandboxContainer(ctx context.Context, containerID, rawOutputDir string, leaveRunning bool) error {
+func (d *realRustKtdDriver) CheckpointSandboxContainer(ctx context.Context, containerID, rawOutputDir string) error {
 	d.mu.Lock()
 	inst, ok := d.procs[containerID]
 	d.mu.Unlock()
@@ -215,10 +215,6 @@ func (d *realRustKtdDriver) CheckpointSandboxContainer(ctx context.Context, cont
 		return err
 	}
 
-	if !leaveRunning && inst.cmd != nil && inst.cmd.Process != nil {
-		_ = inst.cmd.Process.Kill()
-		_, _ = inst.cmd.Process.Wait()
-	}
 	return nil
 }
 

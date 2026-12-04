@@ -16,7 +16,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cluster", required=True, help="dedicated recovery test Kind cluster")
 parser.add_argument("--kubeconfig", required=True)
 parser.add_argument("--base-image", required=True, help="preloaded image with Python and ktd")
-parser.add_argument("--case", choices=["all", "live", "views", "missing", "arenafs", "large", "core", "cordon", "paging", "pager-loss", "pager-offline", "pager-placement", "pager-cancel", "fingerprint"], default="all")
+parser.add_argument("--case", choices=["all", "live", "views", "missing", "arenafs", "large", "core", "cordon", "paging", "pager-loss", "pager-offline", "pager-placement", "pager-cancel", "fingerprint", "incomplete-capture"], default="all")
 args = parser.parse_args()
 
 
@@ -603,6 +603,79 @@ def pager_placement():
         eventually(lambda: http("/v1/sandboxes/" + sb_id, "DELETE", expect=[204, 404]))
 
 
+@contextmanager
+def omit_captured_metadata(node, container):
+    assert re.fullmatch(r"[a-zA-Z0-9_-]+", container)
+    binary = "/usr/local/bin/kontinue-runsc"
+    backup = binary + ".drill-" + secrets.token_hex(8)
+    # Only alter a completed capture for this disposable sandbox. All other
+    # runtime calls on the worker continue to run the original binary.
+    wrapper = f"""#!/bin/sh
+set -eu
+dir=
+id=
+for arg in "$@"; do
+    case "$arg" in --image-path=*) dir=${{arg#--image-path=}};; esac
+    id=$arg
+done
+if [ "$id" = '{container}' ] && [ -n "$dir" ]; then
+    '{backup}' "$@"
+    rm "$dir/pages_meta.img"
+    exit 0
+fi
+exec '{backup}' "$@"
+"""
+    node_exec(node, "sh", "-ec", 'ln "$1" "$2"', "sh", binary, backup)
+    try:
+        node_exec(node, "sh", "-ec", 'cat > "$2.new"; chmod 0755 "$2.new"; mv "$2.new" "$1"',
+                  "sh", binary, backup, data=wrapper)
+        yield
+    finally:
+        node_exec(node, "sh", "-ec", 'mv -f "$2" "$1"; rm -f "$2.new"', "sh", binary, backup)
+
+
+def incomplete_capture():
+    sb = create()
+    sb_id = sb["sandboxId"]
+    assert re.fullmatch(r"restart-[a-f0-9]+", sb_id)
+    origin, rec = owner(sb)
+    destination, = nodes - {control, origin}
+    assert kubectl("get", "node", origin, "-o", "jsonpath={.spec.unschedulable}") != "true"
+    try:
+        marker = start_marker(sb)
+        with omit_captured_metadata(origin, rec["containerId"]):
+            http("/v1/sandboxes/" + sb_id + "/suspend", "POST", expect=[500, 502, 503])
+            snapshot = sql(f"SELECT payload_json->>'pendingSnapshotId' FROM kt_sandboxes WHERE sandbox_id='{sb_id}'")
+            assert re.fullmatch(r"snap-susp-[a-f0-9]+", snapshot)
+            assert api(sb)["state"] == "SUSPENDING"
+            assert sql(f"SELECT count(*) FROM kt_snapshots WHERE snapshot_id='{snapshot}'") == "0"
+            node_exec(origin, "test", "!", "-e", "/var/lib/kontinue-arena/cas/snapshots/" + snapshot + "/kontinue-manifest.json")
+            minio = kubectl("-n", "kontinue-system", "get", "svc", "kontinue-minio", "-o", "jsonpath={.spec.clusterIP}")
+            uri = f"http://{minio}:9000/kontinue/snapshots/{snapshot}/kontinue-manifest.json"
+            assert node_exec(origin, "curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", uri) == "404"
+            # Suspend has drained the gateway. Probe ktd on the original Pod.
+            ip = kubectl("-n", sb["carrierPodNamespace"], "get", "pod", sb["carrierPodName"], "-o", "jsonpath={.status.podIP}")
+            def thawed():
+                health = json.loads(node_exec(origin, "curl", "-fsS", f"http://{ip}:49983/internal/health"))
+                assert health["sandboxId"] == sb_id and health["executionId"] == rec["executionId"]
+                assert health["initialized"] and not health["frozen"]
+            eventually(thawed)
+        def suspended():
+            row = api(sb)
+            assert row["state"] == "SUSPENDED" and row["activeSnapshotId"] == snapshot and not row.get("currentSlotId")
+        eventually(suspended)
+        kubectl("cordon", origin)
+        try:
+            restored = api(sb, "/resume", "POST")
+            assert restored["currentNodeId"] == destination and read_marker(sb) == marker
+        finally:
+            kubectl("uncordon", origin)
+        print(f"{snapshot} stayed unpublished with missing page metadata; the source thawed and "
+              "the same capture retried and restored the original PID and 8 MiB checksum on its peer", flush=True)
+    finally:
+        eventually(lambda: http("/v1/sandboxes/" + sb_id, "DELETE", expect=[204, 404]))
+
+
 def fingerprint():
     workers = nodes - {control}
     for node in workers:
@@ -803,7 +876,8 @@ trace_token = base64.b64decode(kubectl("-n", "kontinue-system", "get", "secret",
 cases = {"live": live, "views": views, "missing": missing, "arenafs": lambda: cross_node(8, True),
          "large": lambda: cross_node(1024, False), "core": lambda: cross_node(8, False, damage_core=True),
          "cordon": cordon, "paging": paging, "pager-loss": lambda: paging(True), "pager-offline": pager_offline,
-         "pager-placement": pager_placement, "pager-cancel": pager_cancel, "fingerprint": fingerprint}
+         "pager-placement": pager_placement, "pager-cancel": pager_cancel, "fingerprint": fingerprint,
+         "incomplete-capture": incomplete_capture}
 for name, test_case in cases.items():
     if args.case in ("all", name):
         print(f"Testing {name}", flush=True)

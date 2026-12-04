@@ -70,14 +70,8 @@ func VerifySnapshots(ctx context.Context, meta store.MetadataStore, cas storage.
 func verifyManifest(ctx context.Context, cas storage.Backend, mf *protocol.SnapshotManifest, workers int, seen map[[32]byte]int32, result *Verification) error {
 	// Each upload publishes page objects and core artifacts before its manifest.
 	// Validate the entire page map before using its strings as storage keys.
-	if err := mf.ValidatePageMap(); err != nil {
+	if err := mf.ValidateCheckpoint(); err != nil {
 		return err
-	}
-	if !mf.IncludeMemory && !mf.HasFilesystemLayer() {
-		return fmt.Errorf("invalid filesystem-only checkpoint")
-	}
-	if mf.IncludeMemory && (mf.CheckpointImgHash == "" || mf.PagesMetaImgHash == "") {
-		return fmt.Errorf("missing memory checkpoint metadata")
 	}
 	group, workCtx := errgroup.WithContext(ctx)
 	group.SetLimit(workers)

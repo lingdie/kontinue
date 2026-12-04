@@ -34,7 +34,7 @@ import (
 // Production uses CRIRuntimeDriver (containerd + kontinue-runsc); integration tests can plug LocalKtdDriver.
 type RuntimeDriver interface {
 	SwapAndStartSandboxContainer(ctx context.Context, opts SwapContainerOptions) (newContainerID string, ktdEndpoint string, err error)
-	CheckpointSandboxContainer(ctx context.Context, containerID, rawOutputDir string, leaveRunning bool) error
+	CheckpointSandboxContainer(ctx context.Context, containerID, rawOutputDir string) error
 	StopSandboxContainer(ctx context.Context, slot protocol.CarrierSlot, activeContainerID string) error
 }
 
@@ -235,11 +235,10 @@ func (s *Service) bindCheckpointPlaceholder(ctx context.Context, st *activeSlotS
 }
 
 // ExecuteCheckpoint is invoked by kontinue-cri-shim when Kubelet's native POST /checkpoint/{ns}/{pod}/{ctr} arrives.
-func (s *Service) ExecuteCheckpoint(ctx context.Context, req *protocol.ExecuteCheckpointRequest) (*protocol.ExecuteCheckpointResponse, error) {
+func (s *Service) ExecuteCheckpoint(ctx context.Context, req *protocol.ExecuteCheckpointRequest) (_ *protocol.ExecuteCheckpointResponse, retErr error) {
 	ctx, span := telemetry.StartSpan(ctx, "kontinued", "hydrator.execute_checkpoint",
 		attribute.String("cri.container_id", req.ContainerID),
 	)
-	var retErr error
 	defer func() { telemetry.EndSpan(span, retErr) }()
 
 	s.mu.Lock()
@@ -292,51 +291,66 @@ func (s *Service) ExecuteCheckpoint(ctx context.Context, req *protocol.ExecuteCh
 	} else if exists {
 		return nil, fmt.Errorf("snapshot %s already has a manifest without a matching receipt: %w", prep.TargetSnapshotID, store.ErrStaleExecutionFence)
 	}
-	ktdAddr := prep.PodIP
-	if ktdAddr != "" && !strings.Contains(ktdAddr, ":") {
-		ktdAddr = fmt.Sprintf("%s:%d", ktdAddr, protocol.DefaultKtdPort)
-	}
-	bootstrapTok := prep.BootstrapToken
-	if active != nil {
-		if active.KtdEndpoint != "" {
-			ktdAddr = active.KtdEndpoint
-		}
-		if bootstrapTok == "" {
-			bootstrapTok = active.BootstrapToken
+	ktdAddr := active.KtdEndpoint
+	if ktdAddr == "" && prep.PodIP != "" {
+		ktdAddr = prep.PodIP
+		if _, _, err := net.SplitHostPort(ktdAddr); err != nil {
+			ktdAddr = net.JoinHostPort(ktdAddr, fmt.Sprint(protocol.DefaultKtdPort))
 		}
 	}
-
-	// Step 1: Quiesce guest filesystem, drain external sockets, and freeze workload cgroup via ktd!
-	if ktdAddr != "" && bootstrapTok != "" {
-		if _, err := s.cfg.KtdClient.Freeze(ctx, ktdAddr, bootstrapTok, protocol.FreezeRequest{
-			Reason:              string(prep.Kind),
-			DrainExternalTCP:    true,
-			SyncFilesystems:     true,
-			WaitInFlightTimeout: 3000,
-		}); err != nil {
-			retErr = fmt.Errorf("ktd pre-checkpoint freeze: %w", err)
-			return nil, retErr
-		}
+	bootstrapTok := active.BootstrapToken
+	if bootstrapTok == "" {
+		bootstrapTok = prep.BootstrapToken
+	}
+	if ktdAddr == "" || bootstrapTok == "" || (prep.BootstrapToken != "" && prep.BootstrapToken != bootstrapTok) {
+		return nil, status.Error(codes.FailedPrecondition, "guest checkpoint credentials are missing or differ from the execution")
 	}
 
-	// Step 2: Run gVisor split checkpoint (--compression=none) into node scratch dir!
-	rawDir := filepath.Join(s.cfg.ScratchDir, fmt.Sprintf("raw-%s-%d", prep.TargetSnapshotID, time.Now().UnixNano()))
-	defer func() { _ = os.RemoveAll(rawDir) }()
+	// A canceled CRI request may have reached the guest. Keep cleanup bounded
+	// and hold releaseMu until it finishes so the endpoint still belongs to us.
+	thaw := func() error {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return s.cfg.KtdClient.Thaw(cleanupCtx, ktdAddr, bootstrapTok)
+	}
+	thawOnFailure := true
+	defer func() {
+		if retErr != nil && thawOnFailure && active.StagedCheckpoint == nil {
+			if err := thaw(); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("thaw after failed checkpoint: %w", err))
+			}
+		}
+	}()
+	frozen, err := s.cfg.KtdClient.Freeze(ctx, ktdAddr, bootstrapTok, protocol.FreezeRequest{
+		Reason:              string(prep.Kind),
+		DrainExternalTCP:    true,
+		SyncFilesystems:     true,
+		WaitInFlightTimeout: 3000,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("ktd pre-checkpoint freeze: %w", err)
+	}
+	if !frozen.Frozen || !frozen.Synced {
+		return nil, errors.New("guest did not confirm checkpoint freeze and filesystem sync")
+	}
+
+	rawDir, err := os.MkdirTemp(s.cfg.ScratchDir, "raw-"+prep.TargetSnapshotID+"-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(rawDir)
 
 	captureCtx, captureSpan := telemetry.StartSpan(ctx, "kontinued", "hydrator.driver_checkpoint", attribute.String(telemetry.AttrSnapshotID, prep.TargetSnapshotID))
-	captureErr := s.cfg.Driver.CheckpointSandboxContainer(captureCtx, req.ContainerID, rawDir, prep.LeaveRunning)
+	captureErr := s.cfg.Driver.CheckpointSandboxContainer(captureCtx, req.ContainerID, rawDir)
 	telemetry.EndSpan(captureSpan, captureErr)
 	if captureErr != nil {
-		if ktdAddr != "" && bootstrapTok != "" {
-			_ = s.cfg.KtdClient.Thaw(ctx, ktdAddr, bootstrapTok)
-		}
-		retErr = fmt.Errorf("driver checkpoint container: %w", captureErr)
-		return nil, retErr
+		return nil, fmt.Errorf("driver checkpoint container: %w", captureErr)
 	}
-
-	// If LeaveRunning (e.g. LiveFork or non-destructive template capture), thaw ktd immediately!
-	if prep.LeaveRunning && prep.Kind != protocol.SnapshotKindSessionSuspend && ktdAddr != "" && bootstrapTok != "" {
-		_ = s.cfg.KtdClient.Thaw(ctx, ktdAddr, bootstrapTok)
+	if prep.Kind != protocol.SnapshotKindSessionSuspend {
+		if err := thaw(); err != nil {
+			return nil, fmt.Errorf("resume guest after checkpoint capture: %w", err)
+		}
+		thawOnFailure = false
 	}
 
 	// Step 3: 2MiB Blake3 chunking + incremental diff against ParentSnapshotID + Kubelet tar descriptor!
@@ -1137,15 +1151,11 @@ func (d *CRIRuntimeDriver) SwapAndStartSandboxContainer(ctx context.Context, opt
 	return createResp.ContainerId, fmt.Sprintf("%s:%d", opts.Slot.PodIP, protocol.DefaultKtdPort), nil
 }
 
-func (d *CRIRuntimeDriver) CheckpointSandboxContainer(ctx context.Context, containerID, rawOutputDir string, leaveRunning bool) error {
+func (d *CRIRuntimeDriver) CheckpointSandboxContainer(ctx context.Context, containerID, rawOutputDir string) error {
 	if err := os.MkdirAll(rawOutputDir, 0o700); err != nil {
 		return err
 	}
-	args := []string{"--root=" + d.runscRoot, "checkpoint", "--compression=none", "--image-path=" + rawOutputDir}
-	if leaveRunning {
-		args = append(args, "--leave-running")
-	}
-	args = append(args, containerID)
+	args := []string{"--root=" + d.runscRoot, "checkpoint", "--compression=none", "--image-path=" + rawOutputDir, "--leave-running", containerID}
 
 	cmd := exec.CommandContext(ctx, d.runscBin, args...)
 	cmd.Env = telemetry.InjectEnv(ctx, os.Environ())

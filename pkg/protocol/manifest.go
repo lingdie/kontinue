@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"encoding/hex"
 	"fmt"
 	"time"
 )
@@ -160,13 +159,34 @@ func (m *SnapshotManifest) ValidatePageMap() error {
 	return nil
 }
 
+// ValidateCheckpoint checks that the declared restore mode has a complete set
+// of artifacts before the manifest can be published or recovered.
+func (m *SnapshotManifest) ValidateCheckpoint() error {
+	if err := m.ValidatePageMap(); err != nil {
+		return err
+	}
+	if m.SchemaVersion != 1 || !ValidSnapshotID(m.SnapshotID) {
+		return fmt.Errorf("invalid checkpoint version or identity")
+	}
+	if (m.RootfsUpperTarHash != "" || m.RootfsUpperTarSize != 0) && !m.HasFilesystemLayer() {
+		return fmt.Errorf("invalid %s metadata", RootfsUpperTar)
+	}
+	if m.IncludeMemory {
+		if !ValidChunkHash(m.CheckpointImgHash) || m.CheckpointImgSize <= 0 {
+			return fmt.Errorf("invalid %s metadata", GVisorCheckpointImg)
+		}
+		if !ValidChunkHash(m.PagesMetaImgHash) || m.PagesMetaImgSize < 0 {
+			return fmt.Errorf("invalid %s metadata", GVisorPagesMetaImg)
+		}
+	} else if !m.HasFilesystemLayer() || m.CheckpointImgHash != "" || m.CheckpointImgSize != 0 || m.PagesMetaImgHash != "" || m.PagesMetaImgSize != 0 {
+		return fmt.Errorf("incomplete or mixed filesystem-only checkpoint")
+	}
+	return nil
+}
+
 // HasFilesystemLayer reports whether a checkpoint declares a verifiable rootfs artifact.
 func (m *SnapshotManifest) HasFilesystemLayer() bool {
-	if m == nil || m.RootfsUpperTarSize <= 0 || len(m.RootfsUpperTarHash) != 64 {
-		return false
-	}
-	_, err := hex.DecodeString(m.RootfsUpperTarHash)
-	return err == nil
+	return m != nil && m.RootfsUpperTarSize > 0 && ValidChunkHash(m.RootfsUpperTarHash)
 }
 
 // KubeletCheckpointDescriptor is written inside /var/lib/kubelet/checkpoints/checkpoint-*.tar

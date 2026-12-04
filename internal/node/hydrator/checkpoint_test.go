@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/kontinue-sh/kontinue/internal/node/arena"
@@ -127,10 +128,11 @@ func (b *checkpointUploadFault) PutManifest(ctx context.Context, id string, mani
 
 type checkpointRecordingDriver struct {
 	inspectingDriver
-	captures int
+	captures     int
+	afterCapture func(context.Context, string) error
 }
 
-func (d *checkpointRecordingDriver) CheckpointSandboxContainer(_ context.Context, _, dir string, _ bool) error {
+func (d *checkpointRecordingDriver) CheckpointSandboxContainer(ctx context.Context, _, dir string) error {
 	d.captures++
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -141,6 +143,9 @@ func (d *checkpointRecordingDriver) CheckpointSandboxContainer(_ context.Context
 			return err
 		}
 	}
+	if d.afterCapture != nil {
+		return d.afterCapture(ctx, dir)
+	}
 	return nil
 }
 
@@ -149,6 +154,14 @@ func TestPublishedCheckpointRecoversBeforeReceiptCommit(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			ctx := context.Background()
 			guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case protocol.PathInternalFreeze:
+					_, _ = w.Write([]byte(`{"frozen":true,"synced":true}`))
+					return
+				case protocol.PathInternalThaw:
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
 				if r.URL.Path != protocol.PathInternalHealth {
 					t.Errorf("unexpected guest operation %s", r.URL.Path)
 				}
@@ -171,7 +184,7 @@ func TestPublishedCheckpointRecoversBeforeReceiptCommit(t *testing.T) {
 			cfg := ServiceConfig{ScratchDir: t.TempDir(), NodeID: "worker", Driver: driver, Arena: manager, Fingerprint: launch}
 			cfg.Fingerprint.RunscVersion = "runsc version replacement"
 			s := NewService(cfg)
-			prep := protocol.PrepareCheckpointRequest{TargetSnapshotID: "snap", SandboxID: "box", SlotID: "slot", ExecutionID: 2, LifecycleID: "life", Kind: protocol.SnapshotKindLiveFork, LeaveRunning: true}
+			prep := protocol.PrepareCheckpointRequest{TargetSnapshotID: "snap", SandboxID: "box", SlotID: "slot", ExecutionID: 2, LifecycleID: "life", Kind: protocol.SnapshotKindLiveFork, BootstrapToken: "boot"}
 			claim := ownership{Version: 1, Fingerprint: launch, Phase: activeExecution, Slot: protocol.CarrierSlot{NodeID: cfg.NodeID, SlotID: prep.SlotID}, ContainerID: "kt-original", SandboxID: prep.SandboxID, ExecutionID: prep.ExecutionID, LifecycleID: prep.LifecycleID, KtdEndpoint: strings.TrimPrefix(guest.URL, "http://")}
 			if err := s.journal.write(claim, true); err != nil {
 				t.Fatal(err)
@@ -244,7 +257,7 @@ func TestPublishedCheckpointRecoversBeforeReceiptCommit(t *testing.T) {
 					t.Fatalf("accepted a different lifecycle: %v", err)
 				}
 				wrong = prep
-				wrong.LeaveRunning = false
+				wrong.ParentSnapshotID = "other-parent"
 				if _, err := s.GetLatestSnapshotResult(ctx, &wrongQuery); !errors.Is(err, store.ErrStaleExecutionFence) {
 					t.Fatalf("accepted a different checkpoint request: %v", err)
 				}
@@ -281,6 +294,91 @@ func TestPublishedCheckpointRecoversBeforeReceiptCommit(t *testing.T) {
 			}
 			if driver.captures != 1 || fault.puts != 1 {
 				t.Fatalf("retried capture or publication: captures=%d manifest puts=%d", driver.captures, fault.puts)
+			}
+		})
+	}
+}
+
+func TestCheckpointThawsSourceOnUnstagedFailure(t *testing.T) {
+	for _, fault := range []string{"unconfirmed freeze", "canceled driver", "incomplete suspend", "live thaw error", "staged suspend"} {
+		t.Run(fault, func(t *testing.T) {
+			var frozen atomic.Bool
+			var failThaw atomic.Bool
+			failThaw.Store(fault == "live thaw error")
+			guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get(protocol.HeaderBootstrapToken) != "boot" {
+					http.Error(w, "wrong credential", http.StatusUnauthorized)
+					return
+				}
+				switch r.URL.Path {
+				case protocol.PathInternalFreeze:
+					frozen.Store(true)
+					_, _ = fmt.Fprintf(w, `{"frozen":true,"synced":%t}`, fault != "unconfirmed freeze")
+				case protocol.PathInternalThaw:
+					if failThaw.Swap(false) {
+						http.Error(w, "guest still frozen", http.StatusServiceUnavailable)
+						return
+					}
+					frozen.Store(false)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer guest.Close()
+			driver := &checkpointRecordingDriver{}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			driver.afterCapture = func(ctx context.Context, dir string) error {
+				if !frozen.Load() {
+					t.Fatal("driver captured a running workload")
+				}
+				switch fault {
+				case "canceled driver":
+					cancel()
+					return ctx.Err()
+				case "incomplete suspend":
+					return os.Remove(filepath.Join(dir, protocol.GVisorPagesImg))
+				}
+				return nil
+			}
+			remote, err := storage.NewLocalFSBackend(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager, err := arena.NewManager(arena.ManagerConfig{L2CASDir: t.TempDir(), RemoteStore: &checkpointUploadFault{Backend: remote}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer manager.Close()
+			fp := protocol.CompatibilityFingerprint{Architecture: "amd64", CPUProfileHash: "cpu", RunscVersion: "test"}
+			s := NewService(ServiceConfig{NodeID: "worker", Driver: driver, Arena: manager, ScratchDir: t.TempDir(), Fingerprint: fp})
+			st := &activeSlotState{ownership: ownership{Version: 1, Phase: activeExecution, Fingerprint: fp, Slot: protocol.CarrierSlot{NodeID: "worker", SlotID: "slot"}, ContainerID: "kt-box", SandboxID: "box", ExecutionID: 1, LifecycleID: "life", KtdEndpoint: strings.TrimPrefix(guest.URL, "http://"), BootstrapToken: "boot"}}
+			if err := s.journal.write(st.ownership, true); err != nil {
+				t.Fatal(err)
+			}
+			s.activeSlots["slot"] = st
+			s.byContainer["kt-box"] = st
+			prep := &protocol.PrepareCheckpointRequest{SandboxID: "box", ExecutionID: 1, LifecycleID: "life", SlotID: "slot", TargetSnapshotID: "attempt", Kind: protocol.SnapshotKindSessionSuspend}
+			if fault == "live thaw error" {
+				prep.Kind = protocol.SnapshotKindLiveFork
+			}
+			if _, err := s.PrepareCheckpoint(ctx, prep); err != nil {
+				t.Fatal(err)
+			}
+			exec := &protocol.ExecuteCheckpointRequest{ContainerID: "kt-box"}
+			if _, err := s.ExecuteCheckpoint(ctx, exec); err == nil {
+				t.Fatal("reported a failed checkpoint as successful")
+			}
+			staged := fault == "staged suspend"
+			if frozen.Load() != staged || (st.StagedCheckpoint != nil) != staged || st.LastCheckpoint != nil {
+				t.Fatalf("frozen=%v staged=%v", frozen.Load(), st.StagedCheckpoint != nil)
+			}
+			if fault == "unconfirmed freeze" && driver.captures != 0 {
+				t.Fatal("captured without quiescence")
+			}
+			if exists, err := manager.CheckpointManifestExists(t.Context(), "attempt"); err != nil || exists != staged {
+				t.Fatalf("published=%v err=%v", exists, err)
 			}
 		})
 	}

@@ -352,7 +352,7 @@ func (d *GVisorSandboxDriver) copyRootfs(ctx context.Context, source, target str
 	return nil
 }
 
-func (d *GVisorSandboxDriver) CheckpointSandboxContainer(ctx context.Context, containerID, rawOutputDir string, leaveRunning bool) error {
+func (d *GVisorSandboxDriver) CheckpointSandboxContainer(ctx context.Context, containerID, rawOutputDir string) error {
 	if err := os.MkdirAll(rawOutputDir, 0o700); err != nil {
 		return err
 	}
@@ -361,11 +361,9 @@ func (d *GVisorSandboxDriver) CheckpointSandboxContainer(ctx context.Context, co
 		"checkpoint",
 		"--compression=none",
 		"--image-path=" + rawOutputDir,
+		"--leave-running",
+		containerID,
 	}
-	if leaveRunning {
-		args = append(args, "--leave-running")
-	}
-	args = append(args, containerID)
 
 	ckptLog := filepath.Join(filepath.Dir(rawOutputDir), "ckpt-"+containerID+".log")
 	defer func() { _ = os.Remove(ckptLog) }()

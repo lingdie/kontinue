@@ -59,12 +59,12 @@ func fallbackMaterializeDir(ctx context.Context, dir string, ckptBytes, metaByte
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	if len(ckptBytes) > 0 {
+	if ckptBytes != nil {
 		if err := os.WriteFile(filepath.Join(dir, protocol.GVisorCheckpointImg), ckptBytes, 0o600); err != nil {
 			return err
 		}
 	}
-	if len(metaBytes) > 0 {
+	if metaBytes != nil {
 		if err := os.WriteFile(filepath.Join(dir, protocol.GVisorPagesMetaImg), metaBytes, 0o600); err != nil {
 			return err
 		}
@@ -245,6 +245,7 @@ type IngestOptions struct {
 	ParentSnapshotID string
 	BootstrapToken   string
 	RawCheckpointDir string
+	FilesystemOnly   bool // Explicitly import a rootfs layer without a gVisor memory capture.
 	KubeletTarPath   string
 	PinInL1Tmpfs     bool
 	TraceHotPages    bool
@@ -254,12 +255,11 @@ type IngestOptions struct {
 // IngestRawCheckpoint chunks a newly captured gVisor checkpoint directory via Rust kontinue-arena-helper
 // (or built-in Blake3 chunker), deduplicates against ParentSnapshotID, stages Kubelet's descriptor tar,
 // optionally pins Golden Templates in L1 tmpfs, and uploads dirty chunks to RemoteStore.
-func (m *Manager) IngestRawCheckpoint(ctx context.Context, opts IngestOptions) (*protocol.SnapshotManifest, string, error) {
+func (m *Manager) IngestRawCheckpoint(ctx context.Context, opts IngestOptions) (_ *protocol.SnapshotManifest, _ string, retErr error) {
 	ctx, span := telemetry.StartSpan(ctx, "kontinue-arena", "arena.ingest_checkpoint",
 		attribute.String(telemetry.AttrSnapshotID, opts.SnapshotID),
 		attribute.String("parent.snapshot_id", opts.ParentSnapshotID),
 	)
-	var retErr error
 	defer func() { telemetry.EndSpan(span, retErr) }()
 
 	if !protocol.ValidSnapshotID(opts.SnapshotID) || (opts.ParentSnapshotID != "" && !protocol.ValidSnapshotID(opts.ParentSnapshotID)) {
@@ -334,7 +334,10 @@ func (m *Manager) IngestRawCheckpoint(ctx context.Context, opts IngestOptions) (
 	// HotPageIndices is filled later from the read order gVisor actually issues
 	// against the ArenaFS pages file. A build-time scan cannot see that order.
 
-	if err := validateManifestSnapshot(manifest, opts.SnapshotID); err != nil {
+	if manifest.SnapshotID != opts.SnapshotID || manifest.IncludeMemory == opts.FilesystemOnly {
+		return nil, "", fmt.Errorf("checkpoint identity or restore mode differs from capture request for %s", opts.SnapshotID)
+	}
+	if err := manifest.ValidateCheckpoint(); err != nil {
 		retErr = err
 		return nil, "", err
 	}
@@ -861,10 +864,10 @@ func (m *Manager) loadCoreArtifact(ctx context.Context, mf *protocol.SnapshotMan
 	}
 	blob := checkpointBlob{key: storage.ArtifactKey(mf.SnapshotID, name), hash: hash, size: size}
 	path := filepath.Join(m.cfg.L2CASDir, blob.key)
-	var data bytes.Buffer
+	data := bytes.NewBuffer([]byte{})
 	f, localErr := os.Open(path)
 	if localErr == nil {
-		localErr = storage.CopyVerifiedBlob(&data, f, blob.key, blob.hash, blob.size)
+		localErr = storage.CopyVerifiedBlob(data, f, blob.key, blob.hash, blob.size)
 		_ = f.Close()
 		if localErr == nil {
 			return data.Bytes(), nil
@@ -879,7 +882,7 @@ func (m *Manager) loadCoreArtifact(ctx context.Context, mf *protocol.SnapshotMan
 		return nil, errors.Join(localErr, err)
 	}
 	defer remote.Close()
-	if err := storage.CopyVerifiedBlob(&data, remote, blob.key, blob.hash, blob.size); err != nil {
+	if err := storage.CopyVerifiedBlob(data, remote, blob.key, blob.hash, blob.size); err != nil {
 		return nil, errors.Join(localErr, err)
 	}
 	// A read-only or full cache can still serve the verified remote artifact.
@@ -1045,6 +1048,8 @@ func (m *Manager) chunkAndDiffGo(opts IngestOptions, parent *protocol.SnapshotMa
 				break
 			}
 		}
+	} else if !errors.Is(openErr, os.ErrNotExist) {
+		return nil, openErr
 	}
 
 	mf := &protocol.SnapshotManifest{

@@ -95,7 +95,6 @@ type PrepareCheckpointRequest struct {
 	TargetSnapshotID string       `json:"targetSnapshotId"`
 	ParentSnapshotID string       `json:"parentSnapshotId,omitempty"`
 	Kind             SnapshotKind `json:"kind"`
-	LeaveRunning     bool         `json:"leaveRunning"`
 	TraceHotPages    bool         `json:"traceHotPages"`
 	BootstrapToken   string       `json:"bootstrapToken"`
 }
