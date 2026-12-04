@@ -799,7 +799,7 @@ perspectives:
     label: 提供视图
   - from: L3 ArenaFS
     to: Arena P2P, 快照对象存储
-    label: 按需读取页自
+    label: 从中按需读取内存页
   - from: L3 ArenaFS
     to: gVisor 包装器
     label: 提供视图
