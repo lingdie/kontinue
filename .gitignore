@@ -30,5 +30,8 @@ __pycache__/
 *.py[cod]
 node_modules/
 
+# Local benchmark results and experiment artifacts
+/benchmark/reports/
+
 # Local engineering handoffs
 /docs/BACKEND_HANDOFF_*.md

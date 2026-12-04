@@ -475,9 +475,12 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 	protected := isStandalone && standalone.cfg.EgressPolicy != nil
 	if req.Slot.NetworkReadyOnly || protected || req.SnapshotID != "" {
 		// A replay can already have a terminal result, including loss of this Carrier.
+		waitStart := time.Now()
 		s.mu.Lock()
+		wait := time.Since(waitStart)
 		previous := s.activeSlots[req.Slot.SlotID]
 		s.mu.Unlock()
+		span.SetAttributes(attribute.Int64("hydrator.lookup_lock_wait_ns", wait.Nanoseconds()))
 		if previous != nil {
 			return s.replayHydration(ctx, previous, requestHash)
 		}
@@ -518,7 +521,9 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 	}
 	st.releaseMu.Lock()
 	defer st.releaseMu.Unlock()
+	waitStart := time.Now()
 	s.mu.Lock()
+	claimAcquired := time.Now()
 	if previous := s.activeSlots[req.Slot.SlotID]; previous != nil {
 		s.mu.Unlock()
 		return s.replayHydration(ctx, previous, requestHash)
@@ -538,12 +543,21 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 		}
 		return nil, status.Error(codes.FailedPrecondition, "execution was already released")
 	}
-	if err := s.journal.write(st.ownership, true); err != nil {
+	syncTimes, err := s.journal.writeMeasured(st.ownership, true)
+	if err != nil {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("claim slot %s: %w", req.Slot.SlotID, err)
 	}
 	s.activeSlots[req.Slot.SlotID] = st
+	claimHeld := time.Since(claimAcquired)
 	s.mu.Unlock()
+	// Record successful claims outside the lock. Both sync calls are part of claimHeld.
+	span.SetAttributes(
+		attribute.Int64("hydrator.claim_lock_wait_ns", claimAcquired.Sub(waitStart).Nanoseconds()),
+		attribute.Int64("hydrator.claim_lock_hold_ns", claimHeld.Nanoseconds()),
+		attribute.Int64("hydrator.claim_file_sync_ns", syncTimes.file.Nanoseconds()),
+		attribute.Int64("hydrator.claim_directory_sync_ns", syncTimes.directory.Nanoseconds()),
+	)
 	var pinned *os.File
 	if protected {
 		profiles, err := standalone.cfg.EgressPolicy.Get()
@@ -686,9 +700,12 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 	if err := s.commitActivation(st, &result); err != nil {
 		return nil, err
 	}
+	waitStart = time.Now()
 	s.mu.Lock()
+	indexWait := time.Since(waitStart)
 	s.byContainer[newCID] = st
 	s.mu.Unlock()
+	span.SetAttributes(attribute.Int64("hydrator.index_lock_wait_ns", indexWait.Nanoseconds()))
 
 	if s.cfg.Routes != nil && !req.SkipThaw {
 		r := st.route(s.cfg)

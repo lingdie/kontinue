@@ -1,0 +1,17 @@
+{
+  "smoke": {
+    "warmup": 1, "concurrency": [1, 2], "samples_per_level": 4,
+    "cold_samples": 2, "churn_rps": 2, "churn_seconds": 3,
+    "state_rounds": 2, "fork_children": 2, "wake_callers": 2
+  },
+  "reference": {
+    "warmup": 2, "concurrency": [1, 4, 8, 16], "samples_per_level": 32,
+    "cold_samples": 8, "churn_rps": 4, "churn_seconds": 15,
+    "state_rounds": 8, "fork_children": 2, "wake_callers": 4
+  },
+  "opensandbox-m1": {
+    "suites": ["create-to-ping"], "rounds": 3, "samples_per_round": 200, "concurrency": 10,
+    "warmup": 2, "batch_pause_s": 5, "poll_ms": 10, "request_timeout_s": 30,
+    "ready_timeout_s": 300, "warmup_timeout_s": 900
+  }
+}

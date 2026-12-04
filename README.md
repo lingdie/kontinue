@@ -303,6 +303,10 @@ await sandbox.kill();
 
 The repository also retains the flat Go client in `pkg/sdk` for Go callers that need direct control over the REST resources.
 
+## Benchmarks
+
+Run the lifecycle benchmark locally or on GitHub Actions to compare create-to-first-command latency, cold allocation, checkpoint recovery and fork throughput. [Profiles, commands and metrics](benchmark/README.md)
+
 ## Build and test
 
 ```bash

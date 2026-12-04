@@ -11,7 +11,7 @@ export PATH := $(CURDIR)/.toolchain/cargo/bin:$(PATH)
 GO_BINARIES := kontinue-apiserver kontinue-gateway kontinued kontinue-cri-shim ktctl
 RUST_BINARIES := ktd kontinue-runsc kontinue-arena-helper kontinue-carrier
 
-.PHONY: all build build-go build-rust build-linux-go test test-go test-rust clean kind-up kind-deploy kind-e2e kind-down kind-cilium bench-overflow
+.PHONY: all build build-go build-rust build-linux-go test test-go test-rust clean kind-up kind-deploy kind-e2e kind-down kind-cilium kind-drain kind-bench kind-bench-quick bench-overflow bench-warm bench-cold bench-sustained
 
 all: build
 
@@ -66,6 +66,29 @@ kind-down:
 kind-cilium:
 	./hack/setup-kind-cilium.sh
 
+kind-drain:
+	python3 ./hack/kind-bench.py --drain-only
+
+kind-bench:
+	@mkdir -p tmp
+	python3 ./hack/kind-bench.py
+
+kind-bench-quick:
+	@mkdir -p tmp
+	python3 ./hack/kind-bench.py --quick
+
 bench-overflow:
 	@mkdir -p tmp
 	BENCH_MODE=$${BENCH_MODE:-overflow} python3 ./hack/benchmark_overflow.py
+
+bench-warm:
+	@mkdir -p tmp
+	BENCH_MODE=warm-only python3 ./hack/benchmark_overflow.py
+
+bench-cold:
+	@mkdir -p tmp
+	BENCH_MODE=startup BENCH_EMPTY_POOL=1 BENCH_SANDBOXES=$${BENCH_SANDBOXES:-8} BENCH_CONCURRENCY=$${BENCH_CONCURRENCY:-4} python3 ./hack/benchmark_overflow.py
+
+bench-sustained:
+	@mkdir -p tmp
+	BENCH_MODE=sustained-qps BENCH_CONCURRENCY=$${BENCH_CONCURRENCY:-4} BENCH_DURATION_SEC=$${BENCH_DURATION_SEC:-6} python3 ./hack/benchmark_overflow.py

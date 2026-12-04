@@ -175,7 +175,7 @@ class Client:
 
     def _request_raw(self, url: str, method: str, body: bytes | None, headers: dict[str, str], raw: bool = False) -> Any:
         for attempt in range(self.retries + 1):
-            request = urllib.request.Request(url, body, headers, method)
+            request = urllib.request.Request(url, body, headers, method=method)
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
                     data = response.read()

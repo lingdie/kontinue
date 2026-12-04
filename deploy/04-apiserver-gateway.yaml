@@ -26,8 +26,8 @@ spec:
             - "--tenant-keys-file=/etc/kontinue/auth/tenants.json"
             - "--carrier-namespace=kontinue-sandboxes"
             - "--carrier-image=kontinue/carrier:dev"
-            - "--min-idle-slots=6"
-            - "--idle-burst-buffer=4"
+            - "--min-idle-slots=12"
+            - "--idle-burst-buffer=8"
             - "--cold-burst-extra=0"
             - "--local-cas-fallback=/var/lib/kontinue-arena/remote-cas"
           env:

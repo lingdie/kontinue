@@ -1,0 +1,14 @@
+name: OpenSandbox M1 comparison
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'benchmark/opensandbox_m1.py'
+      - '.github/workflows/opensandbox-m1.yml'
+permissions:
+  contents: read
+jobs:
+  measure:
+    uses: ./.github/workflows/benchmark.yml
+    with:
+      profile: opensandbox-m1

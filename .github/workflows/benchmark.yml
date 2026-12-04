@@ -1,0 +1,99 @@
+name: Kontinue benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Benchmark profile
+        type: choice
+        options: [smoke, reference, opensandbox-m1]
+        default: smoke
+  workflow_call:
+    inputs:
+      profile:
+        type: string
+        required: true
+  push:
+    paths: ['benchmark/*.py', 'benchmark/profiles.json', '.github/workflows/benchmark.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PROFILE: ${{ inputs.profile || 'reference' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check benchmark and SDK
+        run: |
+          python3 -m unittest discover -s sdk/python
+          python3 -m unittest discover -s benchmark
+      - name: Prepare Kind and FUSE
+        run: |
+          sudo modprobe fuse
+          test -c /dev/fuse
+          curl -fsSLo kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+          curl -fsSLo kind.sha256sum https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64.sha256sum
+          echo "$(cut -d ' ' -f 1 kind.sha256sum)  kind" | sha256sum -c -
+          sudo install kind /usr/local/bin/kind
+          rm kind kind.sha256sum
+      - name: Install reference gVisor bundle
+        run: |
+          mkdir -p .gocache/gvisor-x86_64/bin
+          curl -fsSL --retry 3 https://storage.googleapis.com/gvisor/releases/release/20261116.0/x86_64/gvisor.tar.zstd |
+            tar --zstd -xf - -C .gocache/gvisor-x86_64/bin
+          .gocache/gvisor-x86_64/bin/runsc --version
+      - name: Deploy Kontinue from this checkout
+        run: |
+          make kind-up RUSTUP_HOME="$(rustup show home)" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+      - name: Wait for checkpoint storage and registered workers
+        run: |
+          kubectl -n kontinue-system rollout status deployment/kontinue-minio --timeout=4m
+          for worker in $(kubectl get nodes -l kontinue.sh/memory-ckpt-ready=true -o jsonpath='{.items[*].metadata.name}'); do
+            ready=0
+            for attempt in {1..60}; do
+              ready=$(kubectl -n kontinue-system exec deployment/kontinue-redis -- redis-cli SCARD "kt:pool:idle:$worker:default")
+              (( ready > 0 )) && break
+              sleep 2
+            done
+            (( ready > 0 )) || { echo "No registered Carrier on $worker"; exit 1; }
+          done
+      - name: Run against the local Kind API and Gateway
+        run: |
+          tenant_token=$(kubectl -n kontinue-system get secret kontinue-api-credentials -o json |
+            python3 -c 'import base64,json,sys; v=json.loads(base64.b64decode(json.load(sys.stdin)["data"]["tenants.json"]))["local"]; print(v[0] if isinstance(v,list) else v)')
+          echo "::add-mask::$tenant_token"
+          export KONTINUE_TENANT_TOKEN="$tenant_token"
+          python3 benchmark/bench.py run --profile "$PROFILE" --context kind-kontinue-dev --output tmp/ci-benchmark
+      - name: Summarize measurements
+        if: always() && hashFiles('tmp/ci-benchmark/summary.md') != ''
+        run: cat tmp/ci-benchmark/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always() && hashFiles('tmp/ci-benchmark/report.json') != ''
+        with:
+          name: kontinue-benchmark-${{ github.run_id }}-${{ github.run_attempt }}
+          path: tmp/ci-benchmark/
+      - name: Collect cluster failure diagnostics
+        if: failure()
+        run: |
+          mkdir -p tmp/ci-diagnostics
+          kubectl get pods -A -o wide > tmp/ci-diagnostics/pods.txt || true
+          kubectl get events -A --field-selector type=Warning > tmp/ci-diagnostics/events.txt || true
+          for app in kontinue-apiserver kontinue-gateway kontinued; do
+            kubectl -n kontinue-system logs -l "app=$app" --all-containers --prefix --tail=160 |
+              sed -E 's/(kt_live_|boot-|warmup-)[a-f0-9]+/[redacted]/g' > "tmp/ci-diagnostics/$app.log" || true
+          done
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: benchmark-diagnostics-${{ github.run_id }}
+          path: tmp/ci-diagnostics/

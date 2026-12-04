@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/kontinue-sh/kontinue/internal/node/arena"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
@@ -53,41 +54,68 @@ type ownership struct {
 
 type ownershipJournal string
 
+type journalSyncTimes struct {
+	file      time.Duration
+	directory time.Duration
+}
+
+func measureSync(f *os.File) (time.Duration, error) {
+	start := time.Now()
+	err := f.Sync()
+	return time.Since(start), err
+}
+
 func (j ownershipJournal) path(slotID string) string {
 	return filepath.Join(string(j), fmt.Sprintf("%x.json", sha256.Sum256([]byte(slotID))))
 }
 
 func syncDirectory(path string) error {
+	_, err := measureDirectorySync(path)
+	return err
+}
+
+func measureDirectorySync(path string) (time.Duration, error) {
 	dir, err := os.Open(path)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer dir.Close()
-	return dir.Sync()
+	return measureSync(dir)
 }
 
 func (j ownershipJournal) write(o ownership, create bool) error {
+	_, err := j.writeMeasured(o, create)
+	return err
+}
+
+func (j ownershipJournal) writeMeasured(o ownership, create bool) (journalSyncTimes, error) {
 	if err := os.Mkdir(string(j), 0700); err != nil {
 		if !errors.Is(err, os.ErrExist) {
-			return err
+			return journalSyncTimes{}, err
 		}
 	} else if err := syncDirectory(filepath.Dir(string(j))); err != nil {
-		return err
+		return journalSyncTimes{}, err
 	}
-	return j.persist(j.path(o.Slot.SlotID), o, create)
+	return j.persistMeasured(j.path(o.Slot.SlotID), o, create)
 }
 
 func (j ownershipJournal) persist(path string, value any, create bool) error {
+	_, err := j.persistMeasured(path, value, create)
+	return err
+}
+
+func (j ownershipJournal) persistMeasured(path string, value any, create bool) (journalSyncTimes, error) {
+	var times journalSyncTimes
 	f, err := os.CreateTemp(string(j), ".pending-")
 	if err != nil {
-		return err
+		return times, err
 	}
 	defer os.Remove(f.Name())
 	if err = json.NewEncoder(f).Encode(value); err == nil {
-		err = f.Sync()
+		times.file, err = measureSync(f)
 	}
 	if err = errors.Join(err, f.Close()); err != nil {
-		return err
+		return times, err
 	}
 	if create {
 		// Link is atomic and cannot overwrite an earlier daemon's unresolved claim.
@@ -96,9 +124,10 @@ func (j ownershipJournal) persist(path string, value any, create bool) error {
 		err = os.Rename(f.Name(), path)
 	}
 	if err != nil {
-		return err
+		return times, err
 	}
-	return syncDirectory(string(j))
+	times.directory, err = measureDirectorySync(string(j))
+	return times, err
 }
 
 func (j ownershipJournal) remove(slotID string) error {
