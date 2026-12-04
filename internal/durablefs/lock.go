@@ -1,4 +1,4 @@
-package arena
+package durablefs
 
 import (
 	"context"
@@ -9,8 +9,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// File locks coordinate the pager and controller and are released on process exit.
-func lockDirectory(ctx context.Context, root string) (*os.File, error) {
+// LockDirectory takes an exclusive, cancellable flock on an existing directory.
+func LockDirectory(ctx context.Context, root string) (*os.File, error) {
 	dir, err := os.Open(root)
 	if err != nil {
 		return nil, err

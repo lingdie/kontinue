@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,7 +111,7 @@ func reclaimPageCache(ctx context.Context, dir string, requested uint64) (bool, 
 	if ok, err := pageCacheHasRoom(dir, requested, 10); ok || err != nil {
 		return ok, err
 	}
-	lock, err := lockDirectory(ctx, dir)
+	lock, err := durablefs.LockDirectory(ctx, dir)
 	if err != nil {
 		return false, err
 	}
@@ -252,23 +251,14 @@ func (m *Manager) reclaimForCapture(ctx context.Context, raw string) {
 	reclaimForWrite(ctx, m.cfg.L2CASDir, m.cfg.L2CASDir, allocated)
 }
 
-// MaintainPageCache also returns disk space when other workloads fill the
-// mount between restore requests. Only the controller runs the periodic sweep.
-func (m *Manager) MaintainPageCache(ctx context.Context) {
+// ReclaimPageCache returns space when other workloads fill the cache mount.
+func (m *Manager) ReclaimPageCache(ctx context.Context) error {
 	if m.cfg.L2CASDir == "" {
-		return
+		return nil
 	}
-	dir := filepath.Join(m.cfg.L2CASDir, "page-cache")
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	for {
-		if _, err := reclaimPageCache(ctx, dir, 0); err != nil && !errors.Is(err, os.ErrNotExist) && ctx.Err() == nil {
-			log.Printf("reclaim downloaded pages: %v", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
+	_, err := reclaimPageCache(ctx, filepath.Join(m.cfg.L2CASDir, "page-cache"), 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
+	return err
 }

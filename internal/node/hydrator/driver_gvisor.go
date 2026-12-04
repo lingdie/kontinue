@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/capturework"
 	"github.com/kontinue-sh/kontinue/internal/config"
 	"github.com/kontinue-sh/kontinue/internal/egress"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
@@ -101,6 +102,7 @@ func (d *GVisorSandboxDriver) runHostCmdWithFileLog(ctx context.Context, logPath
 	}
 
 	cmd := d.hostCommand(ctx, bin, args...)
+	capturework.Inherit(ctx, cmd)
 	// CRITICAL: Use *os.File (NOT an os.Pipe / CombinedOutput!) so Go's cmd.Run() returns immediately
 	// upon `runsc create/start/restore` exit without blocking on background `runsc-sandbox` daemons
 	// that inherit container stdio file descriptors!

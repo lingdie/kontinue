@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -159,5 +160,85 @@ func TestPublishedManifestRejectsChangedPagesAndRepairsStalePin(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(view, protocol.GVisorPagesImg))
 	if err != nil || string(got) != "good" {
 		t.Fatalf("restored %q: %v", got, err)
+	}
+}
+
+// A real FUSE mount and a memory cgroup keep this exercise out of the default suite.
+func TestLargeCoreRestoreUnderMemoryLimit(t *testing.T) {
+	if os.Getenv("KONTINUE_TEST_LARGE_CORE") != "1" {
+		t.Skip("run in a 96 MiB Linux cgroup with /dev/fuse")
+	}
+	remote, err := storage.NewLocalFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	m, err := NewManager(ManagerConfig{L2CASDir: root, ViewsDir: t.TempDir(), RemoteStore: remote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	raw := t.TempDir()
+	f, err := os.Create(filepath.Join(raw, protocol.GVisorCheckpointImg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := bytes.Repeat([]byte("01234567"), 8192)
+	const size = 160 << 20
+	for i := 0; i < size; i += len(block) {
+		if _, err := f.Write(block); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for name, s := range map[string]string{protocol.GVisorPagesMetaImg: "meta", protocol.GVisorPagesImg: "guest page"} {
+		if err := os.WriteFile(filepath.Join(raw, name), []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mf, _, err := m.IngestRawCheckpoint(t.Context(), IngestOptions{SnapshotID: "large-core", Kind: protocol.SnapshotKindPersistent, RawCheckpointDir: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	core := coreBlobs(mf)[0]
+	local := filepath.Join(root, core.key)
+	verify := func(path string) {
+		t.Helper()
+		f, err := os.Open(filepath.Join(path, protocol.GVisorCheckpointImg))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := storage.CopyVerifiedBlob(io.Discard, f, core.key, core.hash, core.size); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path, tier, copied, err := m.PrepareRestoreView(t.Context(), mf, "local-view")
+	if err != nil || tier != TierL2NVMe || copied < size {
+		t.Fatalf("local restore: %s %d %v", tier, copied, err)
+	}
+	verify(path)
+	if err := m.ReleaseView(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(local); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, storage.ChunkKey(mf.Chunks[0].Blake3Hash))); err != nil {
+		t.Fatal(err)
+	}
+	path, tier, copied, err = m.PrepareRestoreView(t.Context(), mf, "cold-view")
+	if err != nil || tier != TierL3ArenaFS || copied != 0 {
+		t.Fatalf("cold restore: %s %d %v", tier, copied, err)
+	}
+	// The open view keeps its checked bytes across an atomic cache replacement.
+	if err := writeAtomicFile(local, []byte("superseded inode")); err != nil {
+		t.Fatal(err)
+	}
+	verify(path)
+	if err := m.ReleaseView(path); err != nil {
+		t.Fatal(err)
 	}
 }

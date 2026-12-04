@@ -404,6 +404,13 @@ func (r *LazyPageReader) Close() error {
 }
 
 func writeAtomicFile(dst string, data []byte) error {
+	return writeAtomic(dst, func(f *os.File) error {
+		_, err := f.Write(data)
+		return err
+	})
+}
+
+func writeAtomic(dst string, write func(*os.File) error) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
@@ -412,7 +419,7 @@ func writeAtomicFile(dst string, data []byte) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	_, err = f.Write(data)
+	err = write(f)
 	if err == nil {
 		err = f.Sync()
 	}

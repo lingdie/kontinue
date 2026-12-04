@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/durablefs"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 )
 
@@ -30,7 +31,7 @@ func TestPinBuilderCancellationPreservesOwnedDraft(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	build, err := lockDirectory(t.Context(), m.cfg.L1TmpfsDir)
+	build, err := durablefs.LockDirectory(t.Context(), m.cfg.L1TmpfsDir)
 	if err != nil {
 		t.Fatal(err)
 	}

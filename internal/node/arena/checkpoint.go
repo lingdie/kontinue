@@ -14,6 +14,7 @@ import (
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/storage"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sys/unix"
 )
 
 type checkpointBlob struct {
@@ -199,7 +200,7 @@ func (m *Manager) ensureRemoteCheckpointBlob(ctx context.Context, blob checkpoin
 }
 
 func (m *Manager) uploadCheckpointBlob(ctx context.Context, blob checkpointBlob) error {
-	local, err := os.Open(filepath.Join(m.cfg.L2CASDir, blob.key))
+	local, err := openCheckpointBlob(filepath.Join(m.cfg.L2CASDir, blob.key), blob)
 	if err != nil {
 		return err
 	}
@@ -215,8 +216,25 @@ func (m *Manager) uploadCheckpointBlob(ctx context.Context, blob checkpointBlob)
 	return m.cfg.RemoteStore.PutBlob(ctx, blob.key, io.NewSectionReader(local, 0, blob.size), blob.size)
 }
 
+// An abandoned pipe at a regular-file key must not block a capture or replay.
+func openCheckpointBlob(path string, blob checkpointBlob) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && (!info.Mode().IsRegular() || info.Size() != blob.size) {
+		err = fmt.Errorf("%s: %w", blob.key, storage.ErrBlobIntegrity)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 func verifyLocalCheckpointBlob(path string, blob checkpointBlob) error {
-	f, err := os.Open(path)
+	f, err := openCheckpointBlob(path, blob)
 	if err != nil {
 		return err
 	}

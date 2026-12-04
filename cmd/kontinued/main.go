@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/capturework"
 	"github.com/kontinue-sh/kontinue/internal/config"
 	"github.com/kontinue-sh/kontinue/internal/egress"
 	"github.com/kontinue-sh/kontinue/internal/health"
@@ -151,7 +152,7 @@ func main() {
 		log.Fatalf("arena manager: %v", err)
 	}
 	defer arenaMgr.Shutdown()
-	go arenaMgr.MaintainPageCache(ctx)
+	go maintainCheckpointStorage(ctx, arenaMgr, scratch)
 
 	criConn, err := grpc.NewClient("unix://"+*criSock, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -352,4 +353,22 @@ func (p *carrierEgressProbe) available(ctx context.Context) bool {
 	}
 	p.next = time.Now().Add(time.Minute)
 	return true
+}
+
+func maintainCheckpointStorage(ctx context.Context, m *arena.Manager, scratch string) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		if err := capturework.Reap(ctx, scratch); err != nil && ctx.Err() == nil {
+			log.Printf("reclaim raw checkpoint directories: %v", err)
+		}
+		if err := m.ReclaimPageCache(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("reclaim downloaded pages: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }

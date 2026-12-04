@@ -29,3 +29,6 @@ tmp/
 __pycache__/
 *.py[cod]
 node_modules/
+
+# Local engineering handoffs
+/docs/BACKEND_HANDOFF_*.md

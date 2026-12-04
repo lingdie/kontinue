@@ -17,7 +17,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cluster", required=True, help="dedicated recovery test Kind cluster")
 parser.add_argument("--kubeconfig", required=True)
 parser.add_argument("--base-image", required=True, help="preloaded image with Python and ktd")
-parser.add_argument("--case", choices=["all", "live", "views", "pin-pressure", "template-start-failure", "missing", "arenafs", "large", "core", "l2-page-cache", "cordon", "paging", "pager-loss", "pager-offline", "pager-placement", "pager-cancel", "fingerprint", "incomplete-capture", "reused-page-repair"], default="all")
+parser.add_argument("--case", choices=["all", "live", "views", "pin-pressure", "template-start-failure", "missing", "arenafs", "large", "core", "l2-page-cache", "cordon", "paging", "pager-loss", "pager-offline", "pager-placement", "pager-cancel", "fingerprint", "incomplete-capture", "capture-scratch", "reused-page-repair"], default="all")
 args = parser.parse_args()
 
 
@@ -740,7 +740,7 @@ def pager_placement():
 
 
 @contextmanager
-def omit_captured_metadata(node, container):
+def after_runtime_checkpoint(node, container, action):
     assert re.fullmatch(r"[a-zA-Z0-9_-]+", container)
     binary = "/usr/local/bin/kontinue-runsc"
     backup = binary + ".drill-" + secrets.token_hex(8)
@@ -756,7 +756,7 @@ for arg in "$@"; do
 done
 if [ "$id" = '{container}' ] && [ -n "$dir" ]; then
     '{backup}' "$@"
-    rm "$dir/pages_meta.img"
+    {action}
     exit 0
 fi
 exec '{backup}' "$@"
@@ -779,7 +779,7 @@ def incomplete_capture():
     assert kubectl("get", "node", origin, "-o", "jsonpath={.spec.unschedulable}") != "true"
     try:
         marker = start_marker(sb)
-        with omit_captured_metadata(origin, rec["containerId"]):
+        with after_runtime_checkpoint(origin, rec["containerId"], 'rm "$dir/pages_meta.img"'):
             http("/v1/sandboxes/" + sb_id + "/suspend", "POST", expect=[500, 502, 503])
             snapshot = sql(f"SELECT payload_json->>'pendingSnapshotId' FROM kt_sandboxes WHERE sandbox_id='{sb_id}'")
             assert re.fullmatch(r"snap-susp-[a-f0-9]+", snapshot)
@@ -809,6 +809,77 @@ def incomplete_capture():
         print(f"{snapshot} stayed unpublished with missing page metadata; the source thawed and "
               "the same capture retried and restored the original PID and 8 MiB checksum on its peer", flush=True)
     finally:
+        eventually(lambda: http("/v1/sandboxes/" + sb_id, "DELETE", expect=[204, 404]))
+
+
+def capture_scratch():
+    sb = create()
+    sb_id = sb["sandboxId"]
+    assert re.fullmatch(r"restart-[a-f0-9]+", sb_id)
+    origin, rec = owner(sb)
+    destination, = nodes - {control, origin}
+    gate = "/tmp/kt-capture-" + secrets.token_hex(8)
+    scratch = "/var/lib/kontinue-arena/cas/scratch"
+    try:
+        assert kubectl("get", "node", origin, "-o", "jsonpath={.spec.unschedulable}") != "true"
+        marker = start_marker(sb, 32)
+        store, = json.loads(kubectl("-n", "kontinue-system", "get", "pod", "-l", "app=kontinue-minio", "-o", "json"))["items"]
+        store_node = store["spec"]["nodeName"]
+        status, = [c for c in store["status"]["containerStatuses"] if c["name"] == "minio"]
+        cid = status["containerID"].removeprefix("containerd://")
+        assert re.fullmatch(r"[a-f0-9]{64}", cid)
+        pid = json.loads(node_exec(store_node, "crictl", "--runtime-endpoint", "unix:///run/containerd/containerd.sock",
+                                   "inspect", cid))["info"]["pid"]
+        assert pid > 1 and node_exec(store_node, "cat", f"/proc/{pid}/comm") == "minio"
+
+        action = f'''if [ -f "{gate}.hold" ]; then
+            readlink /proc/$$/fd/3 > "{gate}.lease"
+            echo "$dir" > "{gate}.path"
+            while [ -f "{gate}.hold" ]; do sleep 0.1; done
+        fi'''
+        with ThreadPoolExecutor(max_workers=1) as pool, after_runtime_checkpoint(origin, rec["containerId"], action):
+            node_exec(origin, "touch", gate + ".hold")
+            try:
+                pending = pool.submit(http, f"/v1/sandboxes/{sb_id}/suspend", "POST", expect=[200, 409, 500, 502, 503, 504])
+                raw = eventually(lambda: node_exec(origin, "cat", gate + ".path"))
+                snapshot = sql(f"SELECT payload_json->>'pendingSnapshotId' FROM kt_sandboxes WHERE sandbox_id='{sb_id}'")
+                assert re.fullmatch(r"snap-susp-[a-f0-9]+", snapshot)
+                lease = f"{scratch}/raw-captures/" + hashlib.sha256(snapshot.encode()).hexdigest()
+                assert raw == lease + "/input" and node_exec(origin, "cat", gate + ".lease") == lease
+                node_exec(origin, "sh", "-ec", '! flock -n "$1" true', "sh", lease)
+                raw_bytes = int(node_exec(origin, "stat", "-c", "%s", raw + "/pages.img"))
+                assert raw_bytes >= 32 << 20, raw_bytes
+
+                def staged():
+                    query = 'any(.[]; .sandboxId == $id and .stagedCheckpoint.result.manifest.snapshotId == $snap)'
+                    node_exec(origin, "sh", "-ec", 'jq -se --arg id "$1" --arg snap "$2" "$3" "$4"/ownership/*.json',
+                              "sh", sb_id, snapshot, query, scratch)
+                    node_exec(origin, "test", "!", "-e", raw)
+
+                with stopped_process(store_node, pid):
+                    node_exec(origin, "rm", gate + ".hold")
+                    eventually(staged)
+                    restart(origin)
+                    staged()
+                    eventually(lambda: node_exec(origin, "test", "!", "-e", lease))
+            finally:
+                node_exec(origin, "rm", "-f", gate + ".hold")
+            pending.result()
+
+        def suspended():
+            row = api(sb)
+            assert row["state"] == "SUSPENDED" and row["activeSnapshotId"] == snapshot
+        eventually(suspended, timeout=120)
+        kubectl("cordon", origin)
+        try:
+            assert api(sb, "/resume", "POST")["currentNodeId"] == destination
+            assert read_marker(sb) == marker
+        finally:
+            kubectl("uncordon", origin)
+        print(f"{snapshot} released {raw_bytes} raw page bytes during a store outage; the restarted worker "
+              "published the staged capture and the peer restored the original PID and 32 MiB checksum", flush=True)
+    finally:
+        node_exec(origin, "rm", "-f", gate + ".hold", gate + ".lease", gate + ".path")
         eventually(lambda: http("/v1/sandboxes/" + sb_id, "DELETE", expect=[204, 404]))
 
 
@@ -1133,7 +1204,7 @@ cases = {"live": live, "views": views, "pin-pressure": pin_pressure, "template-s
          "l2-page-cache": lambda: cross_node(96, False, check_page_cache=True),
          "cordon": cordon, "paging": paging, "pager-loss": lambda: paging(True), "pager-offline": pager_offline,
          "pager-placement": pager_placement, "pager-cancel": pager_cancel, "fingerprint": fingerprint,
-         "incomplete-capture": incomplete_capture, "reused-page-repair": reused_page_repair}
+         "incomplete-capture": incomplete_capture, "capture-scratch": capture_scratch, "reused-page-repair": reused_page_repair}
 for name, test_case in cases.items():
     if args.case in ("all", name):
         print(f"Testing {name}", flush=True)

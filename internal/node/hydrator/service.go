@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/capturework"
 	"github.com/kontinue-sh/kontinue/internal/crishim"
 	"github.com/kontinue-sh/kontinue/internal/egress"
 	"github.com/kontinue-sh/kontinue/internal/node/arena"
@@ -286,6 +288,17 @@ func (s *Service) ExecuteCheckpoint(ctx context.Context, req *protocol.ExecuteCh
 	if !active.Fingerprint.CompatibleWith(s.cfg.Fingerprint) {
 		return nil, status.Error(codes.FailedPrecondition, "worker fingerprint does not match the running execution")
 	}
+	raw, err := capturework.Begin(ctx, s.cfg.ScratchDir, prep.TargetSnapshotID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err := raw.Close(); err != nil {
+			log.Printf("release raw checkpoint %s: %v", prep.TargetSnapshotID, err)
+		}
+	}()
+	ctx = raw.Context(ctx)
+
 	if exists, err := s.cfg.Arena.CheckpointManifestExists(ctx, prep.TargetSnapshotID); err != nil {
 		return nil, err
 	} else if exists {
@@ -334,14 +347,8 @@ func (s *Service) ExecuteCheckpoint(ctx context.Context, req *protocol.ExecuteCh
 		return nil, errors.New("guest did not confirm checkpoint freeze and filesystem sync")
 	}
 
-	rawDir, err := os.MkdirTemp(s.cfg.ScratchDir, "raw-"+prep.TargetSnapshotID+"-")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(rawDir)
-
 	captureCtx, captureSpan := telemetry.StartSpan(ctx, "kontinued", "hydrator.driver_checkpoint", attribute.String(telemetry.AttrSnapshotID, prep.TargetSnapshotID))
-	captureErr := s.cfg.Driver.CheckpointSandboxContainer(captureCtx, req.ContainerID, rawDir)
+	captureErr := s.cfg.Driver.CheckpointSandboxContainer(captureCtx, req.ContainerID, raw.Path())
 	telemetry.EndSpan(captureSpan, captureErr)
 	if captureErr != nil {
 		return nil, fmt.Errorf("driver checkpoint container: %w", captureErr)
@@ -361,7 +368,7 @@ func (s *Service) ExecuteCheckpoint(ctx context.Context, req *protocol.ExecuteCh
 		BaseImage:        prep.BaseImage,
 		ParentSnapshotID: prep.ParentSnapshotID,
 		BootstrapToken:   bootstrapTok,
-		RawCheckpointDir: rawDir,
+		RawCheckpointDir: raw.Path(),
 		KubeletTarPath:   req.KubeletLocation,
 		PinInL1Tmpfs:     prep.Kind == protocol.SnapshotKindGoldenTemplate,
 		TraceHotPages:    prep.TraceHotPages,
@@ -375,6 +382,9 @@ func (s *Service) ExecuteCheckpoint(ctx context.Context, req *protocol.ExecuteCh
 				return err
 			}
 			active.StagedCheckpoint = next.StagedCheckpoint
+			if err := raw.DiscardInput(); err != nil {
+				log.Printf("discard staged raw checkpoint %s: %v", prep.TargetSnapshotID, err)
+			}
 			return nil
 		},
 	})
@@ -1158,6 +1168,7 @@ func (d *CRIRuntimeDriver) CheckpointSandboxContainer(ctx context.Context, conta
 	args := []string{"--root=" + d.runscRoot, "checkpoint", "--compression=none", "--image-path=" + rawOutputDir, "--leave-running", containerID}
 
 	cmd := exec.CommandContext(ctx, d.runscBin, args...)
+	capturework.Inherit(ctx, cmd)
 	cmd.Env = telemetry.InjectEnv(ctx, os.Environ())
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("runsc checkpoint %s: %w (%s)", containerID, err, string(out))

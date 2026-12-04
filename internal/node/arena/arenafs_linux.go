@@ -18,6 +18,7 @@ import (
 )
 
 type fuseViewHandle struct {
+	core       *mountedCore
 	server     *fuse.Server
 	reader     *LazyPageReader
 	mountDir   string
@@ -89,6 +90,9 @@ func (h *fuseViewHandle) Close() error {
 		}
 		h.server = nil
 	}
+	if h.core != nil {
+		h.core.close()
+	}
 	if h.reader != nil {
 		if err := h.reader.Close(); err != nil {
 			return err
@@ -114,30 +118,51 @@ func (h *fuseViewHandle) Close() error {
 
 type arenaFSRoot struct {
 	fs.Inode
-	checkpointBytes []byte
-	pagesMetaBytes  []byte
-	lazyPages       *LazyPageReader
+	core      *mountedCore
+	lazyPages *LazyPageReader
 }
 
 var _ = (fs.NodeOnAdder)((*arenaFSRoot)(nil))
 
 func (r *arenaFSRoot) OnAdd(ctx context.Context) {
-	ckptNode := &fs.MemRegularFile{
-		Data: r.checkpointBytes,
-		Attr: fuse.Attr{Mode: 0o400},
+	for _, src := range r.core {
+		node := &coreInode{source: src}
+		r.AddChild(filepath.Base(src.blob.key), r.NewPersistentInode(ctx, node, fs.StableAttr{Mode: syscall.S_IFREG}), false)
 	}
-	r.AddChild(protocol.GVisorCheckpointImg, r.NewPersistentInode(ctx, ckptNode, fs.StableAttr{Mode: syscall.S_IFREG}), false)
-
-	metaNode := &fs.MemRegularFile{
-		Data: r.pagesMetaBytes,
-		Attr: fuse.Attr{Mode: 0o400},
-	}
-	r.AddChild(protocol.GVisorPagesMetaImg, r.NewPersistentInode(ctx, metaNode, fs.StableAttr{Mode: syscall.S_IFREG}), false)
 
 	if r.lazyPages != nil {
 		pagesNode := &lazyPagesInode{reader: r.lazyPages}
 		r.AddChild(protocol.GVisorPagesImg, r.NewPersistentInode(ctx, pagesNode, fs.StableAttr{Mode: syscall.S_IFREG}), false)
 	}
+}
+
+type coreInode struct {
+	fs.Inode
+	source openedCore
+}
+
+func (n *coreInode) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	out.Mode = 0400
+	out.Size = uint64(n.source.blob.size)
+	return 0
+}
+
+func (n *coreInode) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	if flags&syscall.O_ACCMODE != syscall.O_RDONLY {
+		return nil, 0, syscall.EROFS
+	}
+	return nil, fuse.FOPEN_KEEP_CACHE, 0
+}
+
+func (n *coreInode) Read(_ context.Context, _ fs.FileHandle, dst []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	if off < 0 {
+		return nil, syscall.EINVAL
+	}
+	remaining := n.source.blob.size - off
+	if remaining <= 0 {
+		return fuse.ReadResultData(nil), 0
+	}
+	return fuse.ReadResultFd(n.source.file.Fd(), off, int(min(int64(len(dst)), remaining))), 0
 }
 
 type lazyPagesInode struct {
@@ -167,15 +192,14 @@ func (n *lazyPagesInode) Read(ctx context.Context, _ fs.FileHandle, dest []byte,
 	return fuse.ReadResultData(dest[:readN]), 0
 }
 
-func mountArenaFSView(ctx context.Context, mountDir string, ckptBytes, metaBytes []byte, reader *LazyPageReader, requireFUSE bool) (ViewCloser, error) {
+func mountArenaFSView(ctx context.Context, mountDir string, core *mountedCore, reader *LazyPageReader, requireFUSE bool) (ViewCloser, error) {
 	mountpoint, err := directoryIdentity(mountDir)
 	if err != nil {
 		return nil, err
 	}
 	root := &arenaFSRoot{
-		checkpointBytes: ckptBytes,
-		pagesMetaBytes:  metaBytes,
-		lazyPages:       reader,
+		core:      core,
+		lazyPages: reader,
 	}
 	srv, err := fs.Mount(mountDir, root, &fs.Options{
 		MountOptions: fuse.MountOptions{
@@ -189,13 +213,14 @@ func mountArenaFSView(ctx context.Context, mountDir string, ckptBytes, metaBytes
 			return nil, err
 		}
 		// Graceful fallback inside unprivileged containers lacking /dev/fuse: materialize directly.
-		if wErr := fallbackMaterializeDir(ctx, mountDir, ckptBytes, metaBytes, reader); wErr != nil {
+		if wErr := fallbackMaterializeDir(ctx, mountDir, core, reader); wErr != nil {
 			return nil, wErr
 		}
 		return &plainDirHandle{dir: mountDir, reader: reader}, nil
 	}
 	reader.StartHotPagePrefetcher(context.Background(), 4)
 	return &fuseViewHandle{
+		core:       core,
 		server:     srv,
 		reader:     reader,
 		mountDir:   mountDir,

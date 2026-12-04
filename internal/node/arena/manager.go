@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/capturework"
 	"github.com/kontinue-sh/kontinue/internal/durablefs"
 	"github.com/kontinue-sh/kontinue/internal/noderpc"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
@@ -56,48 +57,54 @@ func (h *plainDirHandle) Close() error {
 	return nil
 }
 
-func fallbackMaterializeDir(ctx context.Context, dir string, ckptBytes, metaBytes []byte, reader *LazyPageReader) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+func fallbackMaterializeDir(ctx context.Context, dir string, core *mountedCore, reader *LazyPageReader) error {
+	for _, src := range core {
+		if src.file == nil {
+			continue
+		}
+		path := filepath.Join(dir, filepath.Base(src.blob.key))
+		err := writeWithPageReclaim(ctx, reader.localCASDir, path, uint64(src.blob.size), func() error {
+			dst, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+			if err != nil {
+				return err
+			}
+			input := io.NewSectionReader(src.file, 0, src.blob.size)
+			return errors.Join(storage.CopyVerifiedBlob(dst, input, src.blob.key, src.blob.hash, src.blob.size), dst.Close())
+		})
+		if err != nil {
+			return err
+		}
+		reader.copiedBytes.Add(src.blob.size)
+	}
+	return materializePages(ctx, dir, reader)
+}
+
+func materializePages(ctx context.Context, dir string, reader *LazyPageReader) error {
+	if err := reader.WarmAll(ctx); err != nil {
 		return err
 	}
-	if ckptBytes != nil {
-		if err := os.WriteFile(filepath.Join(dir, protocol.GVisorCheckpointImg), ckptBytes, 0o600); err != nil {
-			return err
-		}
+	dst := filepath.Join(dir, protocol.GVisorPagesImg)
+	src := reader.sparseFile.Name()
+	if filepath.Dir(src) == dir {
+		// A pin is built in one private directory. Rename its backing file
+		// so materialization also works with exactly four tmpfs inodes.
+		return os.Rename(src, dst)
 	}
-	if metaBytes != nil {
-		if err := os.WriteFile(filepath.Join(dir, protocol.GVisorPagesMetaImg), metaBytes, 0o600); err != nil {
+	if os.Link(src, dst) != nil {
+		in, err := os.Open(src)
+		if err != nil {
 			return err
 		}
-	}
-	if reader != nil {
-		reader.copiedBytes.Add(int64(len(ckptBytes) + len(metaBytes)))
-		if err := reader.WarmAll(ctx); err != nil {
+		defer in.Close()
+		out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
 			return err
 		}
-		dst := filepath.Join(dir, protocol.GVisorPagesImg)
-		src := reader.sparseFile.Name()
-		if filepath.Dir(src) == dir {
-			// A pin is built in one private directory. Rename its backing file
-			// so materialization also works with exactly four tmpfs inodes.
-			return os.Rename(src, dst)
-		}
-		if os.Link(src, dst) != nil {
-			in, err := os.Open(src)
-			if err != nil {
-				return err
-			}
-			defer in.Close()
-			out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-			if err != nil {
-				return err
-			}
-			n, copyErr := io.Copy(out, in)
-			reader.copiedBytes.Add(n)
-			err = errors.Join(copyErr, out.Close())
-			if err != nil {
-				return err
-			}
+		n, copyErr := io.Copy(out, in)
+		reader.copiedBytes.Add(n)
+		err = errors.Join(copyErr, out.Close())
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -331,6 +338,7 @@ func (m *Manager) IngestRawCheckpoint(ctx context.Context, opts IngestOptions) (
 				args = append(args, "--parent-manifest", parentPath)
 			}
 			cmd := exec.CommandContext(ctx, m.cfg.RustArenaHelper, args...)
+			capturework.Inherit(ctx, cmd)
 			cmd.Env = telemetry.InjectEnv(ctx, os.Environ())
 			if out, runErr := cmd.CombinedOutput(); runErr != nil {
 				retErr = fmt.Errorf("kontinue-arena-helper chunk-diff failed: %w (%s)", runErr, string(out))
@@ -542,7 +550,7 @@ func (m *Manager) PrewarmToL1Tmpfs(ctx context.Context, mf *protocol.SnapshotMan
 	if err != nil {
 		return "", err
 	}
-	build, err := lockDirectory(ctx, m.cfg.L1TmpfsDir)
+	build, err := durablefs.LockDirectory(ctx, m.cfg.L1TmpfsDir)
 	if err != nil {
 		return "", err
 	}
@@ -577,7 +585,7 @@ func (m *Manager) PrewarmToL1Tmpfs(ctx context.Context, mf *protocol.SnapshotMan
 		return "", err
 	}
 	defer os.RemoveAll(tmp)
-	ckpt, meta, err := m.loadCoreArtifacts(ctx, mf)
+	_, err = m.materializeCoreArtifacts(ctx, tmp, mf)
 	if err != nil {
 		return "", err
 	}
@@ -585,7 +593,7 @@ func (m *Manager) PrewarmToL1Tmpfs(ctx context.Context, mf *protocol.SnapshotMan
 	if err != nil {
 		return "", err
 	}
-	err = fallbackMaterializeDir(ctx, tmp, ckpt, meta, reader)
+	err = materializePages(ctx, tmp, reader)
 	if err = errors.Join(err, reader.Close()); err != nil {
 		return "", err
 	}
@@ -780,11 +788,6 @@ func (m *Manager) PrepareRestoreView(ctx context.Context, mf *protocol.SnapshotM
 }
 
 func (m *Manager) preparePages(ctx context.Context, viewDir string, req pageRequest, allLocal, requireFUSE bool) (string, int64, error) {
-	ckptBytes, metaBytes, loadErr := m.loadCoreArtifacts(ctx, req.Manifest)
-	if loadErr != nil {
-		return "", 0, loadErr
-	}
-
 	stagingPages := filepath.Join(m.cfg.L2CASDir, "staging", filepath.Base(viewDir), "backing.pages")
 	reader, rErr := NewLazyPageReader(ctx, LazyReaderOptions{
 		Manifest:       req.Manifest,
@@ -801,9 +804,14 @@ func (m *Manager) preparePages(ctx context.Context, viewDir string, req pageRequ
 	}
 
 	if allLocal {
-		if err := writeWithPageReclaim(ctx, m.cfg.L2CASDir, viewDir, uint64(len(ckptBytes)+len(metaBytes)), func() error {
-			return fallbackMaterializeDir(ctx, viewDir, ckptBytes, metaBytes, reader)
-		}); err != nil {
+		copied, err := m.materializeCoreArtifacts(ctx, viewDir, req.Manifest)
+		if err == nil {
+			reader.copiedBytes.Add(copied)
+			err = writeWithPageReclaim(ctx, m.cfg.L2CASDir, viewDir, 0, func() error {
+				return materializePages(ctx, viewDir, reader)
+			})
+		}
+		if err != nil {
 			_ = reader.Close()
 			return "", 0, err
 		}
@@ -813,13 +821,20 @@ func (m *Manager) preparePages(ctx context.Context, viewDir string, req pageRequ
 	}
 
 	// Tier 3: Cross-node / cold-cache L3 ArenaFS FUSE lazy mount + Hot-Page Prefetcher!
-	closer, mErr := mountArenaFSView(ctx, viewDir, ckptBytes, metaBytes, reader, requireFUSE)
+	core, err := m.openMountedCore(ctx, req.Manifest, filepath.Dir(stagingPages))
+	if err != nil {
+		_ = reader.Close()
+		return "", 0, err
+	}
+	closer, mErr := mountArenaFSView(ctx, viewDir, core, reader, requireFUSE)
 	if mErr != nil {
+		core.close()
 		_ = reader.Close()
 		return "", 0, mErr
 	}
 	m.trackView(viewDir, closer)
 	if _, plain := closer.(*plainDirHandle); plain {
+		core.close()
 		return TierL3Materialized, reader.copiedBytes.Load(), nil
 	}
 	return TierL3ArenaFS, reader.copiedBytes.Load(), nil
@@ -888,96 +903,6 @@ func (m *Manager) trackView(path string, closer ViewCloser) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) loadCoreArtifacts(ctx context.Context, mf *protocol.SnapshotManifest) ([]byte, []byte, error) {
-	checkpoint, err := m.loadCoreArtifact(ctx, mf, protocol.GVisorCheckpointImg, mf.CheckpointImgHash, mf.CheckpointImgSize)
-	if err != nil {
-		return nil, nil, err
-	}
-	meta, err := m.loadCoreArtifact(ctx, mf, protocol.GVisorPagesMetaImg, mf.PagesMetaImgHash, mf.PagesMetaImgSize)
-	if err != nil {
-		return nil, nil, err
-	}
-	return checkpoint, meta, nil
-}
-
-func (m *Manager) loadCoreArtifact(ctx context.Context, mf *protocol.SnapshotManifest, name, hash string, size int64) ([]byte, error) {
-	if !mf.IncludeMemory && hash == "" && size == 0 {
-		return nil, nil
-	}
-	blob := checkpointBlob{key: storage.ArtifactKey(mf.SnapshotID, name), hash: hash, size: size}
-	path := filepath.Join(m.cfg.L2CASDir, blob.key)
-	data := bytes.NewBuffer([]byte{})
-	f, localErr := os.Open(path)
-	if localErr == nil {
-		localErr = storage.CopyVerifiedBlob(data, f, blob.key, blob.hash, blob.size)
-		_ = f.Close()
-		if localErr == nil {
-			return data.Bytes(), nil
-		}
-		data.Reset()
-	}
-	if m.cfg.RemoteStore == nil {
-		return nil, localErr
-	}
-	remote, err := storage.OpenBlob(ctx, m.cfg.RemoteStore, blob.key)
-	if err != nil {
-		return nil, errors.Join(localErr, err)
-	}
-	defer remote.Close()
-	if err := storage.CopyVerifiedBlob(data, remote, blob.key, blob.hash, blob.size); err != nil {
-		return nil, errors.Join(localErr, err)
-	}
-	// A read-only or full cache can still serve the verified remote artifact.
-	_ = writeAtomicFile(path, data.Bytes())
-	return data.Bytes(), nil
-}
-
-// StageFilesystemLayer verifies the artifact before the runtime applies it to its private rootfs.
-func (m *Manager) StageFilesystemLayer(ctx context.Context, mf *protocol.SnapshotManifest, targetDir string) (string, error) {
-	if mf == nil || !protocol.ValidSnapshotID(mf.SnapshotID) {
-		return "", errors.New("invalid filesystem manifest")
-	}
-	snapshotID := mf.SnapshotID
-	if !mf.HasFilesystemLayer() {
-		return "", fmt.Errorf("snapshot %s does not contain a filesystem layer", snapshotID)
-	}
-
-	key := storage.ArtifactKey(snapshotID, protocol.RootfsUpperTar)
-	local, err := os.Open(filepath.Join(m.cfg.L2CASDir, key))
-	var source io.ReadCloser = local
-	if errors.Is(err, os.ErrNotExist) && m.cfg.RemoteStore != nil {
-		source, err = storage.OpenBlob(ctx, m.cfg.RemoteStore, key)
-	}
-	if err != nil {
-		return "", err
-	}
-	defer source.Close()
-	stop := context.AfterFunc(ctx, func() { _ = source.Close() })
-	defer stop()
-
-	if err := os.Mkdir(targetDir, 0700); err != nil {
-		return "", err
-	}
-	path := filepath.Join(targetDir, protocol.RootfsUpperTar)
-	out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		_ = os.Remove(targetDir)
-		return "", err
-	}
-	digest := blake3.New(32, nil)
-	_, copyErr := io.CopyN(io.MultiWriter(out, digest), source, mf.RootfsUpperTarSize)
-	if err := errors.Join(copyErr, out.Close()); err != nil {
-		_ = os.RemoveAll(targetDir)
-		return "", fmt.Errorf("stage filesystem layer for %s: %w", snapshotID, err)
-	}
-	_, endErr := io.CopyN(io.Discard, source, 1)
-	if !errors.Is(endErr, io.EOF) || hex.EncodeToString(digest.Sum(nil)) != mf.RootfsUpperTarHash {
-		_ = os.RemoveAll(targetDir)
-		return "", fmt.Errorf("filesystem layer does not match manifest for %s", snapshotID)
-	}
-	return path, nil
-}
-
 // chunkAndDiffGo is the pure-Go 2MiB Blake3 fallback matching crates/kontinue-arena byte-for-byte.
 func (m *Manager) chunkAndDiffGo(ctx context.Context, opts IngestOptions, parent *protocol.SnapshotManifest) (*protocol.SnapshotManifest, error) {
 	parentSet := make(map[string]bool)
@@ -989,33 +914,40 @@ func (m *Manager) chunkAndDiffGo(ctx context.Context, opts IngestOptions, parent
 		}
 	}
 
-	stageSmall := func(name string) (string, int64, error) {
-		src := filepath.Join(opts.RawCheckpointDir, name)
-		b, err := os.ReadFile(src)
-		if os.IsNotExist(err) {
+	stageArtifact := func(name string) (string, int64, error) {
+		src, err := os.Open(filepath.Join(opts.RawCheckpointDir, name))
+		if errors.Is(err, os.ErrNotExist) {
 			return "", 0, nil
 		}
 		if err != nil {
 			return "", 0, err
 		}
-		sum := blake3.Sum256(b)
-		h := hex.EncodeToString(sum[:])
-		dst := filepath.Join(m.cfg.L2CASDir, "snapshots", opts.SnapshotID, name)
-		if err := writeAtomicFile(dst, b); err != nil {
+		defer src.Close()
+		stop := context.AfterFunc(ctx, func() { _ = src.Close() })
+		defer stop()
+		hash := blake3.New(32, nil)
+		var size int64
+		dst := filepath.Join(m.cfg.L2CASDir, storage.ArtifactKey(opts.SnapshotID, name))
+		err = writeAtomic(dst, func(f *os.File) error {
+			var err error
+			size, err = io.Copy(io.MultiWriter(f, hash), src)
+			return errors.Join(err, ctx.Err())
+		})
+		if err != nil {
 			return "", 0, err
 		}
-		return h, int64(len(b)), nil
+		return hex.EncodeToString(hash.Sum(nil)), size, nil
 	}
 
-	ckptH, ckptSz, err := stageSmall(protocol.GVisorCheckpointImg)
+	ckptH, ckptSz, err := stageArtifact(protocol.GVisorCheckpointImg)
 	if err != nil {
 		return nil, err
 	}
-	metaH, metaSz, err := stageSmall(protocol.GVisorPagesMetaImg)
+	metaH, metaSz, err := stageArtifact(protocol.GVisorPagesMetaImg)
 	if err != nil {
 		return nil, err
 	}
-	rootfsH, rootfsSz, err := stageSmall(protocol.RootfsUpperTar)
+	rootfsH, rootfsSz, err := stageArtifact(protocol.RootfsUpperTar)
 	if err != nil {
 		return nil, err
 	}
@@ -1069,15 +1001,14 @@ func (m *Manager) chunkAndDiffGo(ctx context.Context, opts IngestOptions, parent
 				if !reused {
 					dirtyCnt++
 					dirtyBytes += int64(n)
-					if err := writeAtomicFile(chunkFile, slice); err != nil {
-						return nil, err
-					}
 				} else {
 					reusedCnt++
-					if verifyLocalCheckpointBlob(chunkFile, checkpointBlob{key: h, hash: h, size: int64(n)}) != nil {
-						if err := writeAtomicFile(chunkFile, slice); err != nil {
-							return nil, err
-						}
+				}
+				// Lineage controls dirty-byte accounting. Any verified CAS object
+				// can supply these bytes, including one from an unrelated capture.
+				if verifyLocalCheckpointBlob(chunkFile, checkpointBlob{key: h, hash: h, size: int64(n)}) != nil {
+					if err := writeAtomicFile(chunkFile, slice); err != nil {
+						return nil, err
 					}
 				}
 				chunks = append(chunks, protocol.ChunkRef{

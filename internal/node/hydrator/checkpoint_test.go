@@ -116,6 +116,7 @@ type checkpointUploadFault struct {
 	storage.Backend
 	puts           int
 	unconfirmedKey string
+	checkRaw       func()
 }
 
 func (b *checkpointUploadFault) ConfirmBlob(ctx context.Context, key string) error {
@@ -127,6 +128,9 @@ func (b *checkpointUploadFault) ConfirmBlob(ctx context.Context, key string) err
 
 func (b *checkpointUploadFault) PutManifest(ctx context.Context, id string, manifest *protocol.SnapshotManifest) (string, error) {
 	b.puts++
+	if b.checkRaw != nil {
+		b.checkRaw()
+	}
 	uri, err := b.Backend.PutManifest(ctx, id, manifest)
 	if err == nil {
 		err = errCheckpointInterrupted
@@ -187,7 +191,14 @@ func TestPublishedCheckpointRecoversBeforeReceiptCommit(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer manager.Close()
-			driver := &checkpointRecordingDriver{}
+			driver := &checkpointRecordingDriver{afterCapture: func(_ context.Context, dir string) error {
+				fault.checkRaw = func() {
+					if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("raw images retained during publication: %v", err)
+					}
+				}
+				return nil
+			}}
 			launch := protocol.CompatibilityFingerprint{Architecture: "amd64", CPUProfileHash: "cpu", RunscVersion: "runsc version original"}
 			cfg := ServiceConfig{ScratchDir: t.TempDir(), NodeID: "worker", Driver: driver, Arena: manager, Fingerprint: launch}
 			cfg.Fingerprint.RunscVersion = "runsc version replacement"

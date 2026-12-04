@@ -11,6 +11,7 @@ import (
 
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/storage"
+	"golang.org/x/sys/unix"
 	"lukechampine.com/blake3"
 )
 
@@ -146,6 +147,68 @@ func TestIncrementalCaptureRepairsReusedPages(t *testing.T) {
 			remotePage, err := remote.GetBlob(t.Context(), key)
 			if err != nil || !bytes.Equal(remotePage, good) {
 				t.Fatalf("invalid remote page: %v", err)
+			}
+			path := filepath.Join(root, key)
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mkfifo(path, 0600); err != nil {
+				t.Fatal(err)
+			}
+			opts.SnapshotID = "pipe-repair"
+			if _, _, err := m.IngestRawCheckpoint(t.Context(), opts); err != nil {
+				t.Fatalf("replace non-regular page entry: %v", err)
+			}
+			if b, err := os.ReadFile(path); err != nil || !bytes.Equal(b, good) {
+				t.Fatalf("invalid replacement page: %v", err)
+			}
+		})
+	}
+}
+
+func TestIndependentCapturesKeepIdenticalStagedPages(t *testing.T) {
+	for _, engine := range []string{"go", "rust"} {
+		t.Run(engine, func(t *testing.T) {
+			root, raw := t.TempDir(), t.TempDir()
+			m, err := NewManager(ManagerConfig{L2CASDir: root, RustArenaHelper: captureEngine(t, engine)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			for _, name := range []string{protocol.GVisorCheckpointImg, protocol.GVisorPagesMetaImg, protocol.GVisorPagesImg} {
+				if err := os.WriteFile(filepath.Join(raw, name), []byte("guest"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			opts := IngestOptions{SnapshotID: "pending", Kind: protocol.SnapshotKindPersistent, RawCheckpointDir: raw}
+			var staged *protocol.SnapshotManifest
+			var uri string
+			interrupted := errors.New("interrupted before publication")
+			opts.BeforePublish = func(mf *protocol.SnapshotManifest, u string) error { staged, uri = mf, u; return interrupted }
+			if _, _, err := m.IngestRawCheckpoint(t.Context(), opts); !errors.Is(err, interrupted) {
+				t.Fatal(err)
+			}
+			path := filepath.Join(root, storage.ChunkKey(staged.Chunks[0].Blake3Hash))
+			file, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			first, err := file.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts.SnapshotID, opts.BeforePublish = "independent", nil
+			other, _, err := m.IngestRawCheckpoint(t.Context(), opts)
+			if err != nil || other.DirtyChunkCount != 1 || other.ReusedChunkCount != 0 {
+				t.Fatalf("unrelated capture: %v, %v", other, err)
+			}
+			now, err := os.Stat(path)
+			if err != nil || !os.SameFile(first, now) {
+				t.Fatalf("rewrote an identical staged object: %v", err)
+			}
+			if err := m.RecoverCheckpoint(t.Context(), staged, uri); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

@@ -132,7 +132,7 @@ pub fn chunk_and_diff_snapshot(input: ChunkDiffInput<'_>) -> Result<SnapshotMani
                 let hash = blake3::hash(slice).to_hex().to_string();
                 let reused = parent_hashes.contains(hash.as_str());
                 let chunk_dest = input.cas_root.join(chunk_cas_rel_path(&hash));
-                if !reused || !matches_local_chunk(&chunk_dest, slice) {
+                if !matches_local_chunk(&chunk_dest, slice) {
                     atomic_write(&chunk_dest, slice)?;
                 }
                 if reused {
@@ -243,7 +243,11 @@ pub fn materialize_local_view(
 // Compare incrementally against the page already in hand. A stale or
 // truncated cache entry is replaced by the current capture's bytes.
 fn matches_local_chunk(path: &Path, expected: &[u8]) -> bool {
-    let Ok(mut file) = File::open(path) else { return false };
+    let Ok(mut file) = OpenOptions::new().read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path) else { return false };
+    if !file.metadata().is_ok_and(|info| info.is_file() && info.len() == expected.len() as u64) {
+        return false;
+    }
     let mut buf = [0u8; 32 * 1024];
     for part in expected.chunks(buf.len()) {
         if file.read_exact(&mut buf[..part.len()]).is_err() || &buf[..part.len()] != part {
@@ -266,17 +270,35 @@ fn read_full_chunk<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize>
 }
 
 fn stage_artifact(src: &Path, dst: &Path) -> Result<(String, i64), String> {
-    let bytes = match fs::read(src) {
-        Ok(bytes) => bytes,
+    let mut input = match File::open(src) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((String::new(), 0)),
-        Err(e) => return Err(format!("read {:?}: {}", src, e)),
+        Err(e) => return Err(format!("open {:?}: {}", src, e)),
     };
-    let hash = blake3::hash(&bytes).to_hex().to_string();
-    atomic_write(dst, &bytes)?;
-    Ok((hash, bytes.len() as i64))
+    atomic_write_with(dst, |out| {
+        let mut hash = blake3::Hasher::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut size = 0i64;
+        loop {
+            let n = match input.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            out.write_all(&buf[..n])?;
+            hash.update(&buf[..n]);
+            size += n as i64;
+        }
+        Ok((hash.finalize().to_hex().to_string(), size))
+    })
 }
 
 fn atomic_write(dst: &Path, data: &[u8]) -> Result<(), String> {
+    atomic_write_with(dst, |file| file.write_all(data))
+}
+
+fn atomic_write_with<T>(dst: &Path, write: impl FnOnce(&mut File) -> std::io::Result<T>) -> Result<T, String> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {:?}: {}", parent, e))?;
     }
@@ -290,13 +312,12 @@ fn atomic_write(dst: &Path, data: &[u8]) -> Result<(), String> {
             Err(e) => return Err(format!("create {:?}: {}", tmp, e)),
         }
     };
-    let written = file.write_all(data).and_then(|_| file.sync_all());
+    let written = write(&mut file).and_then(|value| file.sync_all().map(|_| value));
     drop(file);
-    if let Err(e) = written.and_then(|_| fs::rename(&tmp, dst)) {
+    written.and_then(|value| fs::rename(&tmp, dst).map(|_| value)).map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        return Err(format!("publish {:?}: {}", dst, e));
-    }
-    Ok(())
+        format!("publish {:?}: {}", dst, e)
+    })
 }
 
 #[cfg(test)]
