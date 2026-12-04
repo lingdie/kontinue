@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/hex"
+	"fmt"
 	"time"
 )
 
@@ -93,6 +94,70 @@ type SnapshotManifest struct {
 	OriginPeerAddr     string                   `json:"originPeerAddr,omitempty"`
 	BootstrapToken     string                   `json:"bootstrapToken,omitempty"`
 	Fingerprint        CompatibilityFingerprint `json:"fingerprint"`
+}
+
+// ValidChunkHash checks the canonical, lowercase BLAKE3 object name.
+func ValidChunkHash(hash string) bool {
+	if len(hash) != 64 {
+		return false
+	}
+	for i := range len(hash) {
+		c := hash[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidSnapshotID requires one path component below the snapshot root.
+func ValidSnapshotID(id string) bool { return validStorageID(id) }
+
+// ValidatePageMap ensures that every logical byte can be recovered from an
+// explicit zero run or a content-addressed object before any page is exposed.
+func (m *SnapshotManifest) ValidatePageMap() error {
+	if m == nil {
+		return fmt.Errorf("missing snapshot manifest")
+	}
+	if m.SchemaVersion < 0 || m.SchemaVersion > 1 {
+		return fmt.Errorf("unsupported snapshot manifest version %d", m.SchemaVersion)
+	}
+	size := m.ChunkSize
+	if size == 0 && m.SchemaVersion == 0 {
+		size = DefaultChunkSize
+	}
+	var end, dirtyBytes int64
+	var dirty, reused, zero int32
+	for i, ch := range m.Chunks {
+		if ch.Index != uint32(i) || ch.Offset != end || ch.Length <= 0 || ch.Length > size ||
+			(i+1 < len(m.Chunks) && ch.Length != size) || int64(ch.Length) > m.PagesImgTotalSize-end {
+			return fmt.Errorf("invalid page map at chunk %d", i)
+		}
+		end += int64(ch.Length)
+		if ch.ZeroChunk {
+			if ch.Blake3Hash != "" || ch.ReusedFromParent {
+				return fmt.Errorf("ambiguous zero chunk %d", i)
+			}
+			zero++
+			continue
+		}
+		if !ValidChunkHash(ch.Blake3Hash) {
+			return fmt.Errorf("invalid digest for chunk %d", i)
+		}
+		if ch.ReusedFromParent {
+			reused++
+		} else {
+			dirty++
+			dirtyBytes += int64(ch.Length)
+		}
+	}
+	if end != m.PagesImgTotalSize || (m.SchemaVersion == 1 && !m.IncludeMemory && end != 0) {
+		return fmt.Errorf("incomplete page map")
+	}
+	if m.SchemaVersion == 1 && (dirtyBytes != m.DirtyMemoryBytes || dirty != m.DirtyChunkCount || reused != m.ReusedChunkCount || zero != m.ZeroChunkCount) {
+		return fmt.Errorf("page counts disagree with manifest")
+	}
+	return nil
 }
 
 // HasFilesystemLayer reports whether a checkpoint declares a verifiable rootfs artifact.

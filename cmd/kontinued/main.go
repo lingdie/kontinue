@@ -102,6 +102,7 @@ func main() {
 	}
 	defer lock.Close()
 	arenaMgr, err := arena.NewManager(arena.ManagerConfig{
+		LookupPeer:      catalog.GetNodeHeartbeat,
 		NodeRPC:         nodeRPC,
 		NodeID:          *nodeID,
 		P2PAddr:         advertiseGRPC,

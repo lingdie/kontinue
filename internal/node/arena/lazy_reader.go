@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/kontinue-sh/kontinue/internal/noderpc"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
@@ -18,8 +19,12 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"lukechampine.com/blake3"
 )
+
+const peerTimeout = 300 * time.Millisecond
 
 // LazyPageReader backs L3 ArenaFS virtual pages.img files:
 // - Serves zero-page holes at 0 I/O cost;
@@ -36,8 +41,9 @@ type LazyPageReader struct {
 	sf          singleflight.Group
 	copiedBytes atomic.Int64
 
-	peerConn   *grpc.ClientConn
-	peerClient *protocol.NodeArenaP2PClient
+	peerConn       *grpc.ClientConn
+	peerClient     *protocol.NodeArenaP2PClient
+	peerRetryAfter atomic.Int64
 
 	traceAccess   bool
 	traceMu       sync.Mutex
@@ -60,8 +66,8 @@ type LazyReaderOptions struct {
 }
 
 func NewLazyPageReader(opts LazyReaderOptions) (*LazyPageReader, error) {
-	if opts.Manifest == nil {
-		return nil, fmt.Errorf("manifest is required")
+	if err := opts.Manifest.ValidatePageMap(); err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(opts.BackingFile), 0o700); err != nil {
 		return nil, err
@@ -140,11 +146,14 @@ func (r *LazyPageReader) recordTouch(chunkIdx uint32) {
 // ReadAt satisfies random pread() calls from gVisor's AsyncMFLoader via ArenaFS FUSE.
 func (r *LazyPageReader) ReadAt(ctx context.Context, dest []byte, off int64) (int, error) {
 	totalSize := r.manifest.PagesImgTotalSize
+	if off < 0 {
+		return 0, fmt.Errorf("negative page image offset")
+	}
 	if off >= totalSize {
 		return 0, io.EOF
 	}
 	maxRead := int64(len(dest))
-	if off+maxRead > totalSize {
+	if maxRead > totalSize-off {
 		maxRead = totalSize - off
 	}
 	if maxRead <= 0 {
@@ -186,10 +195,6 @@ func (r *LazyPageReader) ensureChunk(ctx context.Context, idx int) error {
 		return nil
 	}
 	ch := r.manifest.Chunks[idx]
-	if ch.ZeroChunk || ch.Blake3Hash == "" {
-		r.ready[idx].Store(true)
-		return nil
-	}
 
 	ctx, span := telemetry.StartSpan(ctx, "kontinue-arena", "arena.page_fault",
 		attribute.String(telemetry.AttrSnapshotID, r.manifest.SnapshotID),
@@ -238,12 +243,20 @@ func (r *LazyPageReader) fetchChunkBytes(ctx context.Context, hash string) ([]by
 	}
 
 	// Priority 1: Stream directly from OriginNode's L1/L2 Arena over gRPC P2P.
-	if r.peerClient != nil {
-		if resp, err := r.peerClient.GetChunk(ctx, &protocol.GetChunkRequest{Blake3Hash: hash}); err == nil && validChunkData(resp.Data, hash) {
-			if cacheErr := writeAtomicFile(localPath, resp.Data); cacheErr == nil {
-				return resp.Data, "p2p_peer", nil
-			}
+	if r.peerClient != nil && (r.remoteStore == nil || time.Now().UnixNano() >= r.peerRetryAfter.Load()) {
+		peerCtx := ctx
+		cancel := func() {}
+		if r.remoteStore != nil {
+			peerCtx, cancel = context.WithTimeout(ctx, peerTimeout)
+		}
+		resp, err := r.peerClient.GetChunk(peerCtx, &protocol.GetChunkRequest{Blake3Hash: hash})
+		cancel()
+		if err == nil && validChunkData(resp.Data, hash) {
+			_ = writeAtomicFile(localPath, resp.Data)
 			return resp.Data, "p2p_peer", nil
+		}
+		if ctx.Err() == nil && (status.Code(err) == codes.DeadlineExceeded || status.Code(err) == codes.Unavailable) {
+			r.peerRetryAfter.Store(time.Now().Add(5 * time.Second).UnixNano())
 		}
 	}
 

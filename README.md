@@ -128,6 +128,12 @@ Set `CAS_HTTP_URL` on the API server and workers to the HTTPS URL of the bucket 
 
 The AWS SDK resolves signing credentials for each request through its credential cache. Supply a workload identity or inject `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for temporary credentials, `AWS_SESSION_TOKEN`. The worker needs to read and write objects. The API needs to read and delete objects. Grant scoped `s3:ListBucket` so a missing key returns 404 for existence checks. Existing HTTP endpoints can use `CAS_AUTH_TOKEN` for bearer authentication. The bundled Kind manifest uses an anonymous development bucket.
 
+After restoring PostgreSQL and the bucket, run `ktctl verify-snapshots` to read and checksum the checkpoint artifacts and memory chunks referenced by the restored metadata. The cross-cluster drill also verifies live guest memory, volume data and existing credentials. [Disaster recovery procedure](./docs/DISASTER_RECOVERY.md)
+
+### Shared sandbox volumes on Kubernetes
+
+Mount the shared filesystem at the same path on every worker and in the daemon, then run the cross-node volume workload against the API and gateway. It exercises simultaneous writers, atomic rename, file and directory sync, numeric ownership and read-only enforcement. [Shared volume qualification](./docs/SHARED_VOLUMES.md)
+
 ### Redis connections on Kubernetes
 
 The API server, gateway and worker accept `REDIS_URL` (for example `rediss://redis.example.internal:6379/0`) or the existing `REDIS_ADDR=host:port`. An explicit `--redis-addr` takes precedence, followed by `REDIS_URL` and `REDIS_ADDR`. Provide ACL credentials through `REDIS_USERNAME` and `REDIS_PASSWORD`, or through a Secret containing the connection URL.

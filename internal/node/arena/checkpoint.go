@@ -13,7 +13,6 @@ import (
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/storage"
 	"golang.org/x/sync/errgroup"
-	"lukechampine.com/blake3"
 )
 
 type checkpointBlob struct {
@@ -39,6 +38,9 @@ func checkpointArtifacts(mf *protocol.SnapshotManifest) []checkpointBlob {
 }
 
 func (m *Manager) CheckpointManifestExists(ctx context.Context, snapshotID string) (bool, error) {
+	if !protocol.ValidSnapshotID(snapshotID) {
+		return false, fmt.Errorf("invalid snapshot ID")
+	}
 	key := storage.ArtifactKey(snapshotID, protocol.ManifestFileName)
 	if _, err := os.Lstat(filepath.Join(m.cfg.L2CASDir, key)); !errors.Is(err, os.ErrNotExist) {
 		return err == nil, err
@@ -85,6 +87,12 @@ func (m *Manager) publishCheckpointManifest(ctx context.Context, mf *protocol.Sn
 // RecoverCheckpoint verifies the manifest against the owner's staged result.
 // The remote manifest is the last write, after all referenced blobs are uploaded.
 func (m *Manager) RecoverCheckpoint(ctx context.Context, mf *protocol.SnapshotManifest, uri string) error {
+	if mf == nil || !protocol.ValidSnapshotID(mf.SnapshotID) {
+		return fmt.Errorf("invalid checkpoint identity")
+	}
+	if err := mf.ValidatePageMap(); err != nil {
+		return err
+	}
 	if uri != m.checkpointManifestURI(mf.SnapshotID) {
 		return fmt.Errorf("storage location for checkpoint %s changed since staging", mf.SnapshotID)
 	}
@@ -137,18 +145,10 @@ func (m *Manager) verifyCheckpointBlobs(ctx context.Context, mf *protocol.Snapsh
 		return fmt.Errorf("checkpoint %s is missing its core artifacts", mf.SnapshotID)
 	}
 	blobs := checkpointArtifacts(mf)
-	var end int64
 	for _, chunk := range mf.Chunks {
-		if chunk.Offset != end || chunk.Length <= 0 {
-			return fmt.Errorf("incomplete page map for checkpoint %s", mf.SnapshotID)
-		}
-		end += int64(chunk.Length)
 		if !chunk.ZeroChunk {
 			blobs = append(blobs, checkpointBlob{key: storage.ChunkKey(chunk.Blake3Hash), hash: chunk.Blake3Hash, size: int64(chunk.Length), contentAddressed: true})
 		}
-	}
-	if end != mf.PagesImgTotalSize {
-		return fmt.Errorf("incomplete page map for checkpoint %s", mf.SnapshotID)
 	}
 	checks, ctx := errgroup.WithContext(ctx)
 	checks.SetLimit(16)
@@ -190,7 +190,7 @@ func (m *Manager) verifyRemoteCheckpointBlob(ctx context.Context, blob checkpoin
 		return err
 	}
 	defer source.Close()
-	return copyVerifiedCheckpointBlob(io.Discard, source, blob)
+	return storage.CopyVerifiedBlob(io.Discard, source, blob.key, blob.hash, blob.size)
 }
 
 func verifyLocalCheckpointBlob(path string, blob checkpointBlob) error {
@@ -199,23 +199,5 @@ func verifyLocalCheckpointBlob(path string, blob checkpointBlob) error {
 		return err
 	}
 	defer f.Close()
-	return copyVerifiedCheckpointBlob(io.Discard, f, blob)
-}
-
-func copyVerifiedCheckpointBlob(dst io.Writer, src io.Reader, blob checkpointBlob) error {
-	if blob.size < 0 || len(blob.hash) != 64 {
-		return fmt.Errorf("invalid checkpoint metadata for %s", blob.key)
-	}
-	hash := blake3.New(32, nil)
-	if _, err := io.CopyN(io.MultiWriter(dst, hash), src, blob.size); err != nil {
-		return fmt.Errorf("read checkpoint blob %s: %w", blob.key, err)
-	}
-	_, end := io.CopyN(io.Discard, src, 1)
-	if end == nil || fmt.Sprintf("%x", hash.Sum(nil)) != blob.hash {
-		return fmt.Errorf("checkpoint blob %s does not match the staged manifest", blob.key)
-	}
-	if !errors.Is(end, io.EOF) {
-		return end
-	}
-	return nil
+	return storage.CopyVerifiedBlob(io.Discard, f, blob.key, blob.hash, blob.size)
 }

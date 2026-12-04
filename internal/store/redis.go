@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"time"
@@ -418,6 +419,24 @@ end
 if #expired > 0 then redis.call("SREM", KEYS[1], unpack(expired)) end
 return live
 `)
+
+func (c *RedisRuntimeCatalog) GetNodeHeartbeat(ctx context.Context, node string) (*protocol.NodeHeartbeat, error) {
+	raw, err := c.rdb.Get(ctx, protocol.NodeStatusKey(node)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	var hb protocol.NodeHeartbeat
+	if err := json.Unmarshal(raw, &hb); err != nil {
+		return nil, err
+	}
+	if hb.NodeID != node {
+		return nil, fmt.Errorf("worker heartbeat identity mismatch")
+	}
+	return &hb, nil
+}
 
 func (c *RedisRuntimeCatalog) ListHealthyNodes(ctx context.Context) ([]protocol.NodeHeartbeat, error) {
 	ids, err := c.rdb.SMembers(ctx, protocol.RedisPrefixNodeSet).Result()

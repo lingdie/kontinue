@@ -25,6 +25,11 @@ func main() {
 		os.Exit(1)
 	}
 	switch os.Args[1] {
+	case "verify-snapshots":
+		if err := runVerifySnapshots(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "trace":
 		runTraceCmd(os.Args[2:])
 	case "sandbox":
@@ -47,6 +52,7 @@ Usage:
   ktctl sandbox [create|list|suspend|resume|connect|fork|snapshot|file-url|exec] ...
   ktctl template [create|list|get|rebuild|builds|logs|tag|delete] ...
   ktctl dashboard [--api url]
+  ktctl verify-snapshots [--concurrency 4]
 `)
 }
 

@@ -2,6 +2,7 @@
 """Exercise daemon loss on a dedicated two-worker Kind cluster with Kontinue installed."""
 import argparse
 import base64
+import hashlib
 import json
 import secrets
 import subprocess
@@ -309,6 +310,11 @@ def seed_damaged_core(origin, destination, snapshot):
     directory = "/var/lib/kontinue-arena/cas/snapshots/" + snapshot
     node_exec(destination, "mkdir", directory)
     expected = {}
+    manifest_path = directory + "/kontinue-manifest.json"
+    manifest = json.loads(node_exec(origin, "cat", manifest_path))
+    expected_pages = hashlib.sha256(json.dumps(manifest["chunks"], sort_keys=True).encode()).digest()
+    next(chunk for chunk in manifest["chunks"] if not chunk.get("zeroChunk"))["blake3Hash"] = ""
+    node_exec(destination, "sh", "-c", 'umask 077 && cat > "$1"', "sh", manifest_path, data=json.dumps(manifest))
     for name in ("checkpoint.img", "pages_meta.img"):
         path = directory + "/" + name
         size = node_exec(origin, "stat", "-c", "%s", path)
@@ -316,7 +322,7 @@ def seed_damaged_core(origin, destination, snapshot):
         expected[path] = node_exec(origin, "sha256sum", path).split()[0]
         node_exec(destination, "truncate", "-s", size, path)
         assert node_exec(destination, "sha256sum", path).split()[0] != expected[path]
-    return expected
+    return expected, expected_pages
 
 
 def cross_node(memory_mib, lose_daemon, damage_core=False):
@@ -328,7 +334,7 @@ def cross_node(memory_mib, lose_daemon, damage_core=False):
     if damage_core:
         destination, = nodes - {origin, control}
         node_exec(destination, "mkdir", "-p", "/var/lib/kontinue-arena/cas/snapshots")
-        expected_files = seed_damaged_core(origin, destination, snapshot)
+        expected_files, expected_pages = seed_damaged_core(origin, destination, snapshot)
     # Evict only the daemon from this dedicated test node so the next restore
     # cannot select the origin's materialized cache.
     label = "kontinue.sh/memory-ckpt-ready"
@@ -355,7 +361,10 @@ def cross_node(memory_mib, lose_daemon, damage_core=False):
         for path, digest in expected_files.items():
             assert node_exec(node, "sha256sum", path).split()[0] == digest
         if expected_files:
-            print("verified replacement of both damaged core cache files", flush=True)
+            path = "/var/lib/kontinue-arena/cas/snapshots/" + snapshot + "/kontinue-manifest.json"
+            chunks = json.loads(node_exec(node, "cat", path))["chunks"]
+            assert hashlib.sha256(json.dumps(chunks, sort_keys=True).encode()).digest() == expected_pages
+            print("verified replacement of the damaged page map and both core cache files", flush=True)
         pid, digest = marker.split()
         print(f"{sb['sandboxId']} {origin} -> {node} guest PID {pid}, FUSE gateway wake through echo {wake_ms:.2f} ms, "
               f"through {memory_mib}MiB SHA256 {digest} {verified_ms:.2f} ms; "

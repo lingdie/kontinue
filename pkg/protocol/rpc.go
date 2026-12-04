@@ -140,7 +140,9 @@ type VolumeMount struct {
 }
 
 // ValidVolumeID checks that the ID names exactly one directory below the volume root.
-func ValidVolumeID(id string) bool {
+func ValidVolumeID(id string) bool { return validStorageID(id) }
+
+func validStorageID(id string) bool {
 	return id != "" && id != "." && id != ".." && len(id) <= 255 && !strings.ContainsAny(id, "/\\\x00")
 }
 

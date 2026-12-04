@@ -26,6 +26,9 @@ func NewServer(provider ChunkProvider) *Server {
 }
 
 func (s *Server) GetManifest(ctx context.Context, req *protocol.GetManifestRequest) (*protocol.GetManifestResponse, error) {
+	if req == nil || !protocol.ValidSnapshotID(req.SnapshotID) {
+		return nil, status.Error(codes.InvalidArgument, "invalid snapshot ID")
+	}
 	ctx, span := telemetry.StartSpan(ctx, "kontinued-p2p", "p2p.get_manifest",
 		attribute.String(telemetry.AttrSnapshotID, req.SnapshotID),
 	)
@@ -41,6 +44,9 @@ func (s *Server) GetManifest(ctx context.Context, req *protocol.GetManifestReque
 }
 
 func (s *Server) GetChunk(ctx context.Context, req *protocol.GetChunkRequest) (*protocol.GetChunkResponse, error) {
+	if req == nil || !protocol.ValidChunkHash(req.Blake3Hash) {
+		return nil, status.Error(codes.InvalidArgument, "invalid chunk digest")
+	}
 	ctx, span := telemetry.StartSpan(ctx, "kontinued-p2p", "p2p.get_chunk",
 		attribute.String(telemetry.AttrChunkHash, req.Blake3Hash),
 	)
@@ -60,6 +66,14 @@ func (s *Server) GetChunk(ctx context.Context, req *protocol.GetChunkRequest) (*
 }
 
 func (s *Server) StreamChunks(req *protocol.StreamChunksRequest, stream protocol.NodeArenaStreamServer) error {
+	if req == nil {
+		return status.Error(codes.InvalidArgument, "missing chunk request")
+	}
+	for _, hash := range req.Blake3Hashes {
+		if !protocol.ValidChunkHash(hash) {
+			return status.Error(codes.InvalidArgument, "invalid chunk digest")
+		}
+	}
 	ctx, span := telemetry.StartSpan(stream.Context(), "kontinued-p2p", "p2p.stream_chunks",
 		attribute.Int("chunk.requested_count", len(req.Blake3Hashes)),
 	)

@@ -29,6 +29,8 @@ The `missing` case removes the identified runsc instance. The `arenafs` case sus
 
 The `large` case keeps 1 GiB of random data resident across suspend, takes the origin daemon offline and wakes the guest on the other worker. It times the first successful gateway echo and the subsequent full-buffer checksum from the same start. The checksum and PID must both match. Deletion must release the destination mount. Run just this case by adding `--case large`.
 
+The `core` case seeds the destination cache with two incorrect core artifacts of the original lengths and removes a nonzero chunk's digest from the cached manifest. With the origin offline, the destination must recover the complete page map and both artifacts from durable storage, resume the same PID and read the original 8 MiB random buffer. The harness compares page references after JSON decoding and checks the SHA-256 of each core file on disk. The worker also rejects an invalid durable page map before exposing a restore view.
+
 ## Recovery boundaries
 
 - The recovery path requires the original worker storage, the CRI Carrier and a surviving runsc process. Node reboot, host disk loss, migration and gVisor process reconstruction are outside this test.

@@ -97,6 +97,7 @@ func fallbackMaterializeDir(ctx context.Context, dir string, ckptBytes, metaByte
 }
 
 type ManagerConfig struct {
+	LookupPeer      func(context.Context, string) (*protocol.NodeHeartbeat, error)
 	NodeRPC         *noderpc.Identity
 	NodeID          string
 	P2PAddr         string
@@ -189,6 +190,9 @@ func (m *Manager) Inventory() (l1 []string, l2 []string) {
 }
 
 func (m *Manager) LoadLocalManifest(snapshotID string) (*protocol.SnapshotManifest, error) {
+	if !protocol.ValidSnapshotID(snapshotID) {
+		return nil, fmt.Errorf("invalid snapshot ID")
+	}
 	m.mu.RLock()
 	if cached, ok := m.l2Manifests[snapshotID]; ok {
 		m.mu.RUnlock()
@@ -218,6 +222,9 @@ func (m *Manager) LoadLocalManifest(snapshotID string) (*protocol.SnapshotManife
 }
 
 func (m *Manager) ReadLocalChunk(blake3Hash string) ([]byte, error) {
+	if !protocol.ValidChunkHash(blake3Hash) {
+		return nil, fmt.Errorf("invalid chunk digest")
+	}
 	return os.ReadFile(filepath.Join(m.cfg.L2CASDir, storage.ChunkKey(blake3Hash)))
 }
 
@@ -246,6 +253,10 @@ func (m *Manager) IngestRawCheckpoint(ctx context.Context, opts IngestOptions) (
 	)
 	var retErr error
 	defer func() { telemetry.EndSpan(span, retErr) }()
+
+	if !protocol.ValidSnapshotID(opts.SnapshotID) || (opts.ParentSnapshotID != "" && !protocol.ValidSnapshotID(opts.ParentSnapshotID)) {
+		return nil, "", fmt.Errorf("invalid snapshot or parent ID")
+	}
 
 	var parentManifest *protocol.SnapshotManifest
 	var parentPath string
@@ -315,6 +326,10 @@ func (m *Manager) IngestRawCheckpoint(ctx context.Context, opts IngestOptions) (
 	// HotPageIndices is filled later from the read order gVisor actually issues
 	// against the ArenaFS pages file. A build-time scan cannot see that order.
 
+	if err := validateManifestSnapshot(manifest, opts.SnapshotID); err != nil {
+		retErr = err
+		return nil, "", err
+	}
 	manifestURI := m.checkpointManifestURI(opts.SnapshotID)
 	if opts.BeforePublish != nil {
 		if err := opts.BeforePublish(manifest, manifestURI); err != nil {
@@ -404,7 +419,7 @@ func (m *Manager) uploadSnapshotToRemote(ctx context.Context, mf *protocol.Snaps
 	}
 
 	for _, ch := range mf.Chunks {
-		if ch.ZeroChunk || ch.Blake3Hash == "" {
+		if ch.ZeroChunk {
 			continue
 		}
 		key := storage.ChunkKey(ch.Blake3Hash)
@@ -425,6 +440,9 @@ func (m *Manager) uploadSnapshotToRemote(ctx context.Context, mf *protocol.Snaps
 }
 
 func (m *Manager) ResolveManifest(ctx context.Context, snapshotID string) (*protocol.SnapshotManifest, error) {
+	if !protocol.ValidSnapshotID(snapshotID) {
+		return nil, fmt.Errorf("invalid snapshot ID")
+	}
 	if mf, err := m.LoadLocalManifest(snapshotID); err == nil {
 		return mf, nil
 	}
@@ -450,7 +468,7 @@ func validateManifestSnapshot(mf *protocol.SnapshotManifest, snapshotID string) 
 	if mf == nil || mf.SnapshotID != snapshotID {
 		return fmt.Errorf("manifest snapshot ID mismatch: requested %q", snapshotID)
 	}
-	return nil
+	return mf.ValidatePageMap()
 }
 
 func (m *Manager) PrewarmToL1Tmpfs(ctx context.Context, mf *protocol.SnapshotManifest) (path string, err error) {
@@ -480,7 +498,7 @@ func (m *Manager) PrewarmToL1Tmpfs(ctx context.Context, mf *protocol.SnapshotMan
 				return "", err
 			}
 			// Place the sparse backing file on tmpfs so materialization can link it.
-			reader, err := NewLazyPageReader(LazyReaderOptions{Manifest: mf, LocalCASDir: m.cfg.L2CASDir, BackingFile: filepath.Join(tmp, "backing"), RemoteStore: m.cfg.RemoteStore, NodeRPC: m.cfg.NodeRPC, OriginPeerAddr: mf.OriginPeerAddr})
+			reader, err := NewLazyPageReader(LazyReaderOptions{Manifest: mf, LocalCASDir: m.cfg.L2CASDir, BackingFile: filepath.Join(tmp, "backing"), RemoteStore: m.cfg.RemoteStore, NodeRPC: m.cfg.NodeRPC, OriginPeerAddr: m.originPeer(ctx, mf)})
 			if err != nil {
 				return "", err
 			}
@@ -530,6 +548,27 @@ func verifyPinnedCore(dir string, mf *protocol.SnapshotManifest) error {
 		return fmt.Errorf("pinned page image does not match manifest %s", mf.SnapshotID)
 	}
 	return nil
+}
+
+// A restored cluster may reuse an address once recorded in a manifest. Only
+// dial the currently registered origin, and go straight to CAS if it is gone.
+func (m *Manager) originPeer(ctx context.Context, mf *protocol.SnapshotManifest) string {
+	if mf.OriginNodeID == m.cfg.NodeID {
+		return ""
+	}
+	if m.cfg.LookupPeer == nil {
+		return mf.OriginPeerAddr
+	}
+	if mf.OriginNodeID == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, peerTimeout)
+	defer cancel()
+	hb, err := m.cfg.LookupPeer(ctx, mf.OriginNodeID)
+	if err != nil || hb == nil || hb.NodeID != mf.OriginNodeID {
+		return ""
+	}
+	return hb.P2PAddr
 }
 
 func pinPath(root string, mf *protocol.SnapshotManifest) string {
@@ -600,7 +639,7 @@ func (m *Manager) PrepareRestoreView(ctx context.Context, snapshotID, viewID str
 	// Check Tier 2: Are all non-zero chunks already cached in Local L2 CAS?
 	allLocal := true
 	for _, ch := range mf.Chunks {
-		if ch.ZeroChunk || ch.Blake3Hash == "" {
+		if ch.ZeroChunk {
 			continue
 		}
 		if _, statErr := os.Stat(filepath.Join(m.cfg.L2CASDir, storage.ChunkKey(ch.Blake3Hash))); statErr != nil {
@@ -615,16 +654,12 @@ func (m *Manager) PrepareRestoreView(ctx context.Context, snapshotID, viewID str
 	}
 
 	stagingPages := filepath.Join(m.cfg.L2CASDir, "staging", viewID, "backing.pages")
-	peerAddr := mf.OriginPeerAddr
-	if mf.OriginNodeID == m.cfg.NodeID {
-		peerAddr = ""
-	}
 	reader, rErr := NewLazyPageReader(LazyReaderOptions{
 		Manifest:       mf,
 		LocalCASDir:    m.cfg.L2CASDir,
 		BackingFile:    stagingPages,
 		RemoteStore:    m.cfg.RemoteStore,
-		OriginPeerAddr: peerAddr,
+		OriginPeerAddr: m.originPeer(ctx, mf),
 		NodeRPC:        m.cfg.NodeRPC,
 		TraceAccess:    true,
 	})
@@ -774,7 +809,7 @@ func (m *Manager) loadCoreArtifact(ctx context.Context, mf *protocol.SnapshotMan
 	var data bytes.Buffer
 	f, localErr := os.Open(path)
 	if localErr == nil {
-		localErr = copyVerifiedCheckpointBlob(&data, f, blob)
+		localErr = storage.CopyVerifiedBlob(&data, f, blob.key, blob.hash, blob.size)
 		_ = f.Close()
 		if localErr == nil {
 			return data.Bytes(), nil
@@ -789,7 +824,7 @@ func (m *Manager) loadCoreArtifact(ctx context.Context, mf *protocol.SnapshotMan
 		return nil, errors.Join(localErr, err)
 	}
 	defer remote.Close()
-	if err := copyVerifiedCheckpointBlob(&data, remote, blob); err != nil {
+	if err := storage.CopyVerifiedBlob(&data, remote, blob.key, blob.hash, blob.size); err != nil {
 		return nil, errors.Join(localErr, err)
 	}
 	// A read-only or full cache can still serve the verified remote artifact.

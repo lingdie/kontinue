@@ -303,6 +303,7 @@ type RuntimeCatalog interface {
 	Inflight(ctx context.Context, sandboxID string) (int64, error)
 
 	UpsertNodeHeartbeat(ctx context.Context, hb protocol.NodeHeartbeat, ttl time.Duration) error
+	GetNodeHeartbeat(ctx context.Context, node string) (*protocol.NodeHeartbeat, error)
 	ListHealthyNodes(ctx context.Context) ([]protocol.NodeHeartbeat, error)
 
 	SaveIdempotency(ctx context.Context, key string, statusCode int, body []byte, ttl time.Duration) error

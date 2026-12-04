@@ -981,6 +981,17 @@ func (c *MemoryRuntimeCatalog) UpsertNodeHeartbeat(_ context.Context, hb protoco
 	return nil
 }
 
+func (c *MemoryRuntimeCatalog) GetNodeHeartbeat(_ context.Context, node string) (*protocol.NodeHeartbeat, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.nodes[node]
+	if !ok || !time.Now().Before(e.expires) {
+		delete(c.nodes, node)
+		return nil, ErrNotFound
+	}
+	return &e.hb, nil
+}
+
 func (c *MemoryRuntimeCatalog) ListHealthyNodes(_ context.Context) ([]protocol.NodeHeartbeat, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
