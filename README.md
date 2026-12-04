@@ -20,15 +20,45 @@ Use the [Python or TypeScript SDK](sdk/README.md) or the [Go client](pkg/sdk) to
 
 ## Architecture
 
-The API Server manages sandbox lifecycles. The Gateway carries application traffic. A sandbox keeps its ID across suspend and resume, even when the worker, Carrier Pod and IP change.
+A client keeps the same sandbox ID across suspend and resume. The worker, Pod and IP can all change. Two services make that possible. The **API Server** decides where each sandbox runs and records its state. The **Gateway** uses the current route to send commands, files and application traffic to the right instance.
 
 [![Kontinue runtime topology showing clients, the control plane, Kubernetes, worker processes, the guest runtime and storage](docs/images/runtime-topology.png)](docs/images/runtime-topology.png)
 
-**Build a template.** The [template builder](internal/apiserver/template.go) runs the initialization script and requests a kubelet checkpoint. The Kontinue CRI shim forwards the request to the worker. gVisor captures the process state, which workers can cache and restore many times.
+### From a running application to a template
 
-**Create a sandbox.** The API Server records the sandbox in PostgreSQL, [selects a compatible worker](internal/apiserver/placement.go) and reserves a Carrier through Redis. If no suitable Carrier is idle, creation may wait for Kubernetes to provision one. Independently, [Arena](internal/node/arena/manager.go) supplies snapshot data from local memory, local disk, a peer or object storage. A request can therefore get an idle Carrier and still need to fetch snapshot data over the network.
+Consider the [HTTP service in the local example](examples/demo_memory_template.py). At startup it builds a search index in memory and sets a counter to zero. We want each new sandbox to start with that index already built and its own counter.
 
-**Restore and route traffic.** The [worker daemon](internal/node/hydrator/service.go) restores the workload with gVisor. The guest agent `ktd` sets the sandbox identity and credentials before releasing the processes. Once activation succeeds, the API Server publishes the route in Redis. The [Gateway](internal/gateway/proxy.go) forwards traffic directly to the sandbox. If the sandbox is suspended, the Gateway asks the API Server to resume it first.
+When you call `POST /v1/templates`, the [template builder](internal/apiserver/template.go) starts a temporary sandbox from a base image and runs your initialization script. The script decides when the application is ready. In the example it waits for a successful HTTP response. Once the script returns, the API Server requests a checkpoint from kubelet. The Kontinue CRI shim forwards the checkpoint request to the worker daemon, `kontinued`, which invokes gVisor.
+
+The checkpoint includes the process tree and its memory. Arena splits memory into 2 MiB chunks, skips zero chunks and identifies the rest by content hash. A manifest describes how to reconstruct the snapshot. Workers can reuse identical chunks and retrieve missing data from shared object storage. Once the template is ready, the builder can go away.
+
+### What determines startup latency
+
+On `POST /v1/sandboxes`, the API Server records the new sandbox in PostgreSQL and [selects a compatible worker](internal/apiserver/placement.go). Startup latency depends on both Carrier availability and snapshot locality.
+
+**Where can the process run?** Kontinue maintains a pool of generic Carrier Pods through the Kubernetes API. Each idle Carrier already has a Pod IP and a network namespace. The API Server reserves one through Redis. On a pool hit, the request skips Pod creation and network setup. If no suitable Carrier is available, the request may wait for a new Pod.
+
+**Where are the snapshot bytes?** The worker uses [Arena](internal/node/arena/manager.go) to prepare the files that gVisor will read.
+
+| Source | What the worker does |
+| --- | --- |
+| L1 · Local memory | Links the snapshot files already held in tmpfs into a private restore directory. Multiple sandboxes can read the same initial files. |
+| L2 · Local disk | Reconstructs the snapshot from chunks in the local content-addressed store (CAS). |
+| L3 · Peer or object storage | Fetches missing data from another worker or the object store. With ArenaFS, gVisor can start restoring before all memory pages arrive. Accessing a missing page later can incur network latency. |
+
+The [worker daemon](internal/node/hydrator/service.go) then uses `runsc restore` by default in the Carrier's network namespace. Inside the sandbox, [`ktd`](crates/ktd) runs as PID 1. It applies the new instance identity, credentials and environment before letting the application continue. Two copies can now serve the same index while updating their counters independently.
+
+This explains the [first-command benchmark](#benchmarks). Each request had an idle Carrier and an L1 snapshot. The timer still includes placement, process restore, activation and the first command round trip.
+
+### How traffic reaches the sandbox
+
+After the worker confirms activation, the API Server records `RUNNING` in PostgreSQL and publishes the route in Redis. The [Gateway](internal/gateway/proxy.go) resolves the sandbox ID, checks the access token and forwards traffic to the current Pod IP. Commands, file operations and terminal sessions go to `ktd`. Requests for an application port go to the listening service. The API Server stays out of the normal application data path.
+
+### What survives suspend, resume and fork
+
+- **Suspend.** Kontinue drains the route, captures the current process state and records the snapshot before releasing the worker slot. If the counter was seven, the session checkpoint contains seven. The original template still starts at zero.
+- **Resume.** An explicit resume or a request through the Gateway can restore that checkpoint on a compatible worker. The sandbox keeps its ID and gets a new execution ID. Kontinue uses it to reject stale route updates from the previous execution. The next read sees seven.
+- **[Fork](internal/apiserver/fork.go).** Kontinue captures a running parent once or reuses a suspended parent's checkpoint. Each child gets its own sandbox ID, credentials and process memory. Both children start at seven and can diverge. A [shared volume](docs/SHARED_VOLUMES.md) remains shared, so branches that need independent file writes should use separate workspaces.
 
 [Architecture guide](docs/ARCHITECTURE.md) · [Template walkthrough](docs/TEMPLATE_TO_SANDBOX.md) · [Ilograph model](ilograph.yaml)
 

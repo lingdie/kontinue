@@ -20,15 +20,45 @@ Kontinue 在每个节点维护一个 **Carrier Pod 热池**。池里的通用 Po
 
 ## 架构概览
 
-API Server 管理沙箱生命周期，Gateway 转发应用流量。暂停后再恢复，沙箱 ID 保持不变，承载它的节点、Carrier Pod 和 IP 都可以变化。
+客户端始终用沙箱 ID 访问同一个会话。即使暂停后换了一台工作节点，Pod 和 IP 都变了，客户端也可以继续使用原来的 ID。这里有两个入口。**API Server** 负责创建、调度、暂停和恢复沙箱，记录每次执行的状态。**Gateway** 根据当前路由，把命令、文件操作和应用请求发到正在运行的实例。
 
 [![Kontinue 运行时拓扑，展示客户端、控制面、Kubernetes、工作节点、沙箱运行时与存储之间的依赖关系](docs/images/runtime-topology.zh.png)](docs/images/runtime-topology.zh.png)
 
-**构建模板。** [模板构建器](internal/apiserver/template.go)执行初始化脚本，等应用就绪后请求 kubelet 创建检查点。Kontinue CRI shim 将请求转交给节点服务，由 gVisor 保存进程状态。多个节点可以缓存同一份快照，反复用它创建沙箱。
+### 如何把运行中的应用做成模板
 
-**创建沙箱。** API Server 将沙箱记录写入 PostgreSQL，[选择兼容节点](internal/apiserver/placement.go)，通过 Redis 预留一个 Carrier。没有合适的空闲 Carrier 时，可能需要等待 Kubernetes 创建 Pod。快照由 [Arena](internal/node/arena/manager.go) 单独管理，可以从本机内存、本机磁盘、其他节点或对象存储读取。因此，即使命中 Carrier 池，也可能需要通过网络读取快照。
+以[本地示例里的 HTTP 服务](examples/demo_memory_template.py)为例。服务启动时会在内存里建好一份搜索索引，并把计数器设为零。我们希望每个新沙箱都能直接查询这份索引，同时独立计数。
 
-**恢复进程并接入流量。** [节点服务](internal/node/hydrator/service.go)调用 gVisor 恢复沙箱。沙箱内的代理 `ktd` 设置实例身份和凭据，再让进程继续执行。激活成功后，API Server 将路由发布到 Redis。[Gateway](internal/gateway/proxy.go) 查询路由，直接向沙箱转发请求。如果沙箱已暂停，Gateway 会先请求 API Server 恢复沙箱。
+调用 `POST /v1/templates` 后，[模板构建器](internal/apiserver/template.go)从基础镜像启动一个临时沙箱，执行用户提供的初始化脚本。应用何时就绪由脚本决定。示例脚本会探测 HTTP 接口，只有在限定时间内收到成功响应才会继续。脚本执行完毕后，API Server 请求 kubelet 创建检查点。Kontinue CRI shim 将请求转交给工作节点上的守护进程 `kontinued`，由它调用 gVisor 保存进程状态。
+
+检查点包含进程树和进程内存。Arena 将内存按 2 MiB 分块，跳过全零块，按内容哈希存储其余数据块，并用清单记录如何还原快照。相同的数据块可以复用，其他节点缺少的数据可以从共享对象存储读取。模板就绪后，构建它的临时沙箱就可以释放。
+
+### 创建一个沙箱，时间花在哪里
+
+收到 `POST /v1/sandboxes` 请求后，API Server 将新沙箱记录写入 PostgreSQL，并[选择兼容的工作节点](internal/apiserver/placement.go)。启动延迟既取决于节点上有没有空闲的 Carrier，也取决于快照数据离节点有多远。
+
+**节点上有没有可用的 Carrier Pod？** Kontinue 通过 Kubernetes API 在后台维护一批通用 Carrier Pod。每个空闲 Carrier 都已经有自己的 Pod IP 和网络命名空间。API Server 通过 Redis 预留其中一个。命中 Carrier 池就省去了创建 Pod 和配置网络的等待时间。如果没有合适的空闲 Carrier，请求可能需要等待新 Pod 就绪。
+
+**节点从哪里读取快照？** 即使分配到了空闲 Carrier，节点也可能需要跨网络读取快照。[Arena](internal/node/arena/manager.go) 根据数据所在的位置，为 gVisor 准备恢复所需的文件。
+
+| 数据位置 | 节点如何恢复 |
+| --- | --- |
+| L1 · 本机内存 | 快照文件已驻留在 tmpfs 中。节点通过硬链接为本次恢复建立独立目录，多个沙箱可以读取同一份初始文件。 |
+| L2 · 本机磁盘 | 所需数据块都在本地内容寻址存储（CAS）中。节点按清单将它们还原成快照文件。 |
+| L3 · 其他节点或对象存储 | 节点从远端补齐缺失的数据。使用 ArenaFS 时，gVisor 可以在全部内存页到齐前开始恢复。应用稍后访问尚未加载的页面时，仍可能等待网络读取。 |
+
+默认配置下，[节点守护进程](internal/node/hydrator/service.go)在 Carrier 的网络命名空间中通过 `runsc restore` 恢复沙箱。沙箱内的 [`ktd`](crates/ktd) 是 PID 1，负责设置新实例的身份、凭据和环境变量，再让应用继续执行。此时两个沙箱都能查询构建模板时的索引，修改各自的计数器也互不影响。
+
+下文的[首条命令测试](#性能测试)同时命中了 Carrier 池和 L1 缓存。计时仍然包含节点选址、进程恢复、实例激活，以及首条命令的请求和响应。
+
+### 请求如何到达沙箱
+
+节点确认激活成功后，API Server 将 PostgreSQL 中的沙箱状态更新为 `RUNNING`，再向 Redis 发布路由。[Gateway](internal/gateway/proxy.go) 根据沙箱 ID 查到当前 Pod IP，校验访问令牌后直接转发请求。执行命令、读写文件和交互式终端由 `ktd` 处理，发往应用端口的请求则交给监听该端口的服务。正常访问应用时，流量无需经过 API Server。
+
+### 暂停、恢复和分叉分别保留什么
+
+- **暂停。** Kontinue 先停止向当前实例分配新流量，保存进程状态，记录会话快照后再释放节点上的运行槽位。假设计数器已经变成 7，这次快照保存的就是 7。原始模板里的计数器仍然是 0。
+- **恢复。** 客户端可以显式请求恢复，也可以通过 Gateway 的下一次访问触发唤醒。Kontinue 在兼容节点上恢复会话快照，保留沙箱 ID，并为本次运行分配新的执行 ID，防止旧实例迟到的路由更新覆盖当前路由。再次读取计数器，值仍然是 7。
+- **[分叉](internal/apiserver/fork.go)。** 如果父沙箱正在运行，Kontinue 只需捕获一次当前状态。如果已经暂停，可以复用会话快照。每个子沙箱都有独立的 ID、凭据和进程内存。两个分支都从 7 开始，之后各自计数。挂载同一个[共享卷](docs/SHARED_VOLUMES.md)的分支仍会看到彼此写入的文件，需要独立修改文件时应使用不同的工作区。
 
 [详细架构](docs/ARCHITECTURE.zh.md) · [从模板到沙箱](docs/TEMPLATE_TO_SANDBOX.zh.md) · [Ilograph 架构图源文件](ilograph.zh.yaml)
 
