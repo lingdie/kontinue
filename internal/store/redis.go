@@ -38,8 +38,15 @@ if ARGV[2] ~= "" then
     if previous then return previous end
 end
 if redis.call("GET", "kt:pool-writer:" .. KEYS[1]) ~= writer then return nil end
+local preferred=ARGV[4]
 while true do
-    local slotId = redis.call("SPOP", KEYS[1])
+    local slotId
+    if preferred ~= "" and redis.call("SREM",KEYS[1],preferred)==1 then
+        slotId=preferred
+    else
+        slotId=redis.call("SPOP",KEYS[1])
+    end
+    preferred=""
     if not slotId then
         return nil
     end
@@ -253,11 +260,17 @@ func (c *RedisRuntimeCatalog) LookupReservation(ctx context.Context, life string
 	return &reservation, nil
 }
 
+func (c *RedisRuntimeCatalog) ReservePreferredIdleSlot(ctx context.Context, nodeID, tier, life, preferredID string) (*SlotReservation, error) {
+	return c.reserveIdleSlot(ctx, nodeID, tier, life, false, preferredID)
+}
 func (c *RedisRuntimeCatalog) ReserveIdleSlot(ctx context.Context, nodeID, tier, life string, cold bool) (*SlotReservation, error) {
+	return c.reserveIdleSlot(ctx, nodeID, tier, life, cold, "")
+}
+func (c *RedisRuntimeCatalog) reserveIdleSlot(ctx context.Context, nodeID, tier, life string, cold bool, preferredID string) (*SlotReservation, error) {
 	if tier == "" {
 		tier = protocol.DefaultCarrierTier
 	}
-	raw, err := luaClaimIdleSlot.Run(ctx, c.rdb, []string{protocol.IdlePoolKey(nodeID, tier), "kt:placement:" + life}, protocol.RedisPrefixCarrierMeta, life, cold).Text()
+	raw, err := luaClaimIdleSlot.Run(ctx, c.rdb, []string{protocol.IdlePoolKey(nodeID, tier), "kt:placement:" + life}, protocol.RedisPrefixCarrierMeta, life, cold, preferredID).Text()
 	if errors.Is(err, redis.Nil) {
 		return nil, ErrNoIdleCarrierSlot
 	}
@@ -545,4 +558,32 @@ func (c *RedisRuntimeCatalog) GetIdempotency(ctx context.Context, key string) (i
 		return 0, nil, false, err
 	}
 	return env.Status, env.Body, true, nil
+}
+
+var luaReadIdleSlots = redis.NewScript(luaWriterPool + `
+if redis.call("GET","kt:pool-writer:"..KEYS[1])~=writerID() then return {} end
+local result={}
+for _,id in ipairs(redis.call("SRANDMEMBER",KEYS[1],ARGV[2])) do
+  local meta=redis.call("GET",ARGV[1]..id)
+  if meta then table.insert(result,meta) end
+end
+return result`)
+
+func (c *RedisRuntimeCatalog) ListIdleSlots(ctx context.Context, nodeID, tier string, limit int) ([]protocol.CarrierSlot, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	raw, err := luaReadIdleSlots.Run(ctx, c.rdb, []string{protocol.IdlePoolKey(nodeID, tier)}, protocol.RedisPrefixCarrierMeta, limit).StringSlice()
+	if err != nil {
+		return nil, err
+	}
+	slots := make([]protocol.CarrierSlot, 0, len(raw))
+	for _, row := range raw {
+		var slot protocol.CarrierSlot
+		if err := json.Unmarshal([]byte(row), &slot); err != nil {
+			return nil, err
+		}
+		slots = append(slots, slot)
+	}
+	return slots, nil
 }

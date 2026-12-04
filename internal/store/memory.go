@@ -304,6 +304,19 @@ func (m *MemoryMetadataStore) DeleteSnapshot(_ context.Context, snapshotID strin
 	return nil
 }
 
+func (m *MemoryMetadataStore) CreateSandboxFromSnapshot(ctx context.Context, build SandboxIntentBuilder) error {
+	release, err := m.LockSnapshotSet(ctx, false)
+	if err != nil {
+		return err
+	}
+	defer release()
+	sb, err := build(m)
+	if err != nil {
+		return err
+	}
+	return m.CreateSandbox(ctx, sb)
+}
+
 func (m *MemoryMetadataStore) CreateSandbox(_ context.Context, sbx *SandboxRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -435,6 +448,22 @@ func (m *MemoryMetadataStore) CommitFork(_ context.Context, source *SandboxRecor
 	updated.UpdatedAt = time.Now().UTC()
 	m.sandboxes[source.SandboxID] = updated
 	return nil
+}
+
+func (m *MemoryMetadataStore) NodeActivating(_ context.Context, nodeID string) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, s := range m.sandboxes {
+		if (s.State == SandboxStateCreating || s.State == SandboxStateResuming) && s.PendingPlacement != nil && s.PendingPlacement.Slot.NodeID == nodeID {
+			return true, nil
+		}
+	}
+	for _, t := range m.templates {
+		if t.Phase == "Starting" && t.Build != nil && t.Build.Slot.NodeID == nodeID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (m *MemoryMetadataStore) ListSandboxesToSweep(_ context.Context) ([]SandboxRecord, error) {
@@ -868,7 +897,13 @@ func (c *MemoryRuntimeCatalog) LookupReservation(_ context.Context, life string)
 	return &r, nil
 }
 
-func (c *MemoryRuntimeCatalog) ReserveIdleSlot(_ context.Context, nodeID, tier, life string, cold bool) (*SlotReservation, error) {
+func (c *MemoryRuntimeCatalog) ReservePreferredIdleSlot(ctx context.Context, nodeID, tier, life, preferredID string) (*SlotReservation, error) {
+	return c.reserveIdleSlot(ctx, nodeID, tier, life, false, preferredID)
+}
+func (c *MemoryRuntimeCatalog) ReserveIdleSlot(ctx context.Context, nodeID, tier, life string, cold bool) (*SlotReservation, error) {
+	return c.reserveIdleSlot(ctx, nodeID, tier, life, cold, "")
+}
+func (c *MemoryRuntimeCatalog) reserveIdleSlot(ctx context.Context, nodeID, tier, life string, cold bool, preferredID string) (*SlotReservation, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if r, ok := c.reservations[life]; ok {
@@ -882,8 +917,17 @@ func (c *MemoryRuntimeCatalog) ReserveIdleSlot(_ context.Context, nodeID, tier, 
 	if len(list) == 0 {
 		return nil, ErrNoIdleCarrierSlot
 	}
-	slot := list[len(list)-1]
-	c.idlePools[k] = list[:len(list)-1]
+	last := len(list) - 1
+	if preferredID != "" {
+		for i := range list {
+			if list[i].SlotID == preferredID {
+				list[i], list[last] = list[last], list[i]
+				break
+			}
+		}
+	}
+	slot := list[last]
+	c.idlePools[k] = list[:last]
 	c.usedSlots[slot.SlotID] = life
 	r := SlotReservation{Slot: slot, Cold: cold, Writer: memoryWriter}
 	if life != "" {
@@ -1076,4 +1120,14 @@ func (c *MemoryRuntimeCatalog) GetIdempotency(_ context.Context, key string) (in
 		return 0, nil, false, nil
 	}
 	return e.status, append([]byte(nil), e.body...), true, nil
+}
+
+func (c *MemoryRuntimeCatalog) ListIdleSlots(_ context.Context, nodeID, tier string, limit int) ([]protocol.CarrierSlot, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	pool := c.idlePools[protocol.IdlePoolKey(nodeID, tier)]
+	if limit <= 0 {
+		return nil, nil
+	}
+	return slices.Clone(pool[:min(len(pool), limit)]), nil
 }

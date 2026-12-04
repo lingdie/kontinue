@@ -243,13 +243,23 @@ type WebhookDelivery struct {
 	Failures           int
 }
 
+// SandboxSources resolves the template, snapshot, and legacy owner of a creation intent.
+type SandboxSources interface {
+	GetTemplate(ctx context.Context, templateID string) (*TemplateRecord, error)
+	GetSnapshot(ctx context.Context, snapshotID string) (*SnapshotRecord, error)
+	GetSandbox(ctx context.Context, sandboxID string) (*SandboxRecord, error)
+}
+
+type SandboxIntentBuilder func(SandboxSources) (*SandboxRecord, error)
+
 // MetadataStore persists durable templates, snapshots, and sandbox lifecycles (PostgreSQL).
 type MetadataStore interface {
+	SandboxSources
+	CreateSandboxFromSnapshot(ctx context.Context, build SandboxIntentBuilder) error
 	Ping(context.Context) error
 	Migrate(ctx context.Context) error
 
 	CreateTemplate(ctx context.Context, tpl *TemplateRecord) error
-	GetTemplate(ctx context.Context, templateID string) (*TemplateRecord, error)
 	SaveTemplateBuild(ctx context.Context, tpl *TemplateRecord) error
 	ListPendingTemplateIDs(ctx context.Context) ([]string, error)
 	ListTemplates(ctx context.Context) ([]TemplateRecord, error)
@@ -261,7 +271,6 @@ type MetadataStore interface {
 	CreateSnapshot(ctx context.Context, snap *SnapshotRecord) error
 	ClaimSnapshot(ctx context.Context, c SnapshotCapture) (published bool, err error)
 	PublishSnapshot(ctx context.Context, c SnapshotCapture, snap *SnapshotRecord, event WebhookBuilder) error
-	GetSnapshot(ctx context.Context, snapshotID string) (*SnapshotRecord, error)
 	MarkSnapshotSuperseded(ctx context.Context, snapshotID string) error
 	ListGCandidateSnapshots(ctx context.Context) ([]SnapshotRecord, error)
 	ListAllSnapshots(ctx context.Context) ([]SnapshotRecord, error)
@@ -269,7 +278,6 @@ type MetadataStore interface {
 	DeleteSnapshot(ctx context.Context, snapshotID string) error
 
 	CreateSandbox(ctx context.Context, sbx *SandboxRecord) error
-	GetSandbox(ctx context.Context, sandboxID string) (*SandboxRecord, error)
 	ListSandboxes(ctx context.Context) ([]SandboxRecord, error)
 	ListSandboxPage(ctx context.Context, q SandboxPageQuery) ([]SandboxRecord, string, error)
 	SandboxNamesTaken(ctx context.Context, ids []string) (bool, error)
@@ -280,6 +288,7 @@ type MetadataStore interface {
 	GetForkReceipt(ctx context.Context, sourceID, requestKey string) (*ForkReceipt, error)
 	SaveSandbox(ctx context.Context, sbx *SandboxRecord) error
 	SaveSandboxWithEvent(ctx context.Context, sbx *SandboxRecord, event WebhookBuilder) error
+	NodeActivating(ctx context.Context, nodeID string) (bool, error)
 	ListSandboxesToSweep(ctx context.Context) ([]SandboxRecord, error)
 	DeleteSandbox(ctx context.Context, sandboxID string) error
 	DeleteSandboxWithEvent(ctx context.Context, sandboxID string, event WebhookEvent) (queued bool, err error)
@@ -319,6 +328,7 @@ type RuntimeCatalog interface {
 	WriterID(context.Context) (string, error)
 	LookupReservation(ctx context.Context, lifecycle string) (*SlotReservation, error)
 	ReserveIdleSlot(ctx context.Context, nodeID, tier, lifecycle string, cold bool) (*SlotReservation, error)
+	ReservePreferredIdleSlot(ctx context.Context, nodeID, tier, lifecycle, preferredID string) (*SlotReservation, error)
 	ExpectColdCarrier(ctx context.Context, lifecycle, slotID string, ttl time.Duration) error
 	ExpectedColdCarrier(ctx context.Context, lifecycle string) (string, error)
 	FinishReservation(ctx context.Context, lifecycle string, returnUnused bool) error
@@ -329,6 +339,7 @@ type RuntimeCatalog interface {
 	RegisterColdCarrier(ctx context.Context, slot protocol.CarrierSlot, lifecycle, writer string) (published bool, err error)
 	RemoveIdleSlot(ctx context.Context, slot protocol.CarrierSlot) error
 	ClaimIdleSlot(ctx context.Context, nodeID, tier string) (*protocol.CarrierSlot, error)
+	ListIdleSlots(ctx context.Context, nodeID, tier string, limit int) ([]protocol.CarrierSlot, error)
 	CountIdleSlots(ctx context.Context, nodeID, tier string) (int, error)
 
 	PublishRoute(ctx context.Context, route protocol.RouteRecord) error

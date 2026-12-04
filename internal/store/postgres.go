@@ -340,9 +340,13 @@ func (s *PostgresMetadataStore) CreateTemplate(ctx context.Context, tpl *Templat
 }
 
 func (s *PostgresMetadataStore) GetTemplate(ctx context.Context, templateID string) (*TemplateRecord, error) {
+	return postgresSandboxSources{s.pool}.GetTemplate(ctx, templateID)
+}
+
+func (s postgresSandboxSources) GetTemplate(ctx context.Context, templateID string) (*TemplateRecord, error) {
 	var t TemplateRecord
 	var details []byte
-	err := s.pool.QueryRow(ctx, `
+	err := s.db.QueryRow(ctx, `
 		SELECT template_id, name, base_image, warmup_script, tier, pin_in_l1_tmpfs,
 		       trace_hot_pages, phase, golden_snapshot_id, status_message, created_at, updated_at, build, tenant_id, details
 		FROM kt_templates WHERE template_id = $1`, templateID,
@@ -451,15 +455,20 @@ func (s *PostgresMetadataStore) LockSnapshotSet(ctx context.Context, exclusive b
 		defer cancel()
 		_ = tx.Rollback(clean)
 	}
-	query := "SELECT pg_advisory_xact_lock_shared($1)"
-	if exclusive {
-		query = "SELECT pg_advisory_xact_lock($1)"
-	}
-	if _, err := tx.Exec(ctx, query, advisoryKey("snapshot-publications")); err != nil {
+	if err := lockSnapshotSet(ctx, tx, exclusive); err != nil {
 		release()
 		return nil, err
 	}
 	return release, nil
+}
+
+func lockSnapshotSet(ctx context.Context, tx pgx.Tx, exclusive bool) error {
+	query := "SELECT pg_advisory_xact_lock_shared($1)"
+	if exclusive {
+		query = "SELECT pg_advisory_xact_lock($1)"
+	}
+	_, err := tx.Exec(ctx, query, advisoryKey("snapshot-publications"))
+	return err
 }
 
 func (s *PostgresMetadataStore) CreateSnapshot(ctx context.Context, snap *SnapshotRecord) error {
@@ -492,10 +501,14 @@ func insertSnapshot(ctx context.Context, db sqlExecutor, snap *SnapshotRecord) e
 }
 
 func (s *PostgresMetadataStore) GetSnapshot(ctx context.Context, snapshotID string) (*SnapshotRecord, error) {
+	return postgresSandboxSources{s.pool}.GetSnapshot(ctx, snapshotID)
+}
+
+func (s postgresSandboxSources) GetSnapshot(ctx context.Context, snapshotID string) (*SnapshotRecord, error) {
 	var snap SnapshotRecord
 	var kindStr string
 	var fpRaw []byte
-	err := s.pool.QueryRow(ctx, `
+	err := s.db.QueryRow(ctx, `
 		SELECT snapshot_id, tenant_id, owner_bound, kind, template_id, source_sandbox_id, parent_snapshot_id,
 		       base_image, manifest_uri, origin_node_id, origin_peer_addr,
 		       total_memory_bytes, dirty_memory_bytes, dirty_chunks, reused_chunks,
@@ -622,6 +635,31 @@ func (s *PostgresMetadataStore) DeleteSnapshot(ctx context.Context, snapshotID s
 	return err
 }
 
+// Both the ordinary metadata pool and a creation transaction can read sources.
+type postgresSandboxSources struct {
+	db interface {
+		QueryRow(context.Context, string, ...any) pgx.Row
+	}
+}
+
+// Keep the GC read lock, source queries and reference insert on one connection.
+// A collector waiting for an exclusive lock observes the committed reference.
+func (s *PostgresMetadataStore) CreateSandboxFromSnapshot(ctx context.Context, build SandboxIntentBuilder) error {
+	return pgx.BeginFunc(ctx, s.snapshotLocks, func(tx pgx.Tx) error {
+		if err := lockSnapshotSet(ctx, tx, false); err != nil {
+			return err
+		}
+		sb, err := build(postgresSandboxSources{tx})
+		if err != nil {
+			return err
+		}
+		if err := lockOwnedVolumes(ctx, tx, sb.TenantID, sb.volumeIDs()); err != nil {
+			return err
+		}
+		return insertSandbox(ctx, tx, sb)
+	})
+}
+
 func (s *PostgresMetadataStore) CreateSandbox(ctx context.Context, sbx *SandboxRecord) error {
 	return s.writeWithVolumes(ctx, sbx, insertSandbox, nil)
 }
@@ -653,8 +691,12 @@ func insertSandbox(ctx context.Context, db sqlExecutor, sbx *SandboxRecord) erro
 }
 
 func (s *PostgresMetadataStore) GetSandbox(ctx context.Context, sandboxID string) (*SandboxRecord, error) {
+	return postgresSandboxSources{s.pool}.GetSandbox(ctx, sandboxID)
+}
+
+func (s postgresSandboxSources) GetSandbox(ctx context.Context, sandboxID string) (*SandboxRecord, error) {
 	var raw []byte
-	err := s.pool.QueryRow(ctx, `SELECT payload_json FROM kt_sandboxes WHERE sandbox_id = $1`, sandboxID).Scan(&raw)
+	err := s.db.QueryRow(ctx, `SELECT payload_json FROM kt_sandboxes WHERE sandbox_id = $1`, sandboxID).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -766,6 +808,18 @@ func (s *PostgresMetadataStore) CommitFork(ctx context.Context, source *SandboxR
 		updated.PendingFork = nil
 		return updateSandbox(ctx, tx, &updated)
 	})
+}
+
+// NodeActivating reads the placement committed before the worker RPC. The
+// replenishment leader may be on a different replica from the request.
+func (s *PostgresMetadataStore) NodeActivating(ctx context.Context, nodeID string) (bool, error) {
+	var active bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (
+  SELECT 1 FROM kt_sandboxes WHERE state IN ($2, $3) AND payload_json->'pendingPlacement'->'slot'->>'nodeId' = $1
+ ) OR EXISTS (
+  SELECT 1 FROM kt_templates WHERE build IS NOT NULL AND phase='Starting' AND build->'slot'->>'nodeId' = $1
+ )`, nodeID, SandboxStateCreating, SandboxStateResuming).Scan(&active)
+	return active, err
 }
 
 func (s *PostgresMetadataStore) ListSandboxesToSweep(ctx context.Context) ([]SandboxRecord, error) {
