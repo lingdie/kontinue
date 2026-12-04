@@ -114,7 +114,7 @@ flowchart TB
 
 Owns the lifecycle API: bake a template, clone a sandbox (1-to-N), suspend, resume, fork (1-to-K), and delete. Requests can carry `Idempotency-Key`. Every route mutation is fenced by a monotonic `ExecutionID`.
 
-Placement reads node heartbeats from Redis, rejects incompatible hardware, and ranks an origin-node L2 hit above an L1 tmpfs hit above free memory. A Redis Lua `SPOP` claims an idle Carrier slot. The API then calls `ActivateSlot` on that node.
+On a template or snapshot create, one PostgreSQL transaction reads the source metadata, checks volume ownership and writes the unassigned sandbox intent. Its shared snapshot lock protects the selected source from collection until the insert commits. The API ranks compatible workers by snapshot locality and memory headroom. An eligible worker with capacity claims the job before the API reserves a warm Carrier. By default each worker admits eight activations, including up to four simultaneous native restores. Operators can set these independently with `--activation-concurrency` and `--native-restore-concurrency`. The API returns the connection before waiting for a worker or guest. After restore, it verifies the lifecycle, execution and slot before publishing the result.
 
 On a cold activation, the API persists the execution intent and starts or reuses its Carrier under the lifecycle lock. It gives the PostgreSQL connection back while it waits for readiness. The worker can reserve the Carrier for the expected lifecycle. The API reacquires the lock and verifies the record before proceeding. Deletion can cancel the expectation or release the unused reservation while activation waits.
 
@@ -168,7 +168,7 @@ It does not place sandboxes across the cluster and it does not talk to PostgreSQ
 
 Binds `RuntimeClass: kontinue-gvisor`. Injects `--overlay2=root:self` and `--network=host` inside the Carrier netns so the restored process owns that Pod IP. `start` is rewritten to `runsc restore --image-path=<arena-view> --background=true --direct-io=off`. Checkpoint forces `--compression=none`.
 
-After start, a detached `runsc wait --restore` runs. When it returns, gVisor has not necessarily read every page, so the callback does not unmount ArenaFS. The view stays until `ReleaseSlot`. A later fault still comes from MinIO or the local chunk cache.
+Set `KONTINUE_TRACE_RESTORE_WAIT=1` on the worker to collect the optional `runsc.wait_restore_complete` span with a background `runsc wait --restore` process. The worker retains the restore view until `ReleaseSlot` so later page faults can still use ArenaFS.
 
 ### 4.6 `ktd`
 

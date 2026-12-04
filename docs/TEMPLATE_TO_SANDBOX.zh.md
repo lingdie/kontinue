@@ -76,6 +76,8 @@ sequenceDiagram
 
 `CarrierPoolReplenisher` 在沙箱节点上维护轻量级的 Carrier Pod。每个 Pod 均已提前分配 Kubelet `podUID`、CNI `eth0`、Pod IP 以及 `NetNSPath`。`CarrierPodWatcher` 会将就绪的 Pod 写入 `kt:pool:idle:{node}:{tier}`。
 
+节点有前台激活时，补池器通过 `--active-refill-limit`（默认 2）限制该节点正在启动的备用 Carrier 总数，各 tier 共用额度。Pod 进入 Ready 后释放额度；激活结束后，后续巡检可补齐剩余缺口。冷请求仍可立即创建自己专用的 Carrier。
+
 `CreateSandbox` 加载黄金快照、分配沙箱 ID、将 `ExecutionID` 设为 1 并签发访问令牌。随后 `SelectAndClaimSlot` 执行以下逻辑：
 
 | 检查项 | 行为 |

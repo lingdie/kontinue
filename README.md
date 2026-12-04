@@ -1,6 +1,44 @@
 # Kontinue
 
-Kontinue runs agent code in gVisor sandboxes on Kubernetes. It can take a checkpoint **after an application has warmed up** and use that memory template to start independent sandboxes. A Python service can load an index once, and every clone can serve its first query from that initialized process. Kontinue also supports suspending, resuming, and forking running sandboxes.
+English · [简体中文](README.zh.md) · [Documentation source](https://github.com/lingdie/kontinue-website)
+
+Kontinue runs stateful agent sandboxes on Kubernetes. Its default gVisor platform, `systrap`, works on Linux workers without `/dev/kvm`. A sandbox can mount an NFS workspace, suspend on one worker, and resume on a compatible worker with its process memory intact. You can also fork a running sandbox or capture an initialized application as a reusable memory template. [Kubernetes installation](deploy/production/README.md) · [Two-worker NFS recovery test](docs/SHARED_VOLUMES.md#mount-loss-and-worker-upgrade-verification)
+
+## Kontinue, OpenSandbox and E2B
+
+Deployment and feature details were checked against the linked documentation on December 3, 2026.
+
+### Deployment
+
+| Platform | Where it runs | What the sandbox worker needs |
+| --- | --- | --- |
+| Kontinue | Self-hosted Kubernetes. The Helm chart uses PostgreSQL, Redis and S3-compatible storage. | Operator-managed Linux nodes with gVisor, containerd and the Kontinue CRI shim. The default `systrap` path works without nested virtualization. [Worker setup](deploy/production/README.md#prepare-the-cluster) |
+| OpenSandbox | Self-hosted Docker or Kubernetes, with a choice of runtimes. | Ordinary containers and gVisor with `systrap` can run without KVM. The Firecracker-backed Fast Sandbox runtime requires workers with `/dev/kvm`. [Runtime options](https://open-sandbox.ai/guides/secure-container) · [Firecracker requirements](https://open-sandbox.ai/architecture/fast-sandbox/firecracker) |
+| E2B | Managed cloud, managed BYOC in your VPC, or the self-hosted E2B Runtime. | E2B manages the hosts for its cloud service. Self-hosting its Firecracker runtime requires Linux hosts with KVM access. [BYOC](https://docs.e2b.dev/byoc.md) · [Self-hosting requirements](https://github.com/e2b-dev/runtime/blob/main/DEV-LOCAL.md) |
+
+Restoring a process from memory requires the destination to match the source architecture, CPU profile and runsc version. [Restore compatibility](deploy/production/README.md#upgrade-workers-with-active-guests)
+
+### Features
+
+| Capability | Kontinue | OpenSandbox | E2B |
+| --- | --- | --- | --- |
+| Resume with process memory | gVisor checkpoint and restore on compatible workers | Fast Sandbox restores VM memory. BatchSandbox's default snapshot saves the root filesystem. Its optional QEMU mode also saves guest memory. [Pause and resume](https://open-sandbox.ai/guides/pause-resume) | Pause and resume preserve memory and files. [Persistence](https://docs.e2b.dev/sandbox/persistence.md) |
+| Branch a running sandbox | One fork request creates multiple children with individual CPU and memory limits. [Fork API](internal/apiserver/fork.go) | Fast Sandbox can capture a running sandbox and create new sandboxes from that snapshot. [Snapshot workflow](https://open-sandbox.ai/architecture/fast-sandbox/checkpoints) | One fork call creates multiple children from one live snapshot. [Fork API](https://docs.e2b.dev/sandbox/fork.md) |
+| Shared files across sandboxes | Workers mount the same NFS export. Sandboxes can mount a volume read/write or read-only. [Two-worker NFSv4.0 test](docs/SHARED_VOLUMES.md#recorded-workload-on-2026-12-01) | Kubernetes container workloads can mount persistent volume claims. The Fast Sandbox adapter currently rejects volume mounts. [Volume support by backend](https://open-sandbox.ai/architecture/#_5-3-volumes) | E2B Volumes can be shared across sandboxes and are in private beta. [Volumes](https://docs.e2b.dev/volumes.md) |
+| GPU inside the sandbox | CPU-only today. [Current scope](docs/ARCHITECTURE.md) | The Kubernetes container backend maps GPU requests to extended resources on GPU-equipped nodes. [Kubernetes runtime](https://open-sandbox.ai/architecture/#_4-2-kubernetes-runtime) | CPU-only, including BYOC. [GPU FAQ](https://docs.e2b.dev/faq/gpu-support.md) |
+
+### Performance
+
+The M1 benchmark times what a client waits for, from submitting a create request until the guest answers an HTTP probe through the gateway. Each deployment ran three rounds of 200 attempts in waves of ten. Percentiles pool the successful attempts across all three rounds.
+
+| M1 deployment | Successful / attempted | P50 (ms) | P90 (ms) | P99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Kontinue on gVisor | 600 / 600 | 329.4 | 641.6 | 1,021.7 |
+| OpenSandbox Fast Sandbox on Firecracker | 596 / 600 | 637.8 | 866.5 | 1,495.4 |
+
+Kontinue ran on a 4-vCPU GitHub-hosted VM. OpenSandbox ran on a 96-logical-CPU KVM host. The guest images, SDKs and network policies also differed. OpenSandbox had the lower P99 in two of the three individual rounds. [Reproduce the M1 workload](benchmark/README.md#opensandbox-m1-workload)
+
+**E2B ran a different workload.** Its published test measured 50 ms for warm, sequential starts with E2B Embed on a dual-socket NVIDIA Vera server. A comparison with the M1 figures would require an E2B run at the same concurrency and guest HTTP readiness boundary. [E2B test methodology](https://e2b.dev/resources/nvidia-vera-brings-faster-compute-to-e2b-sandboxes)
 
 ## One memory template, two sandboxes
 
@@ -131,7 +169,7 @@ To restrict a single sandbox, send an authenticated `POST /v1/sandboxes` with it
 
 ```json
 {
-  "baseImage": "docker.io/kontinue/python-agent:dev",
+  "baseImage": "ghcr.io/lingdie/kontinue/python-agent:dev",
   "egressPolicy": {
     "allow": [{"cidr": "192.0.2.10/32", "protocol": "tcp", "ports": [443]}]
   }
@@ -329,7 +367,3 @@ The development standards document lists the milestone gate, which includes the 
 The implemented path covers template bake, memory-snapshot clone, exec, files, WebSocket PTY, suspend, resume, fork, and cross-node restore through MinIO. Per-request CPU and memory limits apply to the host cgroup. User processes run as uid 1000 and cannot become root through a user namespace.
 
 Workers enforce cluster, tenant and per-sandbox egress allowlists. Cold-start tuning is ongoing. [Progress ledger](docs/PLAN.md) · [Architecture](docs/ARCHITECTURE.md) · [Template-to-sandbox path](docs/TEMPLATE_TO_SANDBOX.md) · [Development standards](docs/DEVELOPMENT_STANDARDS.md)
-
-## Community
-
-[LINUX DO](https://linux.do/) · Chinese developer community

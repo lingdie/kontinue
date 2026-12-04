@@ -18,7 +18,7 @@ Prepare each Linux sandbox worker before setting its `kontinue.sh/memory-ckpt-re
 - Set the L1 tmpfs size within the worker memory budget. The worker checks available blocks and inodes before prewarming a template. Under pressure it evicts the least recently used idle pins. Active restore views retain their hardlinks across controller restarts. If the pinned working set leaves insufficient space, the snapshot stays available through the lower storage tiers.
 - Size local storage for active restore views, checkpoint staging and locally captured objects. Budget space for concurrent runtime images and their staged copies. Once a capture has a durable local receipt, the worker releases its raw images even if the object store is unavailable. Workers keep replaceable peer and object-store downloads under `/var/lib/kontinue-arena/cas/page-cache`. A dedicated filesystem mounted there before worker startup limits their total disk usage. On the cache filesystem, the worker starts reclaiming pages when available blocks or inodes fall below roughly 10% and aims to recover 20% headroom. The collector leaves captured objects, journals and active views in place. [Disk pressure and recovery drill](../../docs/NODE_RECOVERY.md#downloaded-page-cache)
 - Mount the same read/write filesystem at `worker.sharedVolumeRoot` on every eligible node and make this mount persistent across reboots. Provision a regular file named `.kontinue-volume-store` at the root of that filesystem. Write one unique, stable lowercase DNS label, such as a generated UUID, followed by a newline. Set `worker.volumeStoreID` to the same value. Create this marker once on the mounted storage and include it in backups. Verify the export from each worker before labeling it. The node's Linux userland must provide `unshare`, `mount` and `sh` for the private bind mounts used during guest start and restore. Use the cross-node workload to verify guest writes, atomic rename, ownership and permissions on the chosen filesystem. [Shared volume qualification](../../docs/SHARED_VOLUMES.md)
-- Publish the four release images by digest for the architectures in the cluster. The API also needs a guest base image containing `ktd` available to the worker runtime. Configure private pull credentials for chart workloads through `imagePullSecrets`. Configure Carrier image pulls on the default ServiceAccount in `kontinue-sandboxes` or through the node's registry integration. [Guest and Carrier setup](../../README.md#local-kind-cluster)
+- Use the four platform image digests from a build matching this chart and the architectures in the cluster. [Image names and build workflow](../../build/README.md) The API also needs a guest base image containing `ktd` available to the worker runtime. Configure private pull credentials for chart workloads through `imagePullSecrets`. Configure Carrier image pulls on the default ServiceAccount in `kontinue-sandboxes` or through the node's registry integration. [Guest and Carrier setup](../../README.md#local-kind-cluster)
 
 Provide a writable PostgreSQL database and Redis primary with TLS. Ensure the database user can create and migrate the Kontinue schema. Set Redis ACLs for Kontinue's catalog and its writer/readiness checks. Workers use `SET` with expiry and `GETRANGE` on `kt:prefetch:*` to share optional ArenaFS read-ahead hints. The local hint cache also works when Redis cannot serve these keys. Give the API and workers access to a private S3-compatible bucket or prefix. The worker writes and reads checkpoint objects, and the API reads and collects them. [Database failover drills](../../docs/DISASTER_RECOVERY.md) · [Snapshot storage permissions](../../README.md#private-snapshot-storage-on-kubernetes)
 
@@ -47,10 +47,10 @@ Set the following in a site values file. Substitute the actual 64-character hexa
 
 ```yaml
 images:
-  apiserver: registry.example/kontinue/apiserver@sha256:<digest>
-  gateway: registry.example/kontinue/gateway@sha256:<digest>
-  worker: registry.example/kontinue/worker@sha256:<digest>
-  carrier: registry.example/kontinue/carrier@sha256:<digest>
+  apiserver: ghcr.io/lingdie/kontinue/kontinue-apiserver@sha256:<digest>
+  gateway: ghcr.io/lingdie/kontinue/kontinue-gateway@sha256:<digest>
+  worker: ghcr.io/lingdie/kontinue/kontinued@sha256:<digest>
+  carrier: ghcr.io/lingdie/kontinue/carrier@sha256:<digest>
 worker:
   volumeStoreID: <identifier-from-the-mounted-filesystem>
 postgres:
@@ -72,6 +72,12 @@ kubectl -n kontinue-system get deploy,daemonset,poddisruptionbudget,pods
 ```
 
 Compare each DaemonSet's desired and ready counts with the number of prepared nodes. Check `/readyz` on the API at port 8081 and on the gateway at port 8080 using HTTPS and the corresponding serving CA. The default is two replicas of each. Pods prefer different hostnames and each disruption budget permits one unavailable replica. Configure external routing with HTTPS upstreams and certificate name verification. Size replica counts, resource requests, worker storage and placement for the actual workload.
+
+### Pre-restore a frequently used golden snapshot
+
+Set `worker.preparedGuests.count` to the desired number of frozen guests per node and supply the published golden memory snapshot's `snapshotID` and `manifestDigest` under `worker.preparedGuests`. Use the template API's `goldenSnapshotId` and the matching publication's `kt_snapshots.manifest_digest` from the control-plane catalog when preparing the deployment values. The default count is zero. Pin the golden snapshot in each eligible worker's L1 arena. Reconfigure the snapshot ID and digest together when publishing a new template version.
+
+Each worker uses up to two background restores and gives foreground activations priority. An idle guest occupies runtime memory and a private view until the API reserves its Carrier. The worker applies the execution's network policy, rotates identity and credentials, and thaws the guest on assignment. Explicit quotas, mounted volumes and requests for other snapshots follow ordinary activation. Inspect the `hydrator.prepared_guest` attribute on the activation trace to count hits.
 
 ### Upgrade workers with active guests
 

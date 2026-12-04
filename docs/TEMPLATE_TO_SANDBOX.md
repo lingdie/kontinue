@@ -74,6 +74,8 @@ Tenant secrets such as `OPENAI_API_KEY` are not in `pages.img`. `POST /internal/
 
 `CarrierPoolReplenisher` keeps light Carrier Pods on sandbox nodes. Each pod already has a Kubelet `podUID`, a CNI `eth0`, a Pod IP, and a `NetNSPath`. `CarrierPodWatcher` inserts ready pods into `kt:pool:idle:{node}:{tier}`.
 
+During a foreground activation, `--active-refill-limit` (default 2) caps how many spare Carriers the replenisher admits per node across tiers. Each spare occupies a slot until its Pod is Ready. The next pool sweep can fill the remaining deficit once activations finish. A cold request can still create its own dedicated Carrier.
+
 `CreateSandbox` loads the golden snapshot, allocates a sandbox id, sets `ExecutionID` to 1, and mints an access token. `SelectAndClaimSlot` then:
 
 | Check | Behavior |

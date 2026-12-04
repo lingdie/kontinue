@@ -1,8 +1,37 @@
 # Kontinue 分阶段计划与进度账本
 
-> 英文原版见 [PLAN.md](./PLAN.md)。
->
-> 本文档为可执行计划与进度账本，与实际代码保持一致。请结合 [ARCHITECTURE.zh.md](./ARCHITECTURE.zh.md) 与 [DEVELOPMENT_STANDARDS.zh.md](./DEVELOPMENT_STANDARDS.zh.md) 一同阅读。
+> 本轮优先级见下方迭代路线。第 0 节起按日期保留历次设计与实测记录。[英文进度账本](./PLAN.md) · [架构](./ARCHITECTURE.zh.md) · [开发规范](./DEVELOPMENT_STANDARDS.zh.md)
+
+---
+
+## 2026-12-03 迭代路线
+
+**建议本轮交付一个能长期运行有状态 Agent 的 Kubernetes 试点。** 使用者能从预热的 Python 模板创建沙箱，在兼容节点上从挂起点继续执行，还能从同一现场分叉两个独立分支。维护者需要知道中断后能恢复到哪个数据点、单节点能承受多少持续流量，以及需要预留多少磁盘。下列周次按一个后端小组估算，目标集群与业务负载仍待选定。
+
+基线取本地 `main@66df5b8` 和 12 月 3 日工作区。模板克隆、挂起、跨节点恢复、分叉和共享卷均已有实现和演练。旧账本里列为待办的出站白名单已在 Linux worker 安装，Webhook 投递也已使用数据库队列和租约领取消费。当前补池改动及两份 C16 报告尚未提交，按候选方案评估。[激活实现](../internal/apiserver/activation.go) · [分叉实现](../internal/apiserver/fork.go) · [出站规则安装](../internal/egress/namespace_linux.go) · [Webhook 队列](../internal/store/webhook_queue.go) · [共享卷实测](./SHARED_VOLUMES.md)
+
+### 第 1 周 · 修复检查点重放，建立回归基线
+
+- **第一项改动**是在 `TestPublishedCheckpointRecoversBeforeReceiptCommit` 增加“属主回执已落盘，本地 manifest 被截断，控制器重启”的回归，再修复 `RecoverCheckpoint`。当前函数先读本地清单，解析出错即返回，甚至还没有检查远端。分别验证远端已发布、远端未发布但暂存对象齐全两种情况。两者都应恢复原快照 ID，在兼容节点核对 PID 与内存摘要。另加有效清单与回执摘要冲突的用例，断言明确报错并保留两份证据。[重放入口](../internal/node/arena/checkpoint.go) · [属主回执测试](../internal/node/hydrator/checkpoint_test.go) · [双节点 capture-scratch 演练](../hack/test-node-recovery.py)
+- 同期隔离 PostgreSQL 和 Redis 集成测试的固定 ID、事件和槽位。在同一套可丢弃的依赖上连续跑两轮，再并行跑两份，各轮只清理自己的数据。为核心 Go、Rust 和部署代码的 PR 接入快速回归，保留真实 Kind 故障演练作发布验收。现有 benchmark 工作流的 push 触发范围主要是压测工具自身。[固定卷与分叉夹具](../internal/store/volume_refs_test.go) · [存储测试](../internal/store/store_test.go) · [现有 CI](../.github/workflows/benchmark.yml)
+
+### 第 2–3 周 · 给节点本地数据设容量上限
+
+- 先统计本地产生的分片、快照目录和释放回执各占多少字节与 inode，建立存活引用。现有回收器会清理下载到 `page-cache` 的页，捕获写入的 `cas/chunks`、快照文件及执行回执有各自的恢复责任。先输出一次模拟回收清单，再回收已证明可重建或已失去引用的数据。回执保留期应覆盖重试窗口，并保住旧请求对新执行代的隔离。[节点缓存](../internal/node/arena/page_cache.go) · [执行归属与回执](../internal/node/hydrator/ownership.go) · [Pod UID 退役记录](../internal/node/hydrator/retirement.go)
+- **验收**用固定活跃沙箱数循环创建、挂起、恢复和删除，在预算磁盘上记录高低水位、inode 和重启耗时。可回收空间应回到预算内。暂停对象存储、在回收中途重启，再验证待发布快照、共享页、活动恢复和迟到的释放请求。仅本地可用的数据占满预算时，应报告容量不足并保留可恢复数据。[已有磁盘压力演练](./NODE_RECOVERY.md#downloaded-page-cache)
+
+### 第 2–4 周 · 定出并发容量与默认补池策略
+
+- 这项可与磁盘工作并行。以“提交 create 到经 Gateway 收到正确的首条命令输出”为主指标。在两个共享一台 VM 的 arm64 Kind worker 上，全热 C16 正常巡检组每策略 192 个样本，旧策略与限 2 个在途备用 Pod 的 P95 分别为 **616.1 ms 和 852.6 ms**。强制重叠组每策略 256 个样本，分别为 687.7 ms 和 781.1 ms，差值区间跨零。另一配对实验把生命周期锁连接从 12 增至 24，连接等待 P95 从 288.8 ms 降至 6.8 ms，首条命令 P95 却从 650.4 ms 升至 2,890.3 ms。当前发布建议沿用已提交的补池行为，保留候选改动用于对照。
+- 固定模板、运行时、池深和硬件，逐次只改一个变量。分别测全热 C1/4/8/16、耗尽池后的冷回退、不等池回满的持续混合负载。复用现有基准，把连接等待、节点激活排队、原生 restore、首条命令串到同一请求，输出成功率、P50/P95/P99、吞吐、冷回退率和恢复空闲水位耗时。优先验证按 worker 限制同时激活数，保留执行代与路由发布约束。[基准入口](../benchmark/bench.py) · [锁与激活顺序](../internal/apiserver/activation.go)
+- **默认值决策**要求按整对批次重采样后，首条命令 P95 节省量的 95% 置信区间下限高于零，并在持续负载下同时核对错误率、冷回退率和补池恢复时间。可接受的权衡取决于试点负载。若收益不稳定，交付测得的每节点容量和适用参数，继续使用已提交的默认策略。
+
+### 第 5–6 周 · 在首个目标集群验证一次完整交付
+
+- 第 1 周就确定试点的发行版、兼容 CPU/runsc 组合、独立宿主机、共享存储及预期负载，提前准备环境。用 Helm 从镜像仓库按摘要安装，经实际 Ingress 和通配域名完成首条命令、跨节点恢复与共享卷读写。将现有 Python 内存模板示例串成验收工作负载，核对模板预热标记、恢复进程的 PID 与内存、两个 fork 分支的独立写入和凭证、最终资源清理。[安装与升级](../deploy/production/README.md) · [内存模板示例](../examples/demo_memory_template.py) · [卷验收](./SHARED_VOLUMES.md)
+- **试点放行条件**为在目标负载下通过一次持续运行和一次故障演练。建议首轮持续 24 小时，记录磁盘增长和首条命令尾延迟。对已完成挂起且已发布的快照演练源宿主机丢失，另测数据库切换与对象存储中断。记录恢复服务耗时、实际恢复到的数据点及受影响的运行中请求。形成一页支持矩阵，写明可用节点组合、存储版本、每节点并发与磁盘预算。现有 NFSv4.0 演练可作基线，使用 NFSv4.1 或其他 CSI 时须在选定组合上重测 rename、挂载和恢复。[灾备验收](./DISASTER_RECOVERY.md) · [NFS 实测范围](./SHARED_VOLUMES.md)
+
+试点后的产品优先项建议是把已验证的有状态 Python Agent 工作流交给首批用户，用他们的执行、分叉与恢复数据决定下一轮 SDK 改进。GPU 快照、新运行时和桌面接入留待出现相应工作负载时评估。
 
 ---
 

@@ -116,7 +116,7 @@ flowchart TB
 
 负责生命周期 API：模板烘焙、沙箱克隆（1 对 N）、挂起、恢复、分叉（1 对 K）与删除。请求可携带 `Idempotency-Key`；每次路由变更均受单调递增 `ExecutionID` 栅栏保护。
 
-调度放置从 Redis 读取节点心跳，过滤掉硬件不兼容的节点，并按“源节点 L2 命中 > L1 tmpfs 命中 > 空闲内存”的顺序打分排序，随后通过 Redis Lua `SPOP` 原子认领一个空闲 Carrier 槽位，并向该节点发起 `HydrateSlot` 调用。
+通过模板或快照创建沙箱时，API 在同一个 PostgreSQL 事务中读取来源记录、核验卷归属并写入待分配的沙箱。共享快照锁保护选中的快照，直到事务提交。API 按心跳筛选兼容节点，并优先选择快照在本地且有足够空闲内存的节点。有空闲激活名额的 worker 可以领取任务，随后 API 为它预留热 Carrier。每个 worker 默认允许同时激活 8 个沙箱，其中最多 4 个执行原生恢复。两个上限可分别通过 `--activation-concurrency` 和 `--native-restore-concurrency` 调整。等待领取和恢复期间，数据库连接已归还连接池。恢复完成后，API 核对生命周期、执行 ID 和槽位再发布结果。
 
 在冷启动激活时，API 在生命周期锁的保护下持久化执行意图，并启动或复用对应的 Carrier。等待节点就绪期间会先归还 PostgreSQL 连接；工作节点可将 Carrier 预留给预期生命周期，API 在重新获取锁并核验记录后再继续推进。若在等待激活期间收到删除请求，可取消该预留预期或释放尚未使用的预留槽位。
 
@@ -170,7 +170,7 @@ Arena 包含三个层级：
 
 绑定 `RuntimeClass: kontinue-gvisor`。向 Carrier 网络命名空间注入 `--overlay2=root:self` 与 `--network=host`，使恢复后的进程直接持有该 Pod IP；将 `start` 重写为 `runsc restore --image-path=<arena-view> --background=true --direct-io=off`；执行检查点时强制添加 `--compression=none`。
 
-启动后会在后台运行 `runsc wait --restore`。该命令返回时 gVisor 未必已读完所有内存页，因此回调不会卸载 ArenaFS，视图会一直保留到 `ReleaseSlot`，以便后续缺页仍能从 MinIO 或本地分片缓存加载。
+在 worker 上设置 `KONTINUE_TRACE_RESTORE_WAIT=1` 后，启动器会通过后台 `runsc wait --restore` 进程采集 `runsc.wait_restore_complete` span。worker 将恢复视图保留到 `ReleaseSlot`，后续缺页仍可访问 ArenaFS。
 
 ### 4.6 `ktd`
 

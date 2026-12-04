@@ -24,7 +24,7 @@ Use a separate two-worker Kind cluster with Kontinue, PostgreSQL, Redis, a share
 python3 hack/test-node-recovery.py \
   --cluster kontinue-recovery \
   --kubeconfig tmp/recovery-kind/kubeconfig \
-  --base-image docker.io/kontinue/python-agent:files-v2
+  --base-image ghcr.io/lingdie/kontinue/python-agent:dev
 ```
 
 The `live` case starts a Python listener that generates 8 MiB of random bytes inside the guest process. For each gateway probe the listener recomputes the SHA-256 of the live buffer and returns the digest and its PID. The test compares both values before and after each daemon replacement and also checks the adopted slot, runsc container ID and Redis owner. It suspends, resumes from a materialized view, repeats the kill, deletes the sandbox and checks disappearance of the runtime and view.

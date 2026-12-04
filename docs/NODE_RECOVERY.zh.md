@@ -20,7 +20,7 @@
 python3 hack/test-node-recovery.py \
   --cluster kontinue-recovery \
   --kubeconfig tmp/recovery-kind/kubeconfig \
-  --base-image docker.io/kontinue/python-agent:files-v2
+  --base-image ghcr.io/lingdie/kontinue/python-agent:dev
 ```
 
 `live` 用例会在客体进程内启动一个 Python 监听服务，在内存中生成 8 MiB 随机字节。每次收到网关探测请求时，监听服务都会重新计算该实时缓冲区的 SHA-256 摘要，并返回摘要值及其 PID。测试会在两次守护进程替换前后比对这两个值，同时核查被接管的槽位、runsc 容器 ID 以及 Redis 归属者。随后它会执行挂起、从已物化视图恢复、再次击杀守护进程、删除沙箱，并验证运行时实例与恢复视图已彻底消失。
