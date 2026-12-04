@@ -84,3 +84,68 @@ func TestPrivateCASRejectsInvalidConfiguration(t *testing.T) {
 		t.Fatal("accepted conflicting authentication")
 	}
 }
+
+func TestProjectedSigningCredentialsRotateOnTheNextRequest(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "credentials.json")
+	replace := func(doc string) {
+		t.Helper()
+		file := filepath.Join(dir, "next")
+		if err := os.WriteFile(file, []byte(doc), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(file, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replace(`{"AccessKeyId":"first","SecretAccessKey":"key-one","SessionToken":"session-one"}`)
+	var calls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		key, session := "first", "session-one"
+		if n > 1 {
+			key, session = "other", "session-two"
+		}
+		if !strings.Contains(r.Header.Get("Authorization"), "Credential="+key+"/") || r.Header.Get("X-Amz-Security-Token") != session {
+			t.Error("request used an unexpected signing identity")
+		}
+	}))
+	defer srv.Close()
+	ca := filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CAS_CA_FILE", ca)
+	t.Setenv("CAS_S3_REGION", "test-region")
+	t.Setenv("CAS_S3_CREDENTIALS_FILE", path)
+	t.Setenv("CAS_AUTH_TOKEN", "")
+	t.Setenv("AWS_ACCESS_KEY_ID", "unused")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "unused")
+	b, err := storage.OpenBackend(t.Context(), srv.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(want bool) {
+		t.Helper()
+		ok, err := b.HasBlob(t.Context(), "canary")
+		if ok != want || (err == nil) != want || (err != nil && strings.Contains(err.Error(), "private-value")) {
+			t.Fatalf("unexpected signing outcome: %v, %v", ok, err)
+		}
+	}
+	read(true)
+	replace(`{"AccessKeyId":"other","SecretAccessKey":"key-two","SessionToken":"session-two"}`)
+	read(true)
+	for _, bad := range []string{`private-value`, `{"AccessKeyId":"private-value"}`, `{"AccessKeyId":"other","SecretAccessKey":"private-value","Expiration":"2000-01-01T00:00:00Z"}`, `{"Expiration":"private-value"}`} {
+		replace(bad)
+		read(false)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	read(false)
+	replace(`{"AccessKeyId":"other","SecretAccessKey":"key-two","SessionToken":"session-two","Expiration":"2099-01-01T00:00:00Z"}`)
+	read(true)
+	if calls.Load() != 3 {
+		t.Fatalf("unexpected number of transmitted requests %d", calls.Load())
+	}
+}

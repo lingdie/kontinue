@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kontinue-sh/kontinue/internal/config"
+	"github.com/kontinue-sh/kontinue/internal/health"
 	"github.com/kontinue-sh/kontinue/internal/node/arena"
 	"github.com/kontinue-sh/kontinue/internal/node/hydrator"
 	"github.com/kontinue-sh/kontinue/internal/node/p2p"
@@ -43,11 +44,17 @@ func main() {
 		volumeRoot    = flag.String("volume-root-dir", "/var/lib/kontinue-volumes", "Persistent volume root shared by sandbox executions")
 		arenaHelper   = flag.String("arena-helper", "/usr/local/bin/kontinue-arena-helper", "Path to Rust kontinue-arena-helper binary")
 		runscWrapper  = flag.String("runsc-bin", "/usr/local/bin/kontinue-runsc", "Path to Rust kontinue-runsc wrapper")
+		allowMemory   = flag.Bool("allow-in-memory-stores", false, "Allow process-local stores when endpoints are absent for local development")
 		redisAddr     = config.EnvString(flag.CommandLine, "redis-addr", "Redis host:port or connection URL (REDIS_URL, REDIS_ADDR)", "REDIS_URL", "REDIS_ADDR")
 		casURL        = config.EnvString(flag.CommandLine, "cas-url", "S3/MinIO HTTP base URL (empty uses local FS CAS)", "CAS_HTTP_URL")
 		localCASRoot  = flag.String("local-cas-fallback", "/var/lib/kontinue-arena/remote-cas", "Fallback shared CAS directory")
 	)
 	flag.Parse()
+	catalog, err := store.OpenRuntimeCatalog(*redisAddr, *allowMemory)
+	if err != nil {
+		log.Fatalf("configure runtime catalog: %v", err)
+	}
+	defer catalog.Close()
 
 	if *nodeID == "" {
 		h, _ := os.Hostname()
@@ -76,18 +83,6 @@ func main() {
 	casBackend, err := storage.OpenBackend(ctx, *casURL, *localCASRoot)
 	if err != nil {
 		log.Fatalf("configure snapshot storage: %v", err)
-	}
-
-	var catalog store.RuntimeCatalog
-	if *redisAddr != "" {
-		rd, err := store.OpenRedisRuntimeCatalog(*redisAddr)
-		if err != nil {
-			log.Fatalf("configure Redis: %v", err)
-		}
-		defer rd.Close()
-		catalog = rd
-	} else {
-		catalog = store.NewMemoryRuntimeCatalog()
 	}
 
 	_, port, err := net.SplitHostPort(*grpcListen)
@@ -172,11 +167,12 @@ func main() {
 	protocol.RegisterNodeArenaP2PServer(grpcSrv, p2p.NewServer(arenaMgr))
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /readyz", health.Readiness(catalog.Ping))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	mux.HandleFunc(protocol.PathDebugTraces, prov.Recorder().Handler())
+	mux.HandleFunc(protocol.PathDebugTraces, telemetry.OperatorCredentialsFromEnv().Handler(prov.Recorder()))
 	httpSrv := &http.Server{Addr: *httpListen, Handler: mux}
 
 	// Periodic node heartbeat reporting L1/L2 cache inventory and CPU compatibility fingerprint.

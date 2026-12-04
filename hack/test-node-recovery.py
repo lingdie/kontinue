@@ -183,7 +183,8 @@ def checkpoint_trace(node, pod, snapshot):
         assert len(matches) == 1, (name, len(matches))
         return matches[0]
 
-    by_snapshot = spans("http://127.0.0.1:8082/debug/traces?snapshot_id=" + snapshot)
+    by_snapshot = spans("http://127.0.0.1:8082/debug/traces?snapshot_id=" + snapshot,
+                        "-H", "Authorization: Bearer " + trace_token)
     execute = one(by_snapshot, "hydrator.execute_checkpoint")
     driver = one(by_snapshot, "hydrator.driver_checkpoint")
     ingest = one(by_snapshot, "arena.ingest_checkpoint")
@@ -280,7 +281,7 @@ def cordon():
         resumed = api(sb, "/resume", "POST")
         assert resumed["currentNodeId"] == destination and resumed["arenaTier"] == "L3_ARENAFS"
         assert read_marker(sb) == marker
-        trace = node_exec(destination, "curl", "-fsS",
+        trace = node_exec(destination, "curl", "-fsS", "-H", "Authorization: Bearer " + trace_token,
                           "http://127.0.0.1:8082/debug/traces?snapshot_id=" + snapshot + "&limit=4096")
         hashes = {r["attributes"]["chunk.blake3"] for r in json.loads(trace)["spans"]
                   if r.get("attributes", {}).get("chunk.source") == "p2p_peer"}
@@ -391,7 +392,8 @@ for node in nodes:
     assert run("docker", "inspect", "--format", '{{index .Config.Labels "io.x-k8s.kind.cluster"}}', node) == args.cluster
 secret = kubectl("-n", "kontinue-system", "get", "secret", "kontinue-api-credentials",
                  "-o", r"jsonpath={.data.tenants\.json}")
-tenant_token = json.loads(base64.b64decode(secret))["local"]
+local_keys = json.loads(base64.b64decode(secret))["local"]
+tenant_token = local_keys[0] if isinstance(local_keys, list) else local_keys
 trace_token = base64.b64decode(kubectl("-n", "kontinue-system", "get", "secret", "kontinue-api-credentials",
                                      "-o", "jsonpath={.data.trace-token}")).decode()
 cases = {"live": live, "views": views, "missing": missing, "arenafs": lambda: cross_node(8, True),

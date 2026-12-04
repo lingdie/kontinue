@@ -20,6 +20,10 @@ import (
 // OpenBackend selects the configured shared snapshot store for both API and workers.
 func OpenBackend(ctx context.Context, endpoint, localRoot string) (Backend, error) {
 	region, ca, token := os.Getenv("CAS_S3_REGION"), os.Getenv("CAS_CA_FILE"), os.Getenv("CAS_AUTH_TOKEN")
+	file := os.Getenv("CAS_S3_CREDENTIALS_FILE")
+	if file != "" && region == "" {
+		return nil, errors.New("CAS_S3_CREDENTIALS_FILE requires CAS_S3_REGION")
+	}
 	if endpoint == "" {
 		if region != "" || ca != "" || token != "" {
 			return nil, errors.New("CAS_HTTP_URL is required with remote CAS settings")
@@ -60,11 +64,18 @@ func OpenBackend(ctx context.Context, endpoint, localRoot string) (Backend, erro
 	}
 	backend := NewHTTPObjectStoreBackend(endpoint, token, client)
 	if region != "" {
-		cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
+		var creds aws.CredentialsProvider
+		if file != "" {
+			creds, err = projectedS3Credentials(file)
+		} else {
+			var cfg aws.Config
+			cfg, err = awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
+			creds = cfg.Credentials
+		}
 		if err != nil {
 			return nil, fmt.Errorf("configure CAS credentials: %w", err)
 		}
-		backend.s3 = &s3Auth{credentials: cfg.Credentials, region: cfg.Region,
+		backend.s3 = &s3Auth{credentials: creds, region: region,
 			signer: v4.NewSigner(func(o *v4.SignerOptions) { o.DisableURIPathEscaping = true })}
 	}
 	return backend, nil

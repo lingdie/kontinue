@@ -682,6 +682,8 @@ type idempEntry struct {
 	expires time.Time
 }
 
+func (*MemoryRuntimeCatalog) Close() error { return nil }
+
 func (*MemoryRuntimeCatalog) Ping(ctx context.Context) error { return ctx.Err() }
 
 func NewMemoryRuntimeCatalog() *MemoryRuntimeCatalog {

@@ -7,7 +7,7 @@ API_URL="${API_URL:-http://127.0.0.1:18081}"
 GW_URL="${GW_URL:-http://127.0.0.1:18080}"
 
 if [[ -z "${KONTINUE_TENANT_TOKEN:-}" ]]; then
-  KONTINUE_TENANT_TOKEN="$(kubectl -n kontinue-system get secret kontinue-api-credentials -o json | python3 -c 'import base64,json,sys; print(json.loads(base64.b64decode(json.load(sys.stdin)["data"]["tenants.json"]))["local"])')"
+  KONTINUE_TENANT_TOKEN="$(kubectl -n kontinue-system get secret kontinue-api-credentials -o json | python3 -c 'import base64,json,sys; v=json.loads(base64.b64decode(json.load(sys.stdin)["data"]["tenants.json"]))["local"]; print(v[0] if isinstance(v, list) else v)')"
 fi
 if [[ -z "${KONTINUE_TRACE_TOKEN:-}" ]]; then
   KONTINUE_TRACE_TOKEN="$(kubectl -n kontinue-system get secret kontinue-api-credentials -o json | python3 -c 'import base64,json,sys; print(base64.b64decode(json.load(sys.stdin)["data"]["trace-token"]).decode())')"

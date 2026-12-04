@@ -271,6 +271,7 @@ type SlotReservation struct {
 }
 
 type RuntimeCatalog interface {
+	Close() error
 	Ping(context.Context) error
 	LookupReservation(ctx context.Context, lifecycle string) (*SlotReservation, error)
 	ReserveIdleSlot(ctx context.Context, nodeID, tier, lifecycle string, cold bool) (*SlotReservation, error)

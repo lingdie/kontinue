@@ -8,21 +8,21 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 
+	"github.com/kontinue-sh/kontinue/internal/config"
 	"github.com/kontinue-sh/kontinue/internal/store"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 )
 
 type TenantKeys map[[32]byte]string
 
-func LoadTenantKeys(path string) (TenantKeys, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var entries map[string]string
+func OpenTenantKeys(path string) (*config.ProjectedFile[TenantKeys], error) {
+	return config.OpenProjectedFile(path, parseTenantKeys)
+}
+
+func parseTenantKeys(raw []byte) (TenantKeys, error) {
+	var entries map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &entries); err != nil {
 		return nil, errors.New("invalid tenant credentials file")
 	}
@@ -30,15 +30,30 @@ func LoadTenantKeys(path string) (TenantKeys, error) {
 		return nil, errors.New("tenant credentials file is empty")
 	}
 	keys := make(TenantKeys, len(entries))
-	for tenant, token := range entries {
-		if strings.TrimSpace(tenant) == "" || strings.TrimSpace(token) == "" {
-			return nil, errors.New("empty tenant or credential")
+	for tenant, value := range entries {
+		if strings.TrimSpace(tenant) == "" {
+			return nil, errors.New("empty tenant identifier")
 		}
-		hash := sha256.Sum256([]byte(token))
-		if _, ok := keys[hash]; ok {
-			return nil, errors.New("credential maps to multiple tenants")
+		var tokens []string
+		if len(value) > 0 && value[0] == '"' {
+			var token string
+			if err := json.Unmarshal(value, &token); err != nil {
+				return nil, errors.New("invalid tenant credential")
+			}
+			tokens = []string{token}
+		} else if err := json.Unmarshal(value, &tokens); err != nil || len(tokens) == 0 {
+			return nil, errors.New("tenant requires a bearer token or a nonempty list of bearer tokens")
 		}
-		keys[hash] = tenant
+		for _, token := range tokens {
+			if strings.TrimSpace(token) == "" {
+				return nil, errors.New("empty tenant credential")
+			}
+			hash := sha256.Sum256([]byte(token))
+			if _, exists := keys[hash]; exists {
+				return nil, errors.New("duplicate tenant credential")
+			}
+			keys[hash] = tenant
+		}
 	}
 	return keys, nil
 }
@@ -113,11 +128,20 @@ func (s *Server) tenantHandler(next http.Handler) http.Handler {
 			return
 		}
 		tenant := localTenant
-		if s.cfg.TenantKeys != nil {
+		keys := s.cfg.TenantKeys
+		if s.cfg.TenantKeyFile != nil {
+			var err error
+			keys, err = s.cfg.TenantKeyFile.Get()
+			if err != nil {
+				writeProblem(w, r, tenantAuthUnavailable, err)
+				return
+			}
+		}
+		if keys != nil {
 			header := r.Header.Get("Authorization")
 			scheme, token, ok := strings.Cut(header, " ")
 			var exists bool
-			tenant, exists = s.cfg.TenantKeys[sha256.Sum256([]byte(token))]
+			tenant, exists = keys[sha256.Sum256([]byte(token))]
 			if !ok || !strings.EqualFold(scheme, "Bearer") || !exists {
 				w.Header().Set("WWW-Authenticate", "Bearer")
 				writeProblem(w, r, tenantCredentialRequired, nil)

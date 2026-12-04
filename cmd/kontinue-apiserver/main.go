@@ -24,9 +24,11 @@ import (
 func main() {
 	var (
 		rpcInsecure     = flag.Bool("node-rpc-insecure", false, "Use plaintext node RPC for local development")
+		allowAnonymous  = flag.Bool("allow-unauthenticated-tenants", false, "Serve a single unauthenticated tenant for local development")
 		keyFile         = flag.String("tenant-keys-file", os.Getenv("KONTINUE_TENANT_KEYS_FILE"), "JSON file mapping tenants to bearer credentials")
 		listenAddr      = flag.String("listen", ":8081", "HTTP API listen address")
-		pgDSN           = config.EnvString(flag.CommandLine, "postgres-dsn", "PostgreSQL DSN (POSTGRES_DSN, empty uses in-memory metadata)", "POSTGRES_DSN")
+		pgDSN           = config.EnvString(flag.CommandLine, "postgres-dsn", "PostgreSQL DSN (POSTGRES_DSN)", "POSTGRES_DSN")
+		allowMemory     = flag.Bool("allow-in-memory-stores", false, "Allow process-local stores when endpoints are absent for local development")
 		redisAddr       = config.EnvString(flag.CommandLine, "redis-addr", "Redis host:port or connection URL (REDIS_URL, REDIS_ADDR)", "REDIS_URL", "REDIS_ADDR")
 		namespace       = flag.String("carrier-namespace", "default", "Namespace hosting pre-warmed Carrier Pods")
 		carrierImg      = flag.String("carrier-image", "kontinue/carrier:dev", "Placeholder container image for Carrier Pods")
@@ -39,6 +41,39 @@ func main() {
 		localCASRoot    = flag.String("local-cas-fallback", os.Getenv("LOCAL_CAS_ROOT"), "Local/shared CAS root for physical GC")
 	)
 	flag.Parse()
+	if *pgDSN == "" && !*allowMemory {
+		log.Fatal("configure POSTGRES_DSN or --postgres-dsn; local development can set --allow-in-memory-stores")
+	}
+	catalog, err := store.OpenRuntimeCatalog(*redisAddr, *allowMemory)
+	if err != nil {
+		log.Fatalf("configure runtime catalog: %v", err)
+	}
+	defer catalog.Close()
+
+	var keys *config.ProjectedFile[apiserver.TenantKeys]
+	if *keyFile != "" {
+		if *allowAnonymous {
+			log.Fatal("--allow-unauthenticated-tenants conflicts with a tenant credentials file")
+		}
+		var err error
+		keys, err = apiserver.OpenTenantKeys(*keyFile)
+		if err != nil {
+			log.Fatalf("load tenant credentials: %v", err)
+		}
+	} else if !*allowAnonymous {
+		log.Fatal("configure --tenant-keys-file or KONTINUE_TENANT_KEYS_FILE; local development can set --allow-unauthenticated-tenants")
+	}
+
+	var signingFile *config.ProjectedFile[config.SecretList]
+	signingSecret := os.Getenv("KONTINUE_FILE_URL_SECRET")
+	if path := os.Getenv("KONTINUE_FILE_URL_KEYS_FILE"); path != "" {
+		signingFile = config.NewSecretListFile(path)
+		if _, err := signingFile.Get(); err != nil {
+			log.Fatalf("load file URL signing keys: %v", err)
+		}
+	} else if signingSecret == "" && !*allowAnonymous {
+		log.Fatal("configure KONTINUE_FILE_URL_KEYS_FILE or KONTINUE_FILE_URL_SECRET so replicas share signed file links")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -68,18 +103,6 @@ func main() {
 		log.Fatalf("migrate metadata store: %v", err)
 	}
 
-	var catalog store.RuntimeCatalog
-	if *redisAddr != "" {
-		rd, err := store.OpenRedisRuntimeCatalog(*redisAddr)
-		if err != nil {
-			log.Fatalf("configure Redis: %v", err)
-		}
-		defer rd.Close()
-		catalog = rd
-	} else {
-		catalog = store.NewMemoryRuntimeCatalog()
-	}
-
 	var kubeClient kubernetes.Interface
 	if kCfg, kErr := rest.InClusterConfig(); kErr == nil {
 		kCfg.QPS = 200
@@ -107,25 +130,22 @@ func main() {
 		log.Fatalf("configure snapshot storage: %v", err)
 	}
 
-	var keys apiserver.TenantKeys
-	if *keyFile != "" {
-		keys, err = apiserver.LoadTenantKeys(*keyFile)
-		if err != nil {
-			log.Fatalf("load tenant credentials: %v", err)
-		}
-	}
 	kubelet, err := apiserver.NewHTTPSKubeletClient(os.Getenv("KUBELET_BEARER_TOKEN"), *kubeletCA, *kubeletInsec)
 	if err != nil {
 		log.Fatalf("configure kubelet checkpoint TLS: %v", err)
 	}
 	srv := apiserver.NewServer(apiserver.ServerConfig{
-		NodeRPC:    nodeRPC,
-		TraceToken: os.Getenv("KONTINUE_TRACE_TOKEN"), TenantKeys: keys, FileURLSecret: os.Getenv("KONTINUE_FILE_URL_SECRET"), Meta: metaStore,
-		Catalog:     catalog,
-		Replenisher: replenisher,
-		Kubelet:     kubelet,
-		Recorder:    prov.Recorder(),
-		CAS:         casBackend,
+		NodeRPC:          nodeRPC,
+		TraceCredentials: telemetry.OperatorCredentialsFromEnv(),
+		TenantKeyFile:    keys,
+		FileURLKeyFile:   signingFile,
+		FileURLSecret:    signingSecret,
+		Meta:             metaStore,
+		Catalog:          catalog,
+		Replenisher:      replenisher,
+		Kubelet:          kubelet,
+		Recorder:         prov.Recorder(),
+		CAS:              casBackend,
 	})
 	defer srv.Close()
 	srv.StartBackgroundWorkers(ctx, 5*time.Second)

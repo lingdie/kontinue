@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/config"
 	"github.com/kontinue-sh/kontinue/internal/health"
 	"github.com/kontinue-sh/kontinue/internal/noderpc"
 	"github.com/kontinue-sh/kontinue/internal/store"
@@ -32,18 +33,20 @@ import (
 )
 
 type ServerConfig struct {
-	NodeRPC       *noderpc.Identity
-	TraceToken    string
-	TenantKeys    TenantKeys
-	FileURLSecret string
-	Meta          store.MetadataStore
-	Catalog       store.RuntimeCatalog
-	Placement     *PlacementEngine
-	Replenisher   *CarrierPoolReplenisher
-	Kubelet       KubeletCheckpointer
-	Recorder      *telemetry.FlightRecorder
-	SandboxDom    string
-	ReuseSlots    bool
+	NodeRPC          *noderpc.Identity
+	TraceCredentials telemetry.OperatorCredentials
+	TenantKeys       TenantKeys
+	TenantKeyFile    *config.ProjectedFile[TenantKeys]
+	FileURLSecret    string
+	FileURLKeyFile   *config.ProjectedFile[config.SecretList]
+	Meta             store.MetadataStore
+	Catalog          store.RuntimeCatalog
+	Placement        *PlacementEngine
+	Replenisher      *CarrierPoolReplenisher
+	Kubelet          KubeletCheckpointer
+	Recorder         *telemetry.FlightRecorder
+	SandboxDom       string
+	ReuseSlots       bool
 	// CAS enables physical orphan chunk / artifact deletion during snapshot GC sweeps.
 	CAS interface {
 		GetManifest(ctx context.Context, snapshotID string) (*protocol.SnapshotManifest, error)
@@ -53,14 +56,14 @@ type ServerConfig struct {
 
 // Server implements kontinue-apiserver's synchronous REST lifecycle API, idle evictor, and snapshot GC.
 type Server struct {
-	cfg           ServerConfig
-	ktdClient     *protocol.KtdClient
-	mux           *http.ServeMux
-	nodeConnMu    sync.Mutex
-	nodeConns     map[workerEndpoint]*grpc.ClientConn
-	fileURLKey    []byte
-	webhookClient *http.Client
-	webhookWake   chan struct{}
+	cfg            ServerConfig
+	ktdClient      *protocol.KtdClient
+	mux            *http.ServeMux
+	nodeConnMu     sync.Mutex
+	nodeConns      map[workerEndpoint]*grpc.ClientConn
+	staticFileKeys config.SecretList
+	webhookClient  *http.Client
+	webhookWake    chan struct{}
 }
 
 func NewServer(cfg ServerConfig) *Server {
@@ -74,18 +77,22 @@ func NewServer(cfg ServerConfig) *Server {
 		}
 		cfg.Placement = NewPlacementEngine(cfg.Catalog, cold)
 	}
-	fileURLKey := []byte(cfg.FileURLSecret)
-	if len(fileURLKey) == 0 {
-		fileURLKey = []byte(randHex(32))
+	var staticKeys config.SecretList
+	if cfg.FileURLKeyFile == nil {
+		key := cfg.FileURLSecret
+		if key == "" {
+			key = randHex(32)
+		}
+		staticKeys = config.SecretList{[]byte(key)}
 	}
 	s := &Server{
-		cfg:           cfg,
-		ktdClient:     protocol.NewKtdClient(30 * time.Second),
-		mux:           http.NewServeMux(),
-		nodeConns:     make(map[workerEndpoint]*grpc.ClientConn),
-		fileURLKey:    fileURLKey,
-		webhookWake:   make(chan struct{}, 4),
-		webhookClient: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		cfg:            cfg,
+		ktdClient:      protocol.NewKtdClient(30 * time.Second),
+		mux:            http.NewServeMux(),
+		nodeConns:      make(map[workerEndpoint]*grpc.ClientConn),
+		staticFileKeys: staticKeys,
+		webhookWake:    make(chan struct{}, 4),
+		webhookClient:  &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 	s.registerRoutes()
 	return s
@@ -104,7 +111,14 @@ func (s *Server) Close() {
 }
 
 func (s *Server) registerRoutes() {
-	s.mux.HandleFunc("GET /readyz", health.Readiness(s.cfg.Meta.Ping, s.cfg.Catalog.Ping))
+	checks := []func(context.Context) error{s.cfg.Meta.Ping, s.cfg.Catalog.Ping}
+	if s.cfg.TenantKeyFile != nil {
+		checks = append(checks, func(context.Context) error { _, err := s.cfg.TenantKeyFile.Get(); return err })
+	}
+	if s.cfg.FileURLKeyFile != nil {
+		checks = append(checks, func(context.Context) error { _, err := s.signingKeys(); return err })
+	}
+	s.mux.HandleFunc("GET /readyz", health.Readiness(checks...))
 	s.mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
@@ -112,9 +126,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/metrics", s.metrics)
 	s.mux.Handle("/v1/dashboard", s.tenantHandler(http.HandlerFunc(s.handleDashboard)))
 	s.mux.HandleFunc("POST /internal/gateway/sandboxes/{id}/{action}", s.gatewayAction)
-	if s.cfg.Recorder != nil && (s.cfg.TraceToken != "" || s.cfg.TenantKeys == nil) {
-		s.mux.HandleFunc(protocol.PathDebugTraces, s.cfg.Recorder.OperatorHandler(s.cfg.TraceToken))
-	}
+	s.mux.HandleFunc(protocol.PathDebugTraces, s.cfg.TraceCredentials.Handler(s.cfg.Recorder))
 	s.mux.Handle("/v1/templates", s.tenantHandler(http.HandlerFunc(s.handleTemplates)))
 	s.mux.Handle("/v1/templates/", s.tenantHandler(http.HandlerFunc(s.handleTemplateByID)))
 	s.mux.Handle("/v1/sandboxes", s.tenantHandler(http.HandlerFunc(s.handleSandboxes)))

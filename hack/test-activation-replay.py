@@ -173,7 +173,8 @@ nodes = set(run("kind", "get", "nodes", "--name", args.cluster).split())
 control = args.cluster + "-control-plane"
 assert args.cluster != "kontinue-dev" and control in nodes
 secret = kube("get", "secret", "kontinue-api-credentials", "-o", "jsonpath={.data.tenants\\.json}")
-tenant_keys = json.loads(base64.b64decode(secret))
+tenant_keys = {tenant: value[0] if isinstance(value, list) else value
+               for tenant, value in json.loads(base64.b64decode(secret)).items()}
 
 def placement():
     with reject("UPDATE", f"NEW.sandbox_id='{sandbox}' AND NEW.payload_json ? 'pendingPlacement'"):

@@ -28,11 +28,11 @@ import (
 )
 
 type Config struct {
-	TraceToken   string
-	Catalog      store.RuntimeCatalog
-	APIServerURL string
-	BaseDomain   string
-	Recorder     *telemetry.FlightRecorder
+	TraceCredentials telemetry.OperatorCredentials
+	Catalog          store.RuntimeCatalog
+	APIServerURL     string
+	BaseDomain       string
+	Recorder         *telemetry.FlightRecorder
 }
 
 // Gateway is Kontinue's stateless edge reverse proxy:
@@ -75,9 +75,7 @@ func (g *Gateway) Handler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	if g.cfg.Recorder != nil {
-		mux.HandleFunc(protocol.PathDebugTraces, g.cfg.Recorder.OperatorHandler(g.cfg.TraceToken))
-	}
+	mux.HandleFunc(protocol.PathDebugTraces, g.cfg.TraceCredentials.Handler(g.cfg.Recorder))
 	mux.HandleFunc("/", g.handleProxy)
 	return telemetry.HTTPMiddleware("kontinue-gateway", mux)
 }

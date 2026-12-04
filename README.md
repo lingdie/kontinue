@@ -90,13 +90,13 @@ make kind-up
 With the cluster running, load the local development tenant credential and run the two-clone experiment. The script deletes the sandboxes and template it creates.
 
 ```bash
-export KONTINUE_TENANT_TOKEN="$(kubectl --context kind-kontinue-dev -n kontinue-system get secret kontinue-api-credentials -o json | python3 -c 'import base64,json,sys; print(json.loads(base64.b64decode(json.load(sys.stdin)["data"]["tenants.json"]))["local"])')"
+export KONTINUE_TENANT_TOKEN="$(kubectl --context kind-kontinue-dev -n kontinue-system get secret kontinue-api-credentials -o json | python3 -c 'import base64,json,sys; v=json.loads(base64.b64decode(json.load(sys.stdin)["data"]["tenants.json"]))["local"]; print(v[0] if isinstance(v, list) else v)')"
 python3 examples/demo_memory_template.py
 ```
 
 For the full lifecycle including authenticated files, application ports, fork, and auto-resume, run `make kind-e2e` or `python3 examples/demo_lifecycle.py`.
 
-Set `KONTINUE_TRACE_TOKEN` to the operator credential from the cluster secret when the trace endpoint is protected. Then point the landing page at the forwarded API and trace endpoints. Tear the cluster down with:
+Set `KONTINUE_TRACE_TOKEN` to the operator credential from the cluster Secret to query traces. Then point the landing page at the forwarded API and trace endpoints. Tear the cluster down with:
 
 ```bash
 make kind-down
@@ -107,6 +107,22 @@ make kind-down
 Cordon a worker with `kubectl cordon <node>` to stop new sandbox assignments and Carrier Pod provisioning there. Existing guests continue serving and can still checkpoint. A previously assigned lifecycle completes on its original worker after an API retry. To move a guest, suspend it and resume it on an eligible compatible worker. Use `kubectl uncordon <node>` to admit new work again.
 
 Fresh placement reads the Kubernetes Node and requires Ready status, no deletion timestamp and compatible scheduling taints. The bundled Carrier tolerates `dedicated=kontinue-sandbox:NoSchedule`. If all workers are unavailable, the API returns HTTP 503 and its reconciler retries pending creations.
+
+### Tenant authentication and rotation
+
+Configure the API with `--tenant-keys-file` or `KONTINUE_TENANT_KEYS_FILE` pointing at a mounted Secret directory's `tenants.json`. The file maps each tenant name to one bearer token or a list of accepted tokens. To rotate without interrupting callers, publish both tokens, check that each API replica accepts the new token, switch clients and then remove the old token. Each replica follows atomic file replacement. Publish the whole document in one update and allow time for kubelet projection. Missing or invalid files keep tenant requests closed and fail readiness until corrected. For an intentionally unauthenticated local API, set `--allow-unauthenticated-tenants`.
+
+### Operator trace access
+
+The API, gateway and worker expose `GET /debug/traces` to operators. Configure a dedicated `KONTINUE_TRACE_TOKEN` or point `KONTINUE_TRACE_TOKENS_FILE` at a JSON array of bearer tokens in a mounted Secret directory. The file takes precedence. With no credential configured the endpoint returns HTTP 404. An invalid file returns 503 on trace requests. Runtime helpers publish spans through the worker’s local Unix socket.
+
+To rotate, publish both tokens, test a read on every service instance, switch trace clients, then remove the retired token. Set `KONTINUE_TRACE_TOKEN` on the machine running `ktctl trace`. Use a protected transport such as a Kubernetes port-forward or HTTPS ingress for operator access.
+
+### Signed file URL key rotation
+
+Give every API replica the same signing keys. Set `KONTINUE_FILE_URL_KEYS_FILE` to a JSON array of secret strings in a mounted Secret directory. The first entry signs new URLs and all entries verify downloads and uploads. A missing or invalid file makes signed transfers, link creation and readiness return HTTP 503. For a single static key, the API also accepts `KONTINUE_FILE_URL_SECRET`.
+
+To migrate existing links, put the current secret first. Publish `["old", "new"]` with the real key values, verify projection on every replica, then publish `["new", "old"]`. Wait one hour after the last replica switches signers for all old links to expire, then remove the old key. Removing a compromised key immediately revokes its links as each replica receives the update.
 
 ### Worker RPC identities on Kubernetes
 
@@ -128,11 +144,17 @@ Set `CAS_HTTP_URL` on the API server and workers to the HTTPS URL of the bucket 
 
 The AWS SDK resolves signing credentials for each request through its credential cache. Supply a workload identity or inject `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for temporary credentials, `AWS_SESSION_TOKEN`. The worker needs to read and write objects. The API needs to read and delete objects. Grant scoped `s3:ListBucket` so a missing key returns 404 for existence checks. Existing HTTP endpoints can use `CAS_AUTH_TOKEN` for bearer authentication. The bundled Kind manifest uses an anonymous development bucket.
 
+For a rotating bucket account, set `CAS_S3_CREDENTIALS_FILE` to a file in a mounted Secret directory and set `CAS_S3_REGION`. Supply one JSON object containing `AccessKeyId`, `SecretAccessKey`, and optionally `SessionToken` and RFC 3339 `Expiration`. The API, workers and `ktctl` use the newly projected file on the next signed request. A missing, invalid or expired credential fails the request before transmission. Grant the replacement account the required bucket permissions, publish the entire credential document atomically, confirm projection on all clients, then revoke the old account. Mount the directory so Kubernetes can replace the file.
+
 After restoring PostgreSQL and the bucket, run `ktctl verify-snapshots` to read and checksum the checkpoint artifacts and memory chunks referenced by the restored metadata. The cross-cluster drill also verifies live guest memory, volume data and existing credentials. [Disaster recovery procedure](./docs/DISASTER_RECOVERY.md)
 
 ### Shared sandbox volumes on Kubernetes
 
 Mount the shared filesystem at the same path on every worker and in the daemon, then run the cross-node volume workload against the API and gateway. It exercises simultaneous writers, atomic rename, file and directory sync, numeric ownership and read-only enforcement. [Shared volume qualification](./docs/SHARED_VOLUMES.md)
+
+### Control-plane store configuration
+
+Set `POSTGRES_DSN` on the API and configure the same Redis catalog on the API, gateway and workers. Each service checks for required endpoints before starting. The API’s `/readyz` checks PostgreSQL and Redis. The gateway and workers check Redis. Their `/healthz` endpoints report process liveness independently. Use `--allow-in-memory-stores` only for local development that can discard state on process exit. Each process has its own in-memory catalog.
 
 ### Redis connections on Kubernetes
 

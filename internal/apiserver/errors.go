@@ -27,6 +27,7 @@ var (
 	invalidJSON              = lifecycleProblem{http.StatusBadRequest, publicError{"invalid_request", "request body must be valid JSON"}}
 	missingSandboxID         = lifecycleProblem{http.StatusBadRequest, publicError{"invalid_request", "missing sandbox id"}}
 	tenantCredentialRequired = lifecycleProblem{http.StatusUnauthorized, publicError{"unauthorized", "tenant credential required"}}
+	tenantAuthUnavailable    = lifecycleProblem{http.StatusServiceUnavailable, publicError{"auth_unavailable", "tenant authentication is temporarily unavailable"}}
 	invalidSandboxCredential = lifecycleProblem{http.StatusUnauthorized, publicError{"unauthorized", "invalid sandbox credential"}}
 	resourceNotFound         = lifecycleProblem{http.StatusNotFound, publicError{"not_found", "resource not found"}}
 	templateNotFound         = lifecycleProblem{http.StatusNotFound, publicError{"not_found", "template not found"}}
@@ -55,6 +56,8 @@ func lifecycleErrorProblem(err error) lifecycleProblem {
 		return lifecycleProblem{http.StatusConflict, publicError{"filesystem_layer_unavailable", "the snapshot has no filesystem layer for this worker"}}
 	case errors.Is(err, errInvalidVolumeMount):
 		return invalidVolume
+	case errors.Is(err, errFileKeysUnavailable):
+		return lifecycleProblem{http.StatusServiceUnavailable, publicError{"signing_unavailable", "signed file access is temporarily unavailable"}}
 	case errors.Is(err, errCredential):
 		return invalidSandboxCredential
 	case errors.Is(err, store.ErrSandboxExists):

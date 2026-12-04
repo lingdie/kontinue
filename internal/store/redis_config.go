@@ -13,6 +13,21 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// OpenRuntimeCatalog selects the shared runtime catalog used by each service.
+func OpenRuntimeCatalog(endpoint string, allowMemory bool) (RuntimeCatalog, error) {
+	if endpoint == "" {
+		if !allowMemory {
+			return nil, errors.New("configure REDIS_URL, REDIS_ADDR or --redis-addr; local development can set --allow-in-memory-stores")
+		}
+		return NewMemoryRuntimeCatalog(), nil
+	}
+	redisCatalog, err := OpenRedisRuntimeCatalog(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	return redisCatalog, nil
+}
+
 // OpenRedisRuntimeCatalog accepts the existing host:port and Redis connection
 // URLs. All three services use the same authentication and verification rules.
 func OpenRedisRuntimeCatalog(endpoint string) (*RedisRuntimeCatalog, error) {

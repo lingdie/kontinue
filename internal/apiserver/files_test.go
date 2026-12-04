@@ -3,18 +3,22 @@ package apiserver
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/config"
 	"github.com/kontinue-sh/kontinue/internal/store"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 )
@@ -149,7 +153,7 @@ func TestLegacySignedURLRequiresSandboxToPredateIssuanceWindow(t *testing.T) {
 	expiry := time.Now().Unix() + 60
 	box := &store.SandboxRecord{SandboxID: "fixture", AccessToken: "token", CreatedAt: time.Now().Add(-2 * time.Hour)}
 	query := url.Values{"operation": {"read"}, "path": {"/data"}, "expiresAt": {strconv.FormatInt(expiry, 10)},
-		"signature": {s.signFileURL(box.SandboxID, "read", "/data", expiry, "")}}
+		"signature": {base64.RawURLEncoding.EncodeToString(fileURLMAC([]byte("legacy"), box.SandboxID, "read", "/data", expiry, ""))}}
 	r := httptest.NewRequest(http.MethodGet, "/v1/sandboxes/fixture/files?"+query.Encode(), nil)
 	if _, _, err := s.verifyFileURL(r, box); err != nil {
 		t.Fatal(err)
@@ -158,4 +162,78 @@ func TestLegacySignedURLRequiresSandboxToPredateIssuanceWindow(t *testing.T) {
 	if _, _, err := s.verifyFileURL(r, box); !errors.Is(err, errCredential) {
 		t.Fatalf("accepted ambiguous legacy URL: %v", err)
 	}
+}
+
+func TestFileURLKeyRotationAcrossExistingLinks(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "keys.json")
+	publish := func(content string) {
+		t.Helper()
+		tmp := filepath.Join(dir, "next")
+		if err := os.WriteFile(tmp, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish(`["original"]`)
+	file := config.NewSecretListFile(path)
+	_, err := file.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := store.NewMemoryMetadataStore()
+	box := &store.SandboxRecord{SandboxID: "box", TenantID: localTenant, AccessToken: "guest"}
+	if err := meta.CreateSandbox(t.Context(), box); err != nil {
+		t.Fatal(err)
+	}
+	legacy := NewServer(ServerConfig{Meta: meta, Catalog: store.NewMemoryRuntimeCatalog(), FileURLSecret: "original"})
+	defer legacy.Close()
+	s := NewServer(ServerConfig{Meta: meta, Catalog: store.NewMemoryRuntimeCatalog(), FileURLKeyFile: file, FileURLSecret: "unused"})
+	defer s.Close()
+	issue := func(server *Server) *http.Request {
+		t.Helper()
+		v, err := server.createSignedFileURL(t.Context(), "box", SignedFileURLRequest{Path: "/data", Operation: "read"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return httptest.NewRequest("GET", v.URL, nil)
+	}
+	check := func(link *http.Request, want error) {
+		t.Helper()
+		_, _, err := s.verifyFileURL(link, box)
+		if !errors.Is(err, want) {
+			t.Fatalf("verification error %v, expected %v", err, want)
+		}
+	}
+	old := issue(legacy)
+	check(old, nil)
+	publish(`["original","replacement"]`)
+	overlap := issue(s)
+	if _, _, err := legacy.verifyFileURL(overlap, box); err != nil {
+		t.Fatal("first key did not sign")
+	}
+	publish(`["replacement","original"]`)
+	next := issue(s)
+	check(old, nil)
+	check(next, nil)
+	if _, _, err := legacy.verifyFileURL(next, box); !errors.Is(err, errCredential) {
+		t.Fatal("new link accepted by old key")
+	}
+	publish(`["replacement"]`)
+	check(next, nil)
+	check(old, errCredential)
+	publish(`[]`)
+	check(next, errFileKeysUnavailable)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, next)
+	if w.Code != 503 {
+		t.Fatalf("invalid projection HTTP %d", w.Code)
+	}
+	if _, err := s.createSignedFileURL(t.Context(), "box", SignedFileURLRequest{Path: "/data", Operation: "read"}); !errors.Is(err, errFileKeysUnavailable) {
+		t.Fatal("issued link during invalid projection")
+	}
+	publish(`["replacement"]`)
+	check(next, nil)
 }

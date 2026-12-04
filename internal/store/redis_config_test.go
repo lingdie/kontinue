@@ -57,3 +57,22 @@ func TestRedisTLSHandshakeHonorsTheRequestDeadline(t *testing.T) {
 		t.Fatalf("TLS handshake outlived the deadline: %v", err)
 	}
 }
+
+func TestRuntimeCatalogRequiresExplicitMemoryMode(t *testing.T) {
+	if c, err := OpenRuntimeCatalog("", false); c != nil || err == nil {
+		t.Fatal("missing shared Redis endpoint accepted")
+	}
+	c, err := OpenRuntimeCatalog("", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.(*MemoryRuntimeCatalog); !ok {
+		t.Fatal("local catalog unavailable")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := OpenRuntimeCatalog("unknown://invalid", true); c != nil || err == nil {
+		t.Fatal("discarded an explicitly configured endpoint")
+	}
+}

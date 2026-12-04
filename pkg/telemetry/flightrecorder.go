@@ -5,11 +5,14 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/config"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
@@ -177,19 +180,60 @@ func (f *FlightRecorder) Query(traceID, sandboxID, snapshotID string, errorsOnly
 	return matched
 }
 
-// OperatorHandler protects traces across tenants on administrative endpoints.
-func (f *FlightRecorder) OperatorHandler(credential string) http.HandlerFunc {
-	handler := f.Handler()
-	if credential == "" {
-		return handler
+// OperatorCredentials controls read access to the service's network trace endpoint.
+type OperatorCredentials struct {
+	tokens config.SecretList
+	file   *config.ProjectedFile[config.SecretList]
+}
+
+func OperatorCredentialsFromEnv() OperatorCredentials {
+	if path := os.Getenv("KONTINUE_TRACE_TOKENS_FILE"); path != "" {
+		return OperatorCredentials{file: config.NewSecretListFile(path)}
 	}
+	if token := os.Getenv("KONTINUE_TRACE_TOKEN"); token != "" {
+		return OperatorCredentials{tokens: config.SecretList{[]byte(token)}}
+	}
+	return OperatorCredentials{}
+}
+
+func (c OperatorCredentials) Handler(f *FlightRecorder) http.HandlerFunc {
+	if f == nil || (len(c.tokens) == 0 && c.file == nil) {
+		return http.NotFound
+	}
+	handler := f.Handler()
 	return func(w http.ResponseWriter, r *http.Request) {
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+credential)) != 1 {
+		tokens := c.tokens
+		if c.file != nil {
+			var err error
+			tokens, err = c.file.Get()
+			if err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		authorized := ok && slices.ContainsFunc(tokens, func(token []byte) bool {
+			return subtle.ConstantTimeCompare([]byte(bearer), token) == 1
+		})
+		if !authorized {
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
 		handler(w, r)
 	}
+}
+
+// OperatorHandler protects a network trace endpoint with a static credential.
+func (f *FlightRecorder) OperatorHandler(credential string) http.HandlerFunc {
+	if credential == "" {
+		return http.NotFound
+	}
+	return (OperatorCredentials{tokens: config.SecretList{[]byte(credential)}}).Handler(f)
 }
 
 func (f *FlightRecorder) Handler() http.HandlerFunc {

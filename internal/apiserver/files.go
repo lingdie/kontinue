@@ -17,11 +17,25 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/config"
 	"github.com/kontinue-sh/kontinue/internal/store"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 )
 
 const maxFileURLTTL = 3600
+
+var errFileKeysUnavailable = errors.New("file URL signing keys unavailable")
+
+func (s *Server) signingKeys() (config.SecretList, error) {
+	if s.cfg.FileURLKeyFile == nil {
+		return s.staticFileKeys, nil
+	}
+	keys, err := s.cfg.FileURLKeyFile.Get()
+	if err != nil {
+		return nil, errors.Join(errFileKeysUnavailable, err)
+	}
+	return keys, nil
+}
 
 type SignedFileURLRequest struct {
 	Path             string `json:"path"`
@@ -70,7 +84,11 @@ func (s *Server) createSignedFileURL(ctx context.Context, sandboxID string, req 
 		return nil, fmt.Errorf("file URL expiry must be between 1 and 3600 seconds")
 	}
 	expiresAt := time.Now().Unix() + expiresIn
-	signature := s.signFileURL(sandboxID, operation, req.Path, expiresAt, sbx.AccessToken)
+	keys, err := s.signingKeys()
+	if err != nil {
+		return nil, err
+	}
+	signature := base64.RawURLEncoding.EncodeToString(fileURLMAC(keys[0], sandboxID, operation, req.Path, expiresAt, sbx.AccessToken))
 	query := url.Values{}
 	query.Set("v", "2")
 	query.Set("path", req.Path)
@@ -85,8 +103,8 @@ func (s *Server) createSignedFileURL(ctx context.Context, sandboxID string, req 
 	}, nil
 }
 
-func (s *Server) signFileURL(sandboxID, operation, path string, expiresAt int64, token string) string {
-	mac := hmac.New(sha256.New, s.fileURLKey)
+func fileURLMAC(key []byte, sandboxID, operation, path string, expiresAt int64, token string) []byte {
+	mac := hmac.New(sha256.New, key)
 	_, _ = io.WriteString(mac, sandboxID)
 	_, _ = io.WriteString(mac, "\x00")
 	_, _ = io.WriteString(mac, operation)
@@ -97,7 +115,7 @@ func (s *Server) signFileURL(sandboxID, operation, path string, expiresAt int64,
 	if token != "" {
 		_, _ = io.WriteString(mac, "\x00"+token)
 	}
-	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return mac.Sum(nil)
 }
 
 func (s *Server) verifyFileURL(r *http.Request, sbx *store.SandboxRecord) (string, string, error) {
@@ -131,11 +149,16 @@ func (s *Server) verifyFileURL(r *http.Request, sbx *store.SandboxRecord) (strin
 	default:
 		return "", "", errCredential
 	}
-	expected, err := base64.RawURLEncoding.DecodeString(s.signFileURL(sbx.SandboxID, operation, path, expiresAt, token))
-	if err != nil || !hmac.Equal(provided, expected) {
-		return "", "", errCredential
+	keys, err := s.signingKeys()
+	if err != nil {
+		return "", "", err
 	}
-	return operation, path, nil
+	for _, key := range keys {
+		if hmac.Equal(provided, fileURLMAC(key, sbx.SandboxID, operation, path, expiresAt, token)) {
+			return operation, path, nil
+		}
+	}
+	return "", "", errCredential
 }
 
 func (s *Server) serveSignedFile(w http.ResponseWriter, r *http.Request, sandboxID string) {
@@ -150,7 +173,7 @@ func (s *Server) serveSignedFile(w http.ResponseWriter, r *http.Request, sandbox
 	}
 	operation, path, err := s.verifyFileURL(r, sbx)
 	if err != nil {
-		writeProblem(w, r, invalidSandboxCredential, err)
+		writeLifecycleError(w, r, err)
 		return
 	}
 	if (operation == "read" && r.Method != http.MethodGet) || (operation == "write" && r.Method != http.MethodPut) {

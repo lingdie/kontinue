@@ -33,6 +33,11 @@ spec:
           securityContext:
             privileged: true
           env:
+            - name: KONTINUE_TRACE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kontinue-api-credentials
+                  key: trace-token
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
@@ -54,8 +59,9 @@ spec:
               containerPort: 8082
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: debug-http
+            timeoutSeconds: 2
             periodSeconds: 2
           volumeMounts:
             - name: containerd-sock
