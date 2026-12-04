@@ -460,6 +460,13 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 		s.mu.Unlock()
 		return s.replayHydration(ctx, previous, requestHash)
 	}
+	if retired, err := s.journal.podRetired(req.Slot.PodUID); err != nil || retired {
+		s.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return nil, status.Error(codes.FailedPrecondition, "Carrier Pod was retired")
+	}
 	receipt, err := s.journal.previousRelease(&protocol.ReleaseSlotRequest{SlotID: req.Slot.SlotID, SandboxID: req.SandboxID, ExecutionID: req.ExecutionID, LifecycleID: req.LifecycleID})
 	if err != nil || receipt.Released {
 		s.mu.Unlock()
@@ -679,23 +686,20 @@ func (s *Service) ReleaseSlot(ctx context.Context, req *protocol.ReleaseSlotRequ
 	s.mu.Lock()
 	st := s.activeSlots[req.SlotID]
 	if st == nil || st.SandboxID != req.SandboxID || st.ExecutionID != req.ExecutionID || (req.LifecycleID != "" && req.LifecycleID != st.LifecycleID) {
-		s.mu.Unlock()
-		receipt, err := s.journal.previousRelease(req)
-		if err != nil || receipt.Released || req.PodUID == "" {
-			return receipt, err
-		}
-		return &protocol.ReleaseSlotResponse{Released: true, Tainted: !req.ReuseSlot, PodUID: req.PodUID}, nil
+		defer s.mu.Unlock()
+		return s.releaseUnowned(req, st)
 	}
 	s.mu.Unlock()
 
 	st.releaseMu.Lock()
 	defer st.releaseMu.Unlock()
 	s.mu.Lock()
-	current := s.activeSlots[req.SlotID] == st
-	s.mu.Unlock()
-	if !current {
-		return s.journal.previousRelease(req)
+	current := s.activeSlots[req.SlotID]
+	if current != st {
+		defer s.mu.Unlock()
+		return s.releaseUnowned(req, current)
 	}
+	s.mu.Unlock()
 	// A crash can leave both the receipt and the claim. Only an exact match
 	// can retire the claim without running teardown again.
 	if st.Phase == releasing && req.LifecycleID == st.LifecycleID {
@@ -787,7 +791,7 @@ func (s *Service) persistReleaseReceipt(ctx context.Context, st *activeSlotState
 		}
 	}
 	response := &protocol.ReleaseSlotResponse{Released: true, Tainted: st.ReleaseTainted, PodUID: st.Slot.PodUID}
-	if err := s.journal.persist(receiptPath, response, false); err != nil {
+	if err := s.journal.recordRelease(receiptPath, response); err != nil {
 		return nil, err
 	}
 	return response, nil
@@ -795,6 +799,9 @@ func (s *Service) persistReleaseReceipt(ctx context.Context, st *activeSlotState
 
 // finishRelease runs under st.releaseMu after the release receipt is persisted.
 func (s *Service) finishRelease(st *activeSlotState, receipt *protocol.ReleaseSlotResponse) (*protocol.ReleaseSlotResponse, error) {
+	if err := s.journal.fenceReceipt(receipt); err != nil {
+		return nil, err
+	}
 	if err := s.journal.remove(st.Slot.SlotID); err != nil {
 		return nil, err
 	}
@@ -862,7 +869,15 @@ func (s *Service) GetLatestSnapshotResult(ctx context.Context, req *protocol.Get
 }
 
 func (s *Service) SetCarrierWatcher(w *CarrierPodWatcher) {
-	w.cfg.IsClaimed = func(slotID string) bool { s.mu.Lock(); defer s.mu.Unlock(); return s.activeSlots[slotID] != nil }
+	w.cfg.IsClaimed = func(slotID, uid string) bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.activeSlots[slotID] != nil {
+			return true
+		}
+		retired, err := s.journal.podRetired(uid)
+		return retired || err != nil
+	}
 	_, standalone := s.cfg.Driver.(*GVisorSandboxDriver)
 	w.cfg.ColdNetworkOnly = standalone && s.cfg.Carriers != nil
 	s.cfg.CarrierWatcher = w

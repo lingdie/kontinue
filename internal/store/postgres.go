@@ -213,7 +213,22 @@ func NewPostgresMetadataStore(ctx context.Context, connString string) (*Postgres
 
 func (s *PostgresMetadataStore) Close() { s.snapshotLocks.Close(); s.locks.Close(); s.pool.Close() }
 
-func (s *PostgresMetadataStore) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
+func (s *PostgresMetadataStore) Ping(ctx context.Context) error {
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	var writable bool
+	err = conn.QueryRow(ctx, "SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean").Scan(&writable)
+	if err == nil && !writable {
+		// Discard this connection so the next probe can resolve the writer
+		// endpoint again after a Service or DNS cutover.
+		_ = conn.Hijack().Close(ctx)
+		return errors.New("PostgreSQL metadata endpoint is read-only")
+	}
+	conn.Release()
+	return err
+}
 
 func (s *PostgresMetadataStore) Migrate(ctx context.Context) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {

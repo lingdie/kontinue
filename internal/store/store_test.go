@@ -38,10 +38,18 @@ func TestExecutionIDFencingAndSnapshotGC(t *testing.T) {
 	}
 
 	// 2. ExecutionID Fencing: execution=2 publishes route; stale execution=1 cannot overwrite or delete it!
-	if err := cat.PublishRoute(ctx, protocol.RouteRecord{SandboxID: "sbx-1", ExecutionID: 2, PodIP: "10.244.1.11"}); err != nil {
+	current := protocol.RouteRecord{SandboxID: "sbx-1", ExecutionID: 2, PodIP: "10.244.1.11"}
+	if err := cat.ReportExecution(ctx, current, store.ExecutionReport{State: store.OwnerReady}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.PublishRoute(ctx, current); err != nil {
 		t.Fatalf("PublishRoute v2: %v", err)
 	}
-	if err := cat.PublishRoute(ctx, protocol.RouteRecord{SandboxID: "sbx-1", ExecutionID: 1, PodIP: "10.244.1.9"}); !errors.Is(err, store.ErrStaleExecutionFence) {
+	stale := protocol.RouteRecord{SandboxID: "sbx-1", ExecutionID: 1, PodIP: "10.244.1.9"}
+	if err := cat.ReportExecution(ctx, stale, store.ExecutionReport{State: store.OwnerReady}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.PublishRoute(ctx, stale); !errors.Is(err, store.ErrStaleExecutionFence) {
 		t.Fatalf("expected stale PublishRoute v1 to fail with ErrStaleExecutionFence, got %v", err)
 	}
 	if err := cat.DeleteRouteFenced(ctx, "sbx-1", 1, ""); !errors.Is(err, store.ErrStaleExecutionFence) {
@@ -51,10 +59,14 @@ func TestExecutionIDFencingAndSnapshotGC(t *testing.T) {
 	if err != nil || r.PodIP != "10.244.1.11" {
 		t.Fatalf("expected v2 route intact, got (%+v, %v)", r, err)
 	}
-	if err := cat.PublishRoute(ctx, protocol.RouteRecord{SandboxID: "sbx-lifecycle", ExecutionID: 2, LifecycleID: "current", SlotID: "slot", PodIP: "10.244.1.12"}); err != nil {
+	lifecycle := protocol.RouteRecord{SandboxID: "sbx-lifecycle", ExecutionID: 2, LifecycleID: "current", SlotID: "slot", PodIP: "10.244.1.12"}
+	if err := cat.ReportExecution(ctx, lifecycle, store.ExecutionReport{State: store.OwnerReady}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.PublishRoute(ctx, lifecycle); err != nil {
 		t.Fatalf("PublishRoute current lifecycle: %v", err)
 	}
-	if err := cat.DrainRoute(ctx, protocol.RouteRecord{SandboxID: "sbx-lifecycle", ExecutionID: 2, LifecycleID: "old", SlotID: "slot"}); !errors.Is(err, store.ErrStaleExecutionFence) {
+	if err := cat.DrainRoute(ctx, protocol.RouteRecord{SandboxID: "sbx-lifecycle", ExecutionID: 2, LifecycleID: "old", SlotID: "slot"}, ""); !errors.Is(err, store.ErrStaleExecutionFence) {
 		t.Fatalf("expected stale lifecycle drain to fail, got %v", err)
 	}
 	if _, err := cat.GetRoute(ctx, "sbx-lifecycle"); err != nil {
@@ -179,6 +191,116 @@ func TestFailedOwnershipCannotForwardOrResurrect(t *testing.T) {
 	})
 }
 
+func TestRedisOwnershipFromPreviousWriter(t *testing.T) {
+	addr := os.Getenv("KONTINUE_TEST_REDIS")
+	if addr == "" {
+		t.Skip("KONTINUE_TEST_REDIS is unset")
+	}
+	ctx := t.Context()
+	catalog := store.NewRedisRuntimeCatalog(addr, "", 0)
+	defer catalog.Close()
+	raw := redis.NewClient(&redis.Options{Addr: addr})
+	defer raw.Close()
+	route := protocol.RouteRecord{SandboxID: "writer-" + rand.Text(), ExecutionID: 1, LifecycleID: "life", SlotID: "slot", NodeID: "worker"}
+	key := store.OwnerKey(route)
+	defer raw.Del(context.Background(), key, protocol.RouteKey(route.SandboxID), "kt:admissions:"+route.SandboxID)
+	ready := store.ExecutionReport{State: store.OwnerReady}
+	if err := catalog.ReportExecution(ctx, route, ready); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.PublishRoute(ctx, route); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.AdmitRoute(ctx, route.SandboxID, "ongoing"); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.HSet(ctx, key, "writer", "previous-history").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.ExecutionReport(ctx, route); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("accepted a report from another writer: %v", err)
+	}
+	if err := catalog.PublishRoute(ctx, route); !errors.Is(err, store.ErrStaleExecutionFence) {
+		t.Fatalf("published with a stale owner: %v", err)
+	}
+	if _, err := catalog.AdmitRoute(ctx, route.SandboxID, "new"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("admitted using a stale owner: %v", err)
+	}
+	if err := catalog.RenewAdmission(ctx, route.SandboxID, "ongoing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("renewed using a stale owner: %v", err)
+	}
+	if err := catalog.ReportExecution(ctx, route, ready); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := catalog.AdmitRoute(ctx, route.SandboxID, "confirmed"); err != nil || got.OwnerKey != key {
+		t.Fatalf("fresh worker confirmation did not restore the route: %v", err)
+	}
+}
+
+func TestRedisCapacityFromPreviousWriter(t *testing.T) {
+	addr := os.Getenv("KONTINUE_TEST_REDIS")
+	if addr == "" {
+		t.Skip("KONTINUE_TEST_REDIS is unset")
+	}
+	ctx := t.Context()
+	catalog := store.NewRedisRuntimeCatalog(addr, "", 0)
+	defer catalog.Close()
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	defer client.Close()
+	slot := protocol.CarrierSlot{NodeID: "worker-" + rand.Text(), SlotID: "slot-" + rand.Text(), Tier: "default"}
+	pool := protocol.IdlePoolKey(slot.NodeID, slot.Tier)
+	life := "life-" + rand.Text()
+	key := "kt:placement:" + life
+	defer client.Del(context.Background(), pool, "kt:pool-writer:"+pool, protocol.CarrierMetaKey(slot.SlotID), "kt:carrier:used:"+slot.SlotID, key)
+	if err := catalog.RegisterIdleSlot(ctx, slot); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Set(ctx, "kt:pool-writer:"+pool, "former", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := catalog.CountIdleSlots(ctx, slot.NodeID, slot.Tier); err != nil || n != 0 {
+		t.Fatalf("counted capacity from old writer: %d %v", n, err)
+	}
+	if _, err := catalog.ReserveIdleSlot(ctx, slot.NodeID, slot.Tier, life, false); !errors.Is(err, store.ErrNoIdleCarrierSlot) {
+		t.Fatalf("claimed from old pool: %v", err)
+	}
+	if ok, err := catalog.RegisterColdCarrier(ctx, slot, life, "former"); err != nil || ok {
+		t.Fatalf("accepted delayed discovery: %v %v", ok, err)
+	}
+	if err := catalog.RegisterIdleSlot(ctx, slot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.ReserveIdleSlot(ctx, slot.NodeID, slot.Tier, life, false); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := json.Marshal(map[string]any{"slot": slot, "writer": "former", "cold": false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"lookup", "claim", "return unused"} {
+		if err := client.Set(ctx, key, stale, time.Minute).Err(); err != nil {
+			t.Fatal(err)
+		}
+		switch op {
+		case "lookup":
+			if r, err := catalog.LookupReservation(ctx, life); err != nil || r != nil {
+				t.Fatalf("replayed old reservation: %v %v", r, err)
+			}
+		case "claim":
+			if _, err := catalog.ReserveIdleSlot(ctx, slot.NodeID, slot.Tier, life, false); !errors.Is(err, store.ErrNoIdleCarrierSlot) {
+				t.Fatalf("claimed old reservation: %v", err)
+			}
+		case "return unused":
+			if err := catalog.FinishReservation(ctx, life, true); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := catalog.CountIdleSlots(ctx, slot.NodeID, slot.Tier); err != nil || n != 0 {
+				t.Fatalf("returned stale reservation to new pool: %d %v", n, err)
+			}
+		}
+	}
+}
+
 func checkFailedOwnership(t *testing.T, cat store.RuntimeCatalog) {
 	ctx := context.Background()
 	id := "recovery-" + rand.Text()
@@ -285,12 +407,16 @@ func TestPlacementClaimReplaysAcrossSchedulingDecisions(t *testing.T) {
 func TestColdCarrierGoesToWaitingLifecycle(t *testing.T) {
 	check := func(t *testing.T, cat store.RuntimeCatalog) {
 		ctx := context.Background()
+		writer, err := cat.WriterID(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
 		life := fmt.Sprintf("cold-%d", time.Now().UnixNano())
 		slot := protocol.CarrierSlot{SlotID: "slot-" + life, NodeID: "node-a", Tier: life}
 		if err := cat.ExpectColdCarrier(ctx, life, slot.SlotID, time.Minute); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := cat.RegisterColdCarrier(ctx, slot, life); err != nil {
+		if _, err := cat.RegisterColdCarrier(ctx, slot, life, writer); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := cat.ReserveIdleSlot(ctx, slot.NodeID, slot.Tier, "other-"+life, false); !errors.Is(err, store.ErrNoIdleCarrierSlot) {
@@ -303,7 +429,7 @@ func TestColdCarrierGoesToWaitingLifecycle(t *testing.T) {
 		if err := cat.FinishReservation(ctx, life, false); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := cat.RegisterColdCarrier(ctx, slot, life); err != nil {
+		if _, err := cat.RegisterColdCarrier(ctx, slot, life, writer); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := cat.ClaimIdleSlot(ctx, slot.NodeID, slot.Tier); !errors.Is(err, store.ErrNoIdleCarrierSlot) {
@@ -318,7 +444,7 @@ func TestColdCarrierGoesToWaitingLifecycle(t *testing.T) {
 		if err := cat.FinishReservation(ctx, cancelled, true); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := cat.RegisterColdCarrier(ctx, slot, cancelled); err != nil {
+		if _, err := cat.RegisterColdCarrier(ctx, slot, cancelled, writer); err != nil {
 			t.Fatal(err)
 		}
 		shared, err := cat.ClaimIdleSlot(ctx, slot.NodeID, slot.Tier)
@@ -329,13 +455,13 @@ func TestColdCarrierGoesToWaitingLifecycle(t *testing.T) {
 		early := "network-" + life
 		slot.SlotID = "slot-" + early
 		slot.NetworkReadyOnly = true
-		if published, err := cat.RegisterColdCarrier(ctx, slot, early); err != nil || published {
+		if published, err := cat.RegisterColdCarrier(ctx, slot, early, writer); err != nil || published {
 			t.Fatalf("published a network-only Carrier without a matching expectation: %t %v", published, err)
 		}
 		if err := cat.ExpectColdCarrier(ctx, early, slot.SlotID, time.Minute); err != nil {
 			t.Fatal(err)
 		}
-		if published, err := cat.RegisterColdCarrier(ctx, slot, early); err != nil || !published {
+		if published, err := cat.RegisterColdCarrier(ctx, slot, early, writer); err != nil || !published {
 			t.Fatalf("did not reserve the expected network-only Carrier: %t %v", published, err)
 		}
 		if err := cat.FinishReservation(ctx, early, true); err != nil {
@@ -345,7 +471,7 @@ func TestColdCarrierGoesToWaitingLifecycle(t *testing.T) {
 			t.Fatalf("cancellation exposed a network-only Carrier to the shared pool: %v", err)
 		}
 		slot.NetworkReadyOnly = false
-		if published, err := cat.RegisterColdCarrier(ctx, slot, early); err != nil || !published {
+		if published, err := cat.RegisterColdCarrier(ctx, slot, early, writer); err != nil || !published {
 			t.Fatalf("the completed placeholder could not be discovered after cancellation: %t %v", published, err)
 		}
 	}
@@ -418,7 +544,15 @@ func TestRedisReserveSkipsIdleMembersWithoutMetadata(t *testing.T) {
 	usedKey := "kt:carrier:used:" + valid.SlotID
 	rdb := redis.NewClient(&redis.Options{Addr: addr})
 	defer rdb.Close()
-	defer rdb.Del(ctx, poolKey, metaKey, usedKey)
+	defer rdb.Del(ctx, poolKey, "kt:pool-writer:"+poolKey, metaKey, usedKey)
+	cat := store.NewRedisRuntimeCatalog(addr, "", 0)
+	defer cat.Close()
+	if err := cat.RegisterIdleSlot(ctx, valid); err != nil {
+		t.Fatal(err)
+	}
+	if err := rdb.Del(ctx, metaKey).Err(); err != nil {
+		t.Fatal(err)
+	}
 
 	stale := make([]any, 128)
 	for i := range stale {
@@ -427,22 +561,13 @@ func TestRedisReserveSkipsIdleMembersWithoutMetadata(t *testing.T) {
 	if err := rdb.SAdd(ctx, poolKey, stale...).Err(); err != nil {
 		t.Fatal(err)
 	}
-	cat := store.NewRedisRuntimeCatalog(addr, "", 0)
-	defer cat.Close()
 	if _, err := cat.ReserveIdleSlot(ctx, nodeID, tier, "", false); !errors.Is(err, store.ErrNoIdleCarrierSlot) {
 		t.Fatalf("stale pool members produced reservation: %v", err)
 	}
 	if count, err := cat.CountIdleSlots(ctx, nodeID, tier); err != nil || count != 0 {
 		t.Fatalf("stale pool members remained after reservation: count=%d err=%v", count, err)
 	}
-	raw, err := json.Marshal(valid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := rdb.Set(ctx, metaKey, raw, time.Minute).Err(); err != nil {
-		t.Fatal(err)
-	}
-	if err := rdb.SAdd(ctx, poolKey, valid.SlotID).Err(); err != nil {
+	if err := cat.RegisterIdleSlot(ctx, valid); err != nil {
 		t.Fatal(err)
 	}
 	reservation, err := cat.ReserveIdleSlot(ctx, nodeID, tier, "", false)

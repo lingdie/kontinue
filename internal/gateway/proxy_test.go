@@ -46,10 +46,10 @@ func TestGatewayDependencyFailuresHideInternalDiagnostics(t *testing.T) {
 			var routes store.RuntimeCatalog = catalog
 			if tc.wantStatus == http.StatusServiceUnavailable {
 				routes = failedAdmissionCatalog{RuntimeCatalog: catalog, err: internalErr}
-			} else if err := catalog.PublishRoute(context.Background(), protocol.RouteRecord{
-				SandboxID: "box", ExecutionID: 1, PodIP: "127.0.0.1", AccessDigest: protocol.AccessDigest(token),
-			}); err != nil {
-				t.Fatal(err)
+			} else {
+				publishTestRoute(t, catalog, protocol.RouteRecord{
+					SandboxID: "box", ExecutionID: 1, PodIP: "127.0.0.1", AccessDigest: protocol.AccessDigest(token),
+				})
 			}
 			gateway := NewGateway(Config{Catalog: routes})
 			gateway.transport = failedProxyTransport{err: internalErr}
@@ -121,9 +121,7 @@ func TestGatewayWebSocketSubprotocolEndToEnd(t *testing.T) {
 	defer backend.Close()
 
 	catalog := store.NewMemoryRuntimeCatalog()
-	if err := catalog.PublishRoute(context.Background(), protocol.RouteRecord{SandboxID: sandboxID, ExecutionID: 1, PodIP: strings.TrimPrefix(backend.URL, "http://"), AccessDigest: protocol.AccessDigest(token)}); err != nil {
-		t.Fatal(err)
-	}
+	publishTestRoute(t, catalog, protocol.RouteRecord{SandboxID: sandboxID, ExecutionID: 1, PodIP: strings.TrimPrefix(backend.URL, "http://"), AccessDigest: protocol.AccessDigest(token)})
 	gateway := httptest.NewServer(NewGateway(Config{Catalog: catalog}).Handler())
 	defer gateway.Close()
 
@@ -156,5 +154,15 @@ func TestGatewayWebSocketSubprotocolEndToEnd(t *testing.T) {
 	}
 	if string(echoed) != "echo:hello" {
 		t.Fatalf("echo payload = %q", echoed)
+	}
+}
+
+func publishTestRoute(t *testing.T, catalog store.RuntimeCatalog, route protocol.RouteRecord) {
+	t.Helper()
+	if err := catalog.ReportExecution(t.Context(), route, store.ExecutionReport{State: store.OwnerReady}); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.PublishRoute(t.Context(), route); err != nil {
+		t.Fatal(err)
 	}
 }

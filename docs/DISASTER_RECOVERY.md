@@ -1,4 +1,60 @@
-# Restoring a Kubernetes cluster from a cold backup
+# Kubernetes disaster recovery
+
+## Rehearse a database writer switchover
+
+Use an isolated cluster with a PostgreSQL primary and physical standby, a Redis primary and replica, and stable writer endpoints for both. Keep the workers, guest storage and signing keys available throughout the exercise. Record Pod UIDs, restart counts and the ready endpoints for the API and gateway Services. Direct Pod probes allow an observer to reach a process after Kubernetes withdraws it from a Service.
+
+Export the drill tenant's `KONTINUE_TENANT_TOKEN` and set `API`, `GATEWAY` and `BASE_IMAGE` for the cluster. Create two fixtures. The first keeps its process running. The second checkpoints the process and releases its Carrier. Store their private receipts outside the cluster.
+
+```sh
+umask 077
+DR_WORK=$(mktemp -d)
+dr_guest() (
+  action=$1
+  receipt="$DR_WORK/$2.json"
+  shift 2
+  python3 hack/test-disaster-recovery.py "$action" --receipt "$receipt" \
+    --api "$API" --gateway "$GATEWAY" --base-image "$BASE_IMAGE" "$@"
+)
+dr_guest prepare live --keep-running
+dr_guest prepare suspended
+```
+
+1. Take a WAL position on the primary after fixture creation and wait for the standby to replay it. Verify the suspended row on the standby. Fence the old writer and close existing connections before routing the writer endpoint to the standby. While it is still read-only, expect API `/readyz` to return 503 and the API Service to withdraw its endpoint. The gateway and worker should stay ready and the live process should still answer through the gateway.
+2. Promote the standby and wait for API readiness and Service endpoints. Change the live sandbox timeout through the API and read back the value on the new primary to verify a fresh durable write.
+3. For a synchronized Redis switchover, issue a marker write and `WAIT` on the same client connection. Read the marker on the intended replica. Fence the primary, close existing client connections and point the writer endpoint at the replica. Before promotion, expect API, gateway and worker readiness to return 503. Check that the two Services withdraw their endpoints and all three direct `/healthz` probes stay at 200. Promote the selected replica and wait for readiness and Service recovery.
+4. Run both checks within the signed links' one-hour lifetime, compare Pod UIDs and restart counts, then clean up the fixtures and private receipts.
+
+```sh
+dr_guest verify live --check-signed-url
+dr_guest verify suspended --check-signed-url
+dr_guest cleanup live
+dr_guest cleanup suspended
+```
+
+On 2026-12-01, an arm64 Kind cluster with one gVisor worker passed this sequence against two PostgreSQL instances and two Redis instances. The live guest retained its node, lifecycle and execution number. The suspended guest resumed at the next execution. Both retained their listener PID, 8 MiB memory checksum and 64 KiB file with its original owner, group and mode. Both original signed downloads returned the expected bytes. The API, gateway and worker Pods kept their original UIDs and restart counts. This exercise fenced each writer after synchronization. Production recovery times and election behavior require a rehearsal on the target infrastructure.
+
+### Promote a Redis replica missing recent placements
+
+Use a separate rehearsal with a healthy PostgreSQL writer. Start a fixture with `dr_guest prepare before --keep-running`. Confirm its route and worker ownership report reached the Redis replica, and that there are warm Carriers in its worker's idle pool. Interrupt only the replica's upstream connection. Keep the original primary serving the application.
+
+1. Run `dr_guest prepare after --keep-running` through the original primary. Run `dr_guest suspend before` to checkpoint the first fixture and update its receipt. On the disconnected replica, verify that the first route still exists, the second route is absent, and the second guest's actual Carrier still appears in the idle set. These observations establish which acknowledged catalog changes will be lost.
+2. Fence the old primary, direct the writer endpoint to the disconnected replica, verify readiness withdrawal and promote it. Record the remaining TTL of the former ownership report. Wait for Service recovery.
+3. Run `dr_guest verify before --gateway-first --check-signed-url`. The first guest command should wake the correct checkpoint. Run `dr_guest verify after --check-signed-url` to verify the live guest's original execution and data. Create a third live fixture, verify all three own distinct Carriers and repeat the live check after allocation. Clean up all three fixtures and receipts.
+
+Worker reports and Redis-only reservations carry the current primary's replication history ID. On promotion, workers check local CRI inventory and publish fresh capacity. PostgreSQL retains any already-persisted assignment for replay. A pending release that encounters a different worker claim cannot authorize deletion of that claim's Pod. A deletion receipt for a tainted Pod fences its UID against subsequent activation, including after a worker daemon restart.
+
+On 2026-12-01, the one-worker Kind cluster ran this drill with service images built from `cf8f842`. Immediately before the first gateway wake, the old ownership report still had 18.32 seconds left. The suspended sandbox resumed on that first command and advanced one execution. The live sandbox returned its original PID and RAM checksum on the first command in 0.08 seconds. Its node, lifecycle and execution number were unchanged. All three sandboxes verified their original 8 MiB memory buffers, 64 KiB files, permissions and signed downloads, and occupied distinct Carriers. The API, gateway and worker Pod UIDs and restart counts stayed unchanged. Cleanup left zero sandbox and volume rows. PostgreSQL remained available throughout this exercise. The next drill covers an already-open gateway stream.
+
+### Protect open requests during Redis promotion
+
+The gateway and signed file transfers acquire renewable admissions while a request uses a guest. A lagging replica can miss a whole admission. For executions placed before the cutover, the API therefore waits one admission lifetime (two minutes) from the first observation of the new writer before allowing a drain. This also covers older PostgreSQL records without a placement writer. Repaired routes keep the original placement history. Suspends can return HTTP 409 during this interval. A delete can persist its intent and finish through reconciliation. Executions first placed on the new writer can drain immediately when they have no active requests.
+
+To exercise the case, start with a live fixture and a synchronized route, disconnect the replica, then open a streaming HTTP response through the gateway. Verify that the client is receiving bytes, the primary has one entry in `kt:admissions:<sandbox-id>` and the replica has none. Request a suspend before and after fencing the primary and promoting the replica. Expect 409 both times. Keep the client connected during these checks. An admission omitted from replication loses its lease on renewal and the gateway closes the stream. Check an independent new sandbox can suspend and resume during the interval. Retry the original suspend after the window and verify the guest and its signed volume file.
+
+In the one-worker Kind rehearsal, `cf8f842` accepted the suspend on the promoted writer while the client was still receiving bytes. With service images built from `469e6b0`, the suspend returned 409. The last stream bytes arrived 34.63 seconds after promotion. A separate deletion remained pending and a new sandbox suspended and resumed. After the recovery window, the original sandbox suspended, woke on its first gateway command, and retained its PID, 8 MiB memory checksum and signed file. The API, gateway and worker kept their original Pod UIDs and restart counts.
+
+## Restore a cluster from a cold backup
 
 This procedure recovers acknowledged, suspended sandboxes and their shared volumes when the original control plane, workers, caches and databases are unavailable. The recovery point is the last complete backup taken with writers stopped. Record the backup timestamp, cluster provisioning time, restore duration, verification duration and cutover time separately.
 

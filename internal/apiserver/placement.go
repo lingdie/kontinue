@@ -26,6 +26,7 @@ type PlacementRequest struct {
 }
 
 type PlacementDecision struct {
+	Writer       string
 	Node         protocol.NodeHeartbeat
 	Slot         protocol.CarrierSlot
 	RestoreMode  string
@@ -155,7 +156,7 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 			}
 		}
 		span.SetAttributes(attribute.String(telemetry.AttrNodeID, cand.hb.NodeID), attribute.String(telemetry.AttrSlotID, reservation.Slot.SlotID), attribute.String(telemetry.AttrRestoreMode, cand.mode), attribute.Bool("carrier.cold_fallback", reservation.Cold))
-		return &PlacementDecision{Node: cand.hb, Slot: reservation.Slot, RestoreMode: cand.mode, ColdFallback: reservation.Cold}, nil
+		return &PlacementDecision{Node: cand.hb, Slot: reservation.Slot, Writer: reservation.Writer, RestoreMode: cand.mode, ColdFallback: reservation.Cold}, nil
 	}
 	// Cordon applies to new work. A lifecycle with an assignment or an already
 	// submitted cold Pod must finish on its original node, including on replay.

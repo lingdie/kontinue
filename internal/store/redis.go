@@ -13,12 +13,31 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// Lua Script 1: Atomically pop an idle Carrier Slot from kt:pool:idle:{node}:{tier} and return its metadata JSON.
-var luaClaimIdleSlot = redis.NewScript(`
+// A promoted replica can still advertise a Carrier claimed on the fenced
+// primary. Only CRI discovery on this writer may refill the idle pool.
+const luaWriterPool = luaWriterID + `
+local function openPool(pool, writer)
+    local key = "kt:pool-writer:" .. pool
+    if redis.call("GET", key) ~= writer then
+        redis.call("DEL", pool)
+        redis.call("SET", key, writer)
+    end
+end
+local function reservation(key, writer)
+    local raw = redis.call("GET", key)
+    if raw and cjson.decode(raw).writer == writer then return raw end
+    if raw then redis.call("DEL", key) end
+    return nil
+end
+`
+
+var luaClaimIdleSlot = redis.NewScript(luaWriterPool + `
+local writer = writerID()
 if ARGV[2] ~= "" then
-    local previous = redis.call("GET", KEYS[2])
+    local previous = reservation(KEYS[2], writer)
     if previous then return previous end
 end
+if redis.call("GET", "kt:pool-writer:" .. KEYS[1]) ~= writer then return nil end
 while true do
     local slotId = redis.call("SPOP", KEYS[1])
     if not slotId then
@@ -29,7 +48,7 @@ while true do
     if meta then
         redis.call("DEL", metaKey)
         redis.call("SET", "kt:carrier:used:" .. slotId, ARGV[2], "EX", 86400)
-        local reservation = cjson.encode({slot=cjson.decode(meta),cold=ARGV[3]=="1"})
+        local reservation = cjson.encode({slot=cjson.decode(meta),cold=ARGV[3]=="1",writer=writer})
         if ARGV[2] ~= "" then redis.call("SET", KEYS[2], reservation) end
         return reservation
     end
@@ -37,15 +56,14 @@ end
 `)
 
 // Lua Script 2: Monotonic ExecutionID-fenced route upsert (prevents stale starts overwriting newer executions).
-var luaPublishRouteFenced = redis.NewScript(`
-local state=redis.call("HGET",KEYS[2],"state")
-if (state or ARGV[6]~="") and state~="ready" then return 0 end
+var luaPublishRouteFenced = redis.NewScript(luaOwnerReady + `
+if not ownerReady(KEYS[2]) then return 0 end
 local cur = redis.call("GET", KEYS[1])
 if cur then
     local parsed = cjson.decode(cur)
     local generation = tonumber(parsed.executionId)
     if generation > tonumber(ARGV[1]) or
-       (generation == tonumber(ARGV[1]) and ((parsed.slotId or "") ~= ARGV[4] or (parsed.lifecycleId or "") ~= ARGV[5] or (parsed.nodeId or "") ~= ARGV[7])) then
+       (generation == tonumber(ARGV[1]) and ((parsed.slotId or "") ~= ARGV[4] or (parsed.lifecycleId or "") ~= ARGV[5] or (parsed.nodeId or "") ~= ARGV[6])) then
         return 0
     end
 end
@@ -67,11 +85,11 @@ redis.call("DEL", KEYS[1])
 return 1
 `)
 
-var luaAdmitRoute = redis.NewScript(`
+var luaAdmitRoute = redis.NewScript(luaOwnerReady + `
 local route = redis.call("GET", KEYS[1])
 if not route then return nil end
 local owner=cjson.decode(route).ownerKey
-if owner and redis.call("HGET",owner,"state")~="ready" then return nil end
+if not ownerReady(owner) then return nil end
 local now = tonumber(redis.call("TIME")[1])
 redis.call("ZREMRANGEBYSCORE", KEYS[2], "-inf", now)
 redis.call("ZADD", KEYS[2], now+tonumber(ARGV[2]), ARGV[1])
@@ -79,12 +97,17 @@ redis.call("EXPIRE", KEYS[2], ARGV[2])
 return route
 `)
 
-var luaDrainRoute = redis.NewScript(`
+var luaDrainRoute = redis.NewScript(luaAdmissionHistory + `
 local raw = redis.call("GET", KEYS[1])
 if raw then
     local route = cjson.decode(raw)
 	if tonumber(route.executionId) ~= tonumber(ARGV[1]) or route.slotId ~= ARGV[2] or
 	   (ARGV[3] ~= "" and (route.lifecycleId or "") ~= ARGV[3]) then return -1 end
+end
+local writer = writerID()
+if writer ~= ARGV[4] then
+    local since = observeWriter(KEYS[4], writer)
+    if milliseconds() - since < tonumber(ARGV[5]) then return 0 end
 end
 redis.call("ZREMRANGEBYSCORE", KEYS[3], "-inf", redis.call("TIME")[1])
 if redis.call("ZCARD", KEYS[3]) > 0 or tonumber(redis.call("GET", KEYS[2]) or "0") > 0 then return 0 end
@@ -109,18 +132,27 @@ func NewRedisRuntimeCatalog(addr, password string, db int) *RedisRuntimeCatalog 
 }
 
 func (c *RedisRuntimeCatalog) Ping(ctx context.Context) error {
-	return c.rdb.Ping(ctx).Err()
+	pipe := c.rdb.Pipeline()
+	pipe.Eval(ctx, luaWriterID+"return writerID()", nil)
+	// XX exercises write admission (including ACLs and replication limits)
+	// without creating the reserved probe key or growing the replication log.
+	pipe.SetXX(ctx, "kt:readiness:writer", "1", time.Minute)
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 func (c *RedisRuntimeCatalog) Close() error { return c.rdb.Close() }
 
-var luaRegisterIdleSlot = redis.NewScript(`
+var luaRegisterIdleSlot = redis.NewScript(luaWriterPool + `
+local writer = writerID()
+if writer ~= ARGV[5] then return 0 end
+openPool(KEYS[3], writer)
 if redis.call("EXISTS",KEYS[1])==1 then return 0 end
-if ARGV[3]~="" and redis.call("GET",KEYS[4])==ARGV[2] and redis.call("EXISTS",KEYS[5])==0 then
+if ARGV[3]~="" and redis.call("GET",KEYS[4])==ARGV[2] and not reservation(KEYS[5],writer) then
     redis.call("DEL",KEYS[2],KEYS[4])
     redis.call("SREM",KEYS[3],ARGV[2])
     redis.call("SET",KEYS[1],ARGV[3],"EX",86400)
-    redis.call("SET",KEYS[5],cjson.encode({slot=cjson.decode(ARGV[1]),cold=true}))
+    redis.call("SET",KEYS[5],cjson.encode({slot=cjson.decode(ARGV[1]),cold=true,writer=writer}))
     return 1
 end
 if ARGV[4]=="1" then return 0 end
@@ -130,7 +162,11 @@ return 1
 `)
 
 func (c *RedisRuntimeCatalog) RegisterIdleSlot(ctx context.Context, slot protocol.CarrierSlot) error {
-	_, err := c.RegisterColdCarrier(ctx, slot, "")
+	writer, err := c.WriterID(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = c.RegisterColdCarrier(ctx, slot, "", writer)
 	return err
 }
 
@@ -146,7 +182,7 @@ func (c *RedisRuntimeCatalog) ExpectedColdCarrier(ctx context.Context, life stri
 	return slot, err
 }
 
-func (c *RedisRuntimeCatalog) RegisterColdCarrier(ctx context.Context, slot protocol.CarrierSlot, life string) (bool, error) {
+func (c *RedisRuntimeCatalog) RegisterColdCarrier(ctx context.Context, slot protocol.CarrierSlot, life, writer string) (bool, error) {
 	if slot.Tier == "" {
 		slot.Tier = protocol.DefaultCarrierTier
 	}
@@ -155,7 +191,7 @@ func (c *RedisRuntimeCatalog) RegisterColdCarrier(ctx context.Context, slot prot
 		return false, err
 	}
 	result, err := luaRegisterIdleSlot.Run(ctx, c.rdb, []string{"kt:carrier:used:" + slot.SlotID, protocol.CarrierMetaKey(slot.SlotID),
-		protocol.IdlePoolKey(slot.NodeID, slot.Tier), "kt:cold:expected:" + life, "kt:placement:" + life}, raw, slot.SlotID, life, slot.NetworkReadyOnly).Int()
+		protocol.IdlePoolKey(slot.NodeID, slot.Tier), "kt:cold:expected:" + life, "kt:placement:" + life}, raw, slot.SlotID, life, slot.NetworkReadyOnly, writer).Int()
 	return result == 1, err
 }
 
@@ -187,12 +223,14 @@ func (c *RedisRuntimeCatalog) ClaimIdleSlot(ctx context.Context, nodeID, tier st
 	return &r.Slot, nil
 }
 
+var luaLookupReservation = redis.NewScript(luaWriterPool + `return reservation(KEYS[1], writerID())`)
+
 // LookupReservation replays an existing assignment without consuming new capacity.
 func (c *RedisRuntimeCatalog) LookupReservation(ctx context.Context, life string) (*SlotReservation, error) {
 	if life == "" {
 		return nil, nil
 	}
-	raw, err := c.rdb.Get(ctx, "kt:placement:"+life).Bytes()
+	raw, err := luaLookupReservation.Run(ctx, c.rdb, []string{"kt:placement:" + life}).Text()
 	if errors.Is(err, redis.Nil) {
 		return nil, nil
 	}
@@ -200,7 +238,7 @@ func (c *RedisRuntimeCatalog) LookupReservation(ctx context.Context, life string
 		return nil, err
 	}
 	var reservation SlotReservation
-	if err := json.Unmarshal(raw, &reservation); err != nil {
+	if err := json.Unmarshal([]byte(raw), &reservation); err != nil {
 		return nil, err
 	}
 	return &reservation, nil
@@ -224,16 +262,19 @@ func (c *RedisRuntimeCatalog) ReserveIdleSlot(ctx context.Context, nodeID, tier,
 	return &r, nil
 }
 
-var luaFinishReservation = redis.NewScript(`
+var luaFinishReservation = redis.NewScript(luaWriterPool + `
 redis.call("DEL",KEYS[2])
 local raw=redis.call("GET",KEYS[1])
 if not raw then return 1 end
 if ARGV[2]=="1" then
-    local slot=cjson.decode(raw).slot
+    local record=cjson.decode(raw)
+    local slot=record.slot
     local used="kt:carrier:used:"..slot.slotId
-    if redis.call("GET",used)==ARGV[1] then
+    local writer=writerID()
+    if record.writer==writer and redis.call("GET",used)==ARGV[1] then
         redis.call("DEL",used)
         if not slot.networkReadyOnly then
+            openPool(ARGV[4]..slot.nodeId..":"..slot.tier, writer)
             redis.call("SET",ARGV[3]..slot.slotId,cjson.encode(slot),"EX",86400)
             redis.call("SADD",ARGV[4]..slot.nodeId..":"..slot.tier,slot.slotId)
         end
@@ -247,21 +288,26 @@ func (c *RedisRuntimeCatalog) FinishReservation(ctx context.Context, life string
 	return luaFinishReservation.Run(ctx, c.rdb, []string{"kt:placement:" + life, "kt:cold:expected:" + life}, life, returnUnused, protocol.RedisPrefixCarrierMeta, protocol.RedisPrefixIdlePool).Err()
 }
 
+var luaCountIdleSlots = redis.NewScript(luaWriterID + `
+if redis.call("GET", "kt:pool-writer:" .. KEYS[1]) ~= writerID() then return 0 end
+return redis.call("SCARD", KEYS[1])
+`)
+
 func (c *RedisRuntimeCatalog) CountIdleSlots(ctx context.Context, nodeID, tier string) (int, error) {
 	if tier == "" {
 		tier = protocol.DefaultCarrierTier
 	}
-	n, err := c.rdb.SCard(ctx, protocol.IdlePoolKey(nodeID, tier)).Result()
-	return int(n), err
+	return luaCountIdleSlots.Run(ctx, c.rdb, []string{protocol.IdlePoolKey(nodeID, tier)}).Int()
 }
 
 func (c *RedisRuntimeCatalog) PublishRoute(ctx context.Context, route protocol.RouteRecord) error {
+	route.OwnerKey = OwnerKey(route)
 	raw, err := json.Marshal(route)
 	if err != nil {
 		return err
 	}
-	res, err := luaPublishRouteFenced.Run(ctx, c.rdb, []string{protocol.RouteKey(route.SandboxID), OwnerKey(route)},
-		route.ExecutionID, string(raw), int((24 * time.Hour).Seconds()), route.SlotID, route.LifecycleID, route.OwnerKey, route.NodeID).Int()
+	res, err := luaPublishRouteFenced.Run(ctx, c.rdb, []string{protocol.RouteKey(route.SandboxID), route.OwnerKey},
+		route.ExecutionID, string(raw), int((24 * time.Hour).Seconds()), route.SlotID, route.LifecycleID, route.NodeID).Int()
 	if err != nil {
 		return err
 	}
@@ -315,12 +361,12 @@ func (c *RedisRuntimeCatalog) AdmitRoute(ctx context.Context, id, requestID stri
 
 func admissionsKey(id string) string { return "kt:admissions:" + id }
 
-var luaRenewAdmission = redis.NewScript(`
+var luaRenewAdmission = redis.NewScript(luaOwnerReady + `
 local now = tonumber(redis.call("TIME")[1])
 local route=redis.call("GET",KEYS[2])
 if not route then return 0 end
 local owner=cjson.decode(route).ownerKey
-if owner and redis.call("HGET",owner,"state")~="ready" then return 0 end
+if not ownerReady(owner) then return 0 end
 local expires = redis.call("ZSCORE", KEYS[1], ARGV[1])
 if not expires or tonumber(expires) <= now then return 0 end
 redis.call("ZADD", KEYS[1], now+tonumber(ARGV[2]), ARGV[1])
@@ -339,8 +385,9 @@ func (c *RedisRuntimeCatalog) FinishAdmission(ctx context.Context, id, requestID
 	return c.rdb.ZRem(ctx, admissionsKey(id), requestID).Err()
 }
 
-func (c *RedisRuntimeCatalog) DrainRoute(ctx context.Context, r protocol.RouteRecord) error {
-	result, err := luaDrainRoute.Run(ctx, c.rdb, []string{protocol.RouteKey(r.SandboxID), protocol.InflightKey(r.SandboxID), admissionsKey(r.SandboxID)}, r.ExecutionID, r.SlotID, r.LifecycleID).Int()
+func (c *RedisRuntimeCatalog) DrainRoute(ctx context.Context, r protocol.RouteRecord, placementWriter string) error {
+	result, err := luaDrainRoute.Run(ctx, c.rdb, []string{protocol.RouteKey(r.SandboxID), protocol.InflightKey(r.SandboxID), admissionsKey(r.SandboxID), admissionHistoryKey},
+		r.ExecutionID, r.SlotID, r.LifecycleID, placementWriter, AdmissionTTL.Milliseconds()).Int()
 	if err != nil {
 		return err
 	}

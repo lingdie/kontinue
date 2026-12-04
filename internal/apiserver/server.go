@@ -1062,7 +1062,7 @@ func (s *Server) suspendSandbox(ctx context.Context, sandboxID string, observed 
 	if err != nil {
 		return nil, err
 	}
-	if err := s.cfg.Catalog.DrainRoute(ctx, *route); err != nil {
+	if err := s.cfg.Catalog.DrainRoute(ctx, *route, sbx.PlacementWriter); err != nil {
 		return nil, err
 	}
 
@@ -1361,10 +1361,10 @@ func sameRouteExecution(r *protocol.RouteRecord, sb *store.SandboxRecord) bool {
 }
 
 func matchesRunningRoute(r *protocol.RouteRecord, sb *store.SandboxRecord) bool {
-	// Older routes authorize through the API and can lack the digest and owner key.
+	// Worker-published routes without a digest authorize through the API.
 	return sameRouteExecution(r, sb) && r.PodIP == sb.PodIP &&
 		(r.AccessDigest == "" || r.AccessDigest == protocol.AccessDigest(sb.AccessToken)) &&
-		(r.OwnerKey == "" || r.OwnerKey == store.OwnerKey(*r))
+		r.OwnerKey == store.OwnerKey(*r)
 }
 
 // Call with the lifecycle lock held. A newer or competing execution keeps its
@@ -1374,9 +1374,6 @@ func (s *Server) ensureRunningRoute(ctx context.Context, sbx *store.SandboxRecor
 	switch {
 	case err == nil:
 		if matchesRunningRoute(existing, sbx) {
-			if existing.OwnerKey == "" {
-				return nil
-			}
 			report, err := s.cfg.Catalog.ExecutionReport(ctx, *existing)
 			if errors.Is(err, store.ErrNotFound) || (err == nil && report.State != store.OwnerReady) {
 				return status.Error(codes.Unavailable, "worker has not confirmed route ownership")
@@ -1528,7 +1525,7 @@ func (s *Server) releaseForDeletion(ctx context.Context, sbx *store.SandboxRecor
 		return err
 	}
 	if sbx.CurrentSlotID != "" {
-		if err := s.cfg.Catalog.DrainRoute(ctx, protocol.RouteRecord{SandboxID: sbx.SandboxID, SlotID: sbx.CurrentSlotID, ExecutionID: sbx.ExecutionID, LifecycleID: sbx.LifecycleID}); err != nil {
+		if err := s.cfg.Catalog.DrainRoute(ctx, protocol.RouteRecord{SandboxID: sbx.SandboxID, SlotID: sbx.CurrentSlotID, ExecutionID: sbx.ExecutionID, LifecycleID: sbx.LifecycleID}, sbx.PlacementWriter); err != nil {
 			return err
 		}
 		if err := s.releaseExecution(ctx, sbx); err != nil {

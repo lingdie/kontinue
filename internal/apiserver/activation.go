@@ -154,6 +154,9 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 			slot.NodeID, slot.NodeIP, slot.NodeGRPCAddr = dec.Node.NodeID, dec.Node.NodeIP, dec.Node.GRPCAddr
 			sb.PendingPlacement = &store.ActivationPlacement{Slot: slot, RestoreMode: dec.RestoreMode, RequireEgressPolicy: request.RequireEgressPolicy}
 			sb.CurrentNodeID, sb.CurrentSlotID = slot.NodeID, slot.SlotID
+			// Persist the reservation's writer before activation can admit traffic.
+			// A repaired route on a later writer can have lost active requests.
+			sb.PlacementWriter = dec.Writer
 			sb.CarrierPodNamespace, sb.CarrierPodName = slot.PodNamespace, slot.PodName
 			sb.PodIP = slot.PodIP
 			sb.PoolAllocation = "WARM_POOL"

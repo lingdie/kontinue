@@ -108,7 +108,11 @@ func TestKubernetesEligibilityAndAssignmentReplay(t *testing.T) {
 	if err := cat.ExpectColdCarrier(ctx, "pending", "slot-p", time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if published, err := cat.RegisterColdCarrier(ctx, protocol.CarrierSlot{NodeID: "origin", SlotID: "slot-p", NetworkReadyOnly: true}, "pending"); !published || err != nil {
+	writer, err := cat.WriterID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if published, err := cat.RegisterColdCarrier(ctx, protocol.CarrierSlot{NodeID: "origin", SlotID: "slot-p", NetworkReadyOnly: true}, "pending", writer); !published || err != nil {
 		t.Fatalf("cold discovery: %v, %v", published, err)
 	}
 	if pending, err := pool.reserveReadyCarrier(ctx, "origin", protocol.DefaultCarrierTier, "pending"); err != nil || pending.Slot.SlotID != "slot-p" {

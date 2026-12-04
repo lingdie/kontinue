@@ -95,6 +95,9 @@ func TestSignedFileUploadAcrossReplicasHoldsAdmissionAndRejectsReusedID(t *testi
 		t.Fatal(err)
 	}
 	route := protocol.RouteRecord{SandboxID: sbx.SandboxID, ExecutionID: 1, SlotID: "slot", LifecycleID: "l1", NodeID: "node", PodIP: sbx.PodIP}
+	if err := catalog.ReportExecution(ctx, route, store.ExecutionReport{State: store.OwnerReady}); err != nil {
+		t.Fatal(err)
+	}
 	if err := catalog.PublishRoute(ctx, route); err != nil {
 		t.Fatal(err)
 	}
@@ -126,14 +129,14 @@ func TestSignedFileUploadAcrossReplicasHoldsAdmissionAndRejectsReusedID(t *testi
 	case <-time.After(3 * time.Second):
 		t.Fatal("upload did not reach guest")
 	}
-	if err := catalog.DrainRoute(ctx, route); !errors.Is(err, store.ErrTransitionLocked) {
+	if err := catalog.DrainRoute(ctx, route, sbx.PlacementWriter); !errors.Is(err, store.ErrTransitionLocked) {
 		t.Fatalf("drain during transfer: %v", err)
 	}
 	unblock()
 	if status := <-done; status != http.StatusNoContent {
 		t.Fatalf("upload status %d", status)
 	}
-	if err := catalog.DrainRoute(ctx, route); err != nil {
+	if err := catalog.DrainRoute(ctx, route, sbx.PlacementWriter); err != nil {
 		t.Fatalf("drain after upload: %v", err)
 	}
 	if err := meta.DeleteSandbox(ctx, sbx.SandboxID); err != nil {

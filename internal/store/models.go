@@ -162,6 +162,7 @@ type SandboxRecord struct {
 	CurrentNodeID               string                 `json:"currentNodeId,omitempty"`
 	OriginNodeID                string                 `json:"originNodeId,omitempty"`
 	CurrentSlotID               string                 `json:"currentSlotId,omitempty"`
+	PlacementWriter             string                 `json:"placementWriter,omitempty"`
 	CarrierPodNamespace         string                 `json:"carrierPodNamespace,omitempty"`
 	CarrierPodName              string                 `json:"carrierPodName,omitempty"`
 	PodIP                       string                 `json:"podIp,omitempty"`
@@ -281,13 +282,15 @@ type MetadataStore interface {
 
 // RuntimeCatalog coordinates sub-millisecond routes, Carrier Pod slots, ExecutionID fences, and node heartbeats (Redis).
 type SlotReservation struct {
-	Slot protocol.CarrierSlot `json:"slot"`
-	Cold bool                 `json:"cold"`
+	Writer string               `json:"writer"`
+	Slot   protocol.CarrierSlot `json:"slot"`
+	Cold   bool                 `json:"cold"`
 }
 
 type RuntimeCatalog interface {
 	Close() error
 	Ping(context.Context) error
+	WriterID(context.Context) (string, error)
 	LookupReservation(ctx context.Context, lifecycle string) (*SlotReservation, error)
 	ReserveIdleSlot(ctx context.Context, nodeID, tier, lifecycle string, cold bool) (*SlotReservation, error)
 	ExpectColdCarrier(ctx context.Context, lifecycle, slotID string, ttl time.Duration) error
@@ -297,7 +300,7 @@ type RuntimeCatalog interface {
 	ReportExecution(context.Context, protocol.RouteRecord, ExecutionReport) error
 	ExecutionReport(context.Context, protocol.RouteRecord) (ExecutionReport, error)
 	RegisterIdleSlot(ctx context.Context, slot protocol.CarrierSlot) error
-	RegisterColdCarrier(ctx context.Context, slot protocol.CarrierSlot, lifecycle string) (published bool, err error)
+	RegisterColdCarrier(ctx context.Context, slot protocol.CarrierSlot, lifecycle, writer string) (published bool, err error)
 	RemoveIdleSlot(ctx context.Context, slot protocol.CarrierSlot) error
 	ClaimIdleSlot(ctx context.Context, nodeID, tier string) (*protocol.CarrierSlot, error)
 	CountIdleSlots(ctx context.Context, nodeID, tier string) (int, error)
@@ -309,7 +312,7 @@ type RuntimeCatalog interface {
 	AdmitRoute(ctx context.Context, sandboxID, requestID string) (*protocol.RouteRecord, error)
 	RenewAdmission(ctx context.Context, sandboxID, requestID string) error
 	FinishAdmission(ctx context.Context, sandboxID, requestID string) error
-	DrainRoute(ctx context.Context, route protocol.RouteRecord) error
+	DrainRoute(ctx context.Context, route protocol.RouteRecord, placementWriter string) error
 
 	TouchSandboxActive(ctx context.Context, sandboxID string, at time.Time) error
 	GetLastActive(ctx context.Context, sandboxID string) (time.Time, bool, error)

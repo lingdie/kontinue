@@ -491,6 +491,10 @@ func TestRunningReplayFencesRouteRepair(t *testing.T) {
 			}
 			existing := current
 			tc.change(&existing)
+			existing.OwnerKey = store.OwnerKey(existing)
+			if err := cat.ReportExecution(ctx, existing, store.ExecutionReport{State: store.OwnerReady}); err != nil {
+				t.Fatal(err)
+			}
 			if err := cat.PublishRoute(ctx, existing); err != nil {
 				t.Fatal(err)
 			}

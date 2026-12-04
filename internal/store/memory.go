@@ -727,6 +727,12 @@ func (*MemoryRuntimeCatalog) Close() error { return nil }
 
 func (*MemoryRuntimeCatalog) Ping(ctx context.Context) error { return ctx.Err() }
 
+const memoryWriter = "memory"
+
+func (*MemoryRuntimeCatalog) WriterID(ctx context.Context) (string, error) {
+	return memoryWriter, ctx.Err()
+}
+
 func NewMemoryRuntimeCatalog() *MemoryRuntimeCatalog {
 	return &MemoryRuntimeCatalog{
 		reservations: make(map[string]SlotReservation),
@@ -744,7 +750,7 @@ func NewMemoryRuntimeCatalog() *MemoryRuntimeCatalog {
 }
 
 func (c *MemoryRuntimeCatalog) RegisterIdleSlot(ctx context.Context, slot protocol.CarrierSlot) error {
-	_, err := c.RegisterColdCarrier(ctx, slot, "")
+	_, err := c.RegisterColdCarrier(ctx, slot, "", memoryWriter)
 	return err
 }
 
@@ -771,7 +777,10 @@ func (c *MemoryRuntimeCatalog) ExpectedColdCarrier(_ context.Context, life strin
 	return "", nil
 }
 
-func (c *MemoryRuntimeCatalog) RegisterColdCarrier(_ context.Context, slot protocol.CarrierSlot, life string) (bool, error) {
+func (c *MemoryRuntimeCatalog) RegisterColdCarrier(_ context.Context, slot protocol.CarrierSlot, life, writer string) (bool, error) {
+	if writer != memoryWriter {
+		return false, nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if slot.Tier == "" {
@@ -784,7 +793,7 @@ func (c *MemoryRuntimeCatalog) RegisterColdCarrier(_ context.Context, slot proto
 	expected := c.expectedCold[life]
 	if _, reserved := c.reservations[life]; life != "" && expected.slotID == slot.SlotID && time.Now().Before(expected.expires) && !reserved {
 		c.usedSlots[slot.SlotID] = life
-		c.reservations[life] = SlotReservation{Slot: slot, Cold: true}
+		c.reservations[life] = SlotReservation{Slot: slot, Cold: true, Writer: memoryWriter}
 		delete(c.expectedCold, life)
 		for i, idle := range c.idlePools[k] {
 			if idle.SlotID == slot.SlotID {
@@ -876,7 +885,7 @@ func (c *MemoryRuntimeCatalog) ReserveIdleSlot(_ context.Context, nodeID, tier, 
 	slot := list[len(list)-1]
 	c.idlePools[k] = list[:len(list)-1]
 	c.usedSlots[slot.SlotID] = life
-	r := SlotReservation{Slot: slot, Cold: cold}
+	r := SlotReservation{Slot: slot, Cold: cold, Writer: memoryWriter}
 	if life != "" {
 		c.reservations[life] = r
 	}
@@ -895,6 +904,7 @@ func (c *MemoryRuntimeCatalog) CountIdleSlots(_ context.Context, nodeID, tier st
 func (c *MemoryRuntimeCatalog) PublishRoute(_ context.Context, route protocol.RouteRecord) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	route.OwnerKey = OwnerKey(route)
 	if !c.canPublishLocked(route) {
 		return ErrStaleExecutionFence
 	}
@@ -971,7 +981,7 @@ func (c *MemoryRuntimeCatalog) inflightLocked(id string) int64 {
 	return c.inflight[id] + int64(len(c.admissions[id]))
 }
 
-func (c *MemoryRuntimeCatalog) DrainRoute(_ context.Context, r protocol.RouteRecord) error {
+func (c *MemoryRuntimeCatalog) DrainRoute(_ context.Context, r protocol.RouteRecord, _ string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if cur, ok := c.routes[r.SandboxID]; ok && (cur.SlotID != r.SlotID || cur.ExecutionID != r.ExecutionID || (r.LifecycleID != "" && cur.LifecycleID != r.LifecycleID)) {

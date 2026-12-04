@@ -202,6 +202,10 @@ Mount the shared filesystem at the same path on every worker and in the daemon, 
 
 Set `POSTGRES_DSN` on the API and configure the same Redis catalog on the API, gateway and workers. Each service checks for required endpoints before starting. The API’s `/readyz` checks PostgreSQL and Redis. The gateway and workers check Redis. Their `/healthz` endpoints report process liveness independently. Use `--allow-in-memory-stores` only for local development that can discard state on process exit. Each process has its own in-memory catalog.
 
+Point each service at the current writer. PostgreSQL readiness checks recovery mode and the transaction's read-only setting. For a multi-host PostgreSQL DSN, set `target_session_attrs=read-write` so pgx selects a writable server when opening metadata and advisory-lock connections. During failover, fence the former writer and close its client connections before routing traffic to the promoted server.
+
+Redis readiness reads the primary role and replication history ID through a Lua script using `INFO replication`, and sends a conditional `SET ... XX` on the reserved key `kt:readiness:writer` in one round trip. Grant the catalog identity access to `INFO` alongside its normal scripting and data commands. Leave the probe key absent. A healthy probe creates no key. After promotion, routing requires a fresh worker ownership report on the new primary. A replica, a denied write or an unreachable dependency makes the affected service return HTTP 503.
+
 ### Redis connections on Kubernetes
 
 The API server, gateway and worker accept `REDIS_URL` (for example `rediss://redis.example.internal:6379/0`) or the existing `REDIS_ADDR=host:port`. An explicit `--redis-addr` takes precedence, followed by `REDIS_URL` and `REDIS_ADDR`. Provide ACL credentials through `REDIS_USERNAME` and `REDIS_PASSWORD`, or through a Secret containing the connection URL.

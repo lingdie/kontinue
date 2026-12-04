@@ -33,8 +33,57 @@ func OwnerKey(r protocol.RouteRecord) string {
 	return fmt.Sprintf("kt:owner:%x", sha256.Sum256(raw))
 }
 
-var luaReportOwner = redis.NewScript(`
-redis.call("HSET",KEYS[2],"state",ARGV[1],"reason",ARGV[2])
+// Promotion starts a new Redis replication history. Inspect it in the same
+// script as the ownership operation so a cutover cannot split the two checks.
+const luaWriterID = `
+local function writerID()
+    local info = redis.call("INFO", "replication")
+    local id = info:match("\r\nmaster_replid:(%x+)\r\n")
+    if not id or not info:find("\r\nrole:master\r\n", 1, true) then
+        error("Redis catalog writer unavailable")
+    end
+    return id
+end
+`
+
+const luaOwnerReady = luaWriterID + `
+local function ownerReady(key)
+    if not key or key == "" then return false end
+    local report = redis.call("HMGET", key, "state", "writer")
+    return report[1] == "ready" and report[2] == writerID()
+end
+`
+
+// A promoted replica may have missed an admitted request entirely. Remember
+// when this writer was first observed, independently of expiring guest keys.
+const admissionHistoryKey = "kt:catalog:admission-history"
+
+const luaAdmissionHistory = luaWriterID + `
+local function milliseconds()
+    local t = redis.call("TIME")
+    return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+end
+local function observeWriter(key, writer)
+    local history = redis.call("HMGET", key, "writer", "since")
+    if history[1] == writer and tonumber(history[2]) then return tonumber(history[2]) end
+    local since = milliseconds()
+    redis.call("HSET", key, "writer", writer, "since", since)
+    return since
+end
+`
+
+var luaCurrentWriter = redis.NewScript(luaAdmissionHistory + `
+local writer = writerID()
+observeWriter(KEYS[1], writer)
+return writer
+`)
+
+func (c *RedisRuntimeCatalog) WriterID(ctx context.Context) (string, error) {
+	return luaCurrentWriter.Run(ctx, c.rdb, []string{admissionHistoryKey}).Text()
+}
+
+var luaReportOwner = redis.NewScript(luaWriterID + `
+redis.call("HSET",KEYS[2],"state",ARGV[1],"reason",ARGV[2],"writer",writerID())
 redis.call("EXPIRE",KEYS[2],ARGV[3])
 if ARGV[1] ~= "ready" then
     local raw=redis.call("GET",KEYS[1])
@@ -52,15 +101,21 @@ func (c *RedisRuntimeCatalog) ReportExecution(ctx context.Context, r protocol.Ro
 	return luaReportOwner.Run(ctx, c.rdb, []string{protocol.RouteKey(r.SandboxID), OwnerKey(r), admissionsKey(r.SandboxID)}, report.State, report.Reason, int(OwnershipTTL.Seconds()), r.NodeID, r.SlotID, r.ExecutionID, r.LifecycleID).Err()
 }
 
+var luaExecutionReport = redis.NewScript(luaWriterID + `
+local report = redis.call("HMGET", KEYS[1], "state", "reason", "writer")
+if not report[1] or report[3] ~= writerID() then return nil end
+return {report[1], report[2] or ""}
+`)
+
 func (c *RedisRuntimeCatalog) ExecutionReport(ctx context.Context, r protocol.RouteRecord) (ExecutionReport, error) {
-	m, err := c.rdb.HGetAll(ctx, OwnerKey(r)).Result()
+	fields, err := luaExecutionReport.Run(ctx, c.rdb, []string{OwnerKey(r)}).StringSlice()
+	if errors.Is(err, redis.Nil) {
+		return ExecutionReport{}, ErrNotFound
+	}
 	if err != nil {
 		return ExecutionReport{}, err
 	}
-	if m["state"] == "" {
-		return ExecutionReport{}, ErrNotFound
-	}
-	return ExecutionReport{State: m["state"], Reason: m["reason"]}, nil
+	return ExecutionReport{State: fields[0], Reason: fields[1]}, nil
 }
 
 type timedReport struct {
@@ -94,7 +149,7 @@ func (c *MemoryRuntimeCatalog) ExecutionReport(_ context.Context, r protocol.Rou
 }
 func (c *MemoryRuntimeCatalog) canPublishLocked(r protocol.RouteRecord) bool {
 	report, err := c.reportLocked(OwnerKey(r))
-	return report.State == OwnerReady || (r.OwnerKey == "" && errors.Is(err, ErrNotFound))
+	return err == nil && report.State == OwnerReady
 }
 
 // Withdraw all previously advertised routes on this node, including routes

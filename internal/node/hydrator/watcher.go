@@ -17,7 +17,7 @@ import (
 )
 
 type WatcherConfig struct {
-	IsClaimed       func(string) bool
+	IsClaimed       func(slotID, podUID string) bool
 	NodeID          string
 	NodeIP          string
 	NodeGRPCAddr    string
@@ -33,10 +33,11 @@ type CarrierPodWatcher struct {
 	catalog store.RuntimeCatalog
 	cfg     WatcherConfig
 
-	mu    sync.Mutex
-	seen  map[string]protocol.CarrierSlot
-	wake  chan struct{}
-	syncs singleflight.Group
+	mu     sync.Mutex
+	seen   map[string]protocol.CarrierSlot
+	writer string
+	wake   chan struct{}
+	syncs  singleflight.Group
 }
 
 func NewCarrierPodWatcher(rt runtimeapi.RuntimeServiceClient, catalog store.RuntimeCatalog, cfg WatcherConfig) *CarrierPodWatcher {
@@ -110,6 +111,16 @@ func (w *CarrierPodWatcher) ForceSync(ctx context.Context) {
 }
 
 func (w *CarrierPodWatcher) syncOnce(ctx context.Context) {
+	writer, err := w.catalog.WriterID(ctx)
+	if err != nil {
+		return
+	}
+	if w.writer != writer {
+		// Discovery runs under syncs.Do. Reinspect local CRI inventory before
+		// publishing capacity into a new writer's pool.
+		clear(w.seen)
+		w.writer = writer
+	}
 	resp, err := w.rt.ListPodSandbox(ctx, &runtimeapi.ListPodSandboxRequest{
 		Filter: &runtimeapi.PodSandboxFilter{
 			State: &runtimeapi.PodSandboxStateValue{State: runtimeapi.PodSandboxState_SANDBOX_READY},
@@ -131,12 +142,12 @@ func (w *CarrierPodWatcher) syncOnce(ctx context.Context) {
 		w.mu.Lock()
 		_, alreadySeen := w.seen[sb.Id]
 		w.mu.Unlock()
-		if alreadySeen || (w.cfg.IsClaimed != nil && w.cfg.IsClaimed("slot-"+sb.Metadata.Name)) {
+		if alreadySeen || (w.cfg.IsClaimed != nil && w.cfg.IsClaimed("slot-"+sb.Metadata.Name, sb.Metadata.Uid)) {
 			continue
 		}
 
 		checks.Go(func() error {
-			w.registerCarrier(ctx, sb)
+			w.registerCarrier(ctx, sb, writer)
 			return nil
 		})
 	}
@@ -162,7 +173,7 @@ func (w *CarrierPodWatcher) syncOnce(ctx context.Context) {
 	}
 }
 
-func (w *CarrierPodWatcher) registerCarrier(ctx context.Context, sb *runtimeapi.PodSandbox) {
+func (w *CarrierPodWatcher) registerCarrier(ctx context.Context, sb *runtimeapi.PodSandbox, writer string) {
 	stResp, err := w.rt.PodSandboxStatus(ctx, &runtimeapi.PodSandboxStatusRequest{
 		PodSandboxId: sb.Id,
 		Verbose:      true,
@@ -202,7 +213,7 @@ func (w *CarrierPodWatcher) registerCarrier(ctx context.Context, sb *runtimeapi.
 		}
 		if expected == slot.SlotID {
 			slot.NetworkReadyOnly = true
-			if published, err := w.catalog.RegisterColdCarrier(ctx, slot, life); err == nil && published {
+			if published, err := w.catalog.RegisterColdCarrier(ctx, slot, life, writer); err == nil && published {
 				log.Printf("kontinued registered idle Carrier Slot %s (pod=%s/%s uid=%s networkOnly=true)",
 					slot.SlotID, slot.PodNamespace, slot.PodName, slot.PodUID)
 			}
@@ -248,7 +259,7 @@ func (w *CarrierPodWatcher) registerCarrier(ctx context.Context, sb *runtimeapi.
 	slot.PlaceholderID = placeholder.Id
 	slot.ExpectedContainerHash = placeholder.Labels[protocol.K8sLabelContainerHash]
 	slot.LogPath = logPath
-	if published, err := w.catalog.RegisterColdCarrier(ctx, slot, life); err == nil && published {
+	if published, err := w.catalog.RegisterColdCarrier(ctx, slot, life, writer); err == nil && published {
 		w.mu.Lock()
 		w.seen[sb.Id] = slot
 		w.mu.Unlock()

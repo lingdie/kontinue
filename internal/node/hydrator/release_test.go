@@ -8,6 +8,8 @@ import (
 
 	"github.com/kontinue-sh/kontinue/internal/store"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type recordingDriver struct {
@@ -28,7 +30,11 @@ func TestReleaseOnlyStopsTheClaimedExecution(t *testing.T) {
 	live := &activeSlotState{ownership: ownership{SandboxID: "session", ExecutionID: 2, Slot: protocol.CarrierSlot{SlotID: "current"}, ContainerID: "live"}}
 	s.activeSlots["current"] = live
 	s.byContainer["live"] = live
-	if err := routes.PublishRoute(ctx, protocol.RouteRecord{SandboxID: "session", SlotID: "current", ExecutionID: 2}); err != nil {
+	route := protocol.RouteRecord{SandboxID: "session", SlotID: "current", ExecutionID: 2}
+	if err := routes.ReportExecution(ctx, route, store.ExecutionReport{State: store.OwnerReady}); err != nil {
+		t.Fatal(err)
+	}
+	if err := routes.PublishRoute(ctx, route); err != nil {
 		t.Fatal(err)
 	}
 	for _, req := range []protocol.ReleaseSlotRequest{
@@ -63,6 +69,38 @@ func TestReleaseWithoutClaimUsesTheFencedPodIdentity(t *testing.T) {
 	})
 	if err != nil || response == nil || !response.Released || response.PodUID != "pod" {
 		t.Fatalf("unclaimed release was not idempotent: response=%+v err=%v", response, err)
+	}
+	restarted := NewService(s.cfg)
+	w := &CarrierPodWatcher{}
+	restarted.SetCarrierWatcher(w)
+	if !w.cfg.IsClaimed("slot", "pod") || w.cfg.IsClaimed("slot", "replacement") {
+		t.Fatal("discovery lost the Pod UID deletion fence on restart")
+	}
+	if _, err := restarted.hydrateSlot(t.Context(), &protocol.ActivateSlotRequest{
+		Slot: protocol.CarrierSlot{SlotID: "slot", PodUID: "pod"}, SandboxID: "new", ExecutionID: 1, LifecycleID: "new-life",
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("retired Pod accepted a new activation: %v", err)
+	}
+}
+
+func TestPendingReleasePreservesDifferentClaim(t *testing.T) {
+	d := &recordingDriver{}
+	s := NewService(ServiceConfig{Driver: d, ScratchDir: t.TempDir()})
+	st := &activeSlotState{ownership: ownership{SandboxID: "running", ExecutionID: 1, LifecycleID: "running-life",
+		Slot: protocol.CarrierSlot{SlotID: "slot", PodUID: "pod"}, ContainerID: "current"}}
+	s.activeSlots["slot"] = st
+	req := &protocol.ReleaseSlotRequest{SlotID: "slot", PodUID: "pod", SandboxID: "pending", ExecutionID: 1, LifecycleID: "pending-life"}
+	for _, node := range []*Service{s, NewService(s.cfg)} {
+		receipt, err := node.ReleaseSlot(t.Context(), req)
+		if err != nil || !receipt.Released || receipt.Tainted || receipt.PodUID != "" {
+			t.Fatalf("pending release authorized Pod deletion: %+v %v", receipt, err)
+		}
+		if retired, err := node.journal.podRetired("pod"); err != nil || retired {
+			t.Fatalf("retired the running execution's Pod: %v %v", retired, err)
+		}
+	}
+	if len(d.stopped) != 0 || s.activeSlots["slot"] != st {
+		t.Fatal("pending release disturbed the running execution")
 	}
 }
 
