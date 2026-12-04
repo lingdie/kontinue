@@ -484,7 +484,7 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 	// manifest that will supply the artifacts before journaling a new owner.
 	var mf *protocol.SnapshotManifest
 	if req.SnapshotID != "" {
-		mf, err = s.cfg.Arena.ResolveManifest(ctx, req.SnapshotID)
+		mf, err = s.cfg.Arena.ResolvePublishedManifest(ctx, req.SnapshotID, req.ManifestDigest)
 		if err != nil {
 			return nil, status.Errorf(codes.Unavailable, "resolve restore manifest: %v", err)
 		}
@@ -897,7 +897,7 @@ func (s *Service) finishRelease(st *activeSlotState, receipt *protocol.ReleaseSl
 }
 
 func (s *Service) PrewarmTemplate(ctx context.Context, req *protocol.PrewarmTemplateRequest) (*protocol.PrewarmTemplateResponse, error) {
-	mf, err := s.cfg.Arena.ResolveManifest(ctx, req.SnapshotID)
+	mf, err := s.cfg.Arena.ResolvePublishedManifest(ctx, req.SnapshotID, req.ManifestDigest)
 	if err != nil {
 		return nil, err
 	}

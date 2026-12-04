@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS kt_snapshots (
 ALTER TABLE kt_snapshots ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'local';
 ALTER TABLE kt_snapshots ADD COLUMN IF NOT EXISTS egress_policy JSONB;
 ALTER TABLE kt_snapshots ADD COLUMN IF NOT EXISTS source_execution_id BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE kt_snapshots ADD COLUMN IF NOT EXISTS manifest_digest TEXT NOT NULL DEFAULT '';
 ALTER TABLE kt_snapshots ADD COLUMN IF NOT EXISTS carrier_tier TEXT NOT NULL DEFAULT '';
 ALTER TABLE kt_snapshots ADD COLUMN IF NOT EXISTS owner_bound BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS idx_kt_unbound_golden_snapshots ON kt_snapshots(template_id)
@@ -476,12 +477,12 @@ func insertSnapshot(ctx context.Context, db sqlExecutor, snap *SnapshotRecord) e
 			snapshot_id, tenant_id, owner_bound, kind, template_id, source_sandbox_id, parent_snapshot_id,
 			base_image, manifest_uri, origin_node_id, origin_peer_addr,
 			total_memory_bytes, dirty_memory_bytes, dirty_chunks, reused_chunks,
-			superseded, bootstrap_token, fingerprint_json, created_at, egress_policy, source_execution_id, carrier_tier
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
+			superseded, bootstrap_token, fingerprint_json, created_at, egress_policy, source_execution_id, carrier_tier, manifest_digest
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)`,
 		snap.SnapshotID, snap.TenantID, snap.OwnerBound, string(snap.Kind), snap.TemplateID, snap.SourceSandboxID, snap.ParentSnapshotID,
 		snap.BaseImage, snap.ManifestURI, snap.OriginNodeID, snap.OriginPeerAddr,
 		snap.TotalMemoryBytes, snap.DirtyMemoryBytes, snap.DirtyChunks, snap.ReusedChunks,
-		snap.Superseded, snap.BootstrapToken, fpRaw, snap.CreatedAt, snap.EgressPolicy, snap.SourceExecutionID, snap.CarrierTier,
+		snap.Superseded, snap.BootstrapToken, fpRaw, snap.CreatedAt, snap.EgressPolicy, snap.SourceExecutionID, snap.CarrierTier, snap.ManifestDigest,
 	)
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -498,13 +499,13 @@ func (s *PostgresMetadataStore) GetSnapshot(ctx context.Context, snapshotID stri
 		SELECT snapshot_id, tenant_id, owner_bound, kind, template_id, source_sandbox_id, parent_snapshot_id,
 		       base_image, manifest_uri, origin_node_id, origin_peer_addr,
 		       total_memory_bytes, dirty_memory_bytes, dirty_chunks, reused_chunks,
-		       superseded, bootstrap_token, fingerprint_json, created_at, egress_policy, source_execution_id, carrier_tier
+		       superseded, bootstrap_token, fingerprint_json, created_at, egress_policy, source_execution_id, carrier_tier, manifest_digest
 		FROM kt_snapshots WHERE snapshot_id = $1`, snapshotID,
 	).Scan(
 		&snap.SnapshotID, &snap.TenantID, &snap.OwnerBound, &kindStr, &snap.TemplateID, &snap.SourceSandboxID, &snap.ParentSnapshotID,
 		&snap.BaseImage, &snap.ManifestURI, &snap.OriginNodeID, &snap.OriginPeerAddr,
 		&snap.TotalMemoryBytes, &snap.DirtyMemoryBytes, &snap.DirtyChunks, &snap.ReusedChunks,
-		&snap.Superseded, &snap.BootstrapToken, &fpRaw, &snap.CreatedAt, &snap.EgressPolicy, &snap.SourceExecutionID, &snap.CarrierTier,
+		&snap.Superseded, &snap.BootstrapToken, &fpRaw, &snap.CreatedAt, &snap.EgressPolicy, &snap.SourceExecutionID, &snap.CarrierTier, &snap.ManifestDigest,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -529,7 +530,7 @@ func (s *PostgresMetadataStore) ListGCandidateSnapshots(ctx context.Context) ([]
 		SELECT s.snapshot_id, s.tenant_id, s.owner_bound, s.kind, s.template_id, s.source_sandbox_id, s.parent_snapshot_id,
 		       s.base_image, s.manifest_uri, s.origin_node_id, s.origin_peer_addr,
 		       s.total_memory_bytes, s.dirty_memory_bytes, s.dirty_chunks, s.reused_chunks,
-		       s.superseded, s.bootstrap_token, s.fingerprint_json, s.created_at, s.egress_policy, s.source_execution_id, s.carrier_tier
+		       s.superseded, s.bootstrap_token, s.fingerprint_json, s.created_at, s.egress_policy, s.source_execution_id, s.carrier_tier, s.manifest_digest
 		FROM kt_snapshots s
 		WHERE s.superseded = TRUE
 		  AND NOT EXISTS (SELECT 1 FROM kt_sandboxes b WHERE b.active_snapshot_id = s.snapshot_id)
@@ -548,7 +549,7 @@ func (s *PostgresMetadataStore) ListGCandidateSnapshots(ctx context.Context) ([]
 			&snap.SnapshotID, &snap.TenantID, &snap.OwnerBound, &kindStr, &snap.TemplateID, &snap.SourceSandboxID, &snap.ParentSnapshotID,
 			&snap.BaseImage, &snap.ManifestURI, &snap.OriginNodeID, &snap.OriginPeerAddr,
 			&snap.TotalMemoryBytes, &snap.DirtyMemoryBytes, &snap.DirtyChunks, &snap.ReusedChunks,
-			&snap.Superseded, &snap.BootstrapToken, &fpRaw, &snap.CreatedAt, &snap.EgressPolicy, &snap.SourceExecutionID, &snap.CarrierTier,
+			&snap.Superseded, &snap.BootstrapToken, &fpRaw, &snap.CreatedAt, &snap.EgressPolicy, &snap.SourceExecutionID, &snap.CarrierTier, &snap.ManifestDigest,
 		); err != nil {
 			return nil, err
 		}
@@ -586,7 +587,7 @@ func (s *PostgresMetadataStore) ListAllSnapshots(ctx context.Context) ([]Snapsho
 		SELECT snapshot_id, tenant_id, owner_bound, kind, template_id, source_sandbox_id, parent_snapshot_id,
 		       base_image, manifest_uri, origin_node_id, origin_peer_addr,
 		       total_memory_bytes, dirty_memory_bytes, dirty_chunks, reused_chunks,
-		       superseded, bootstrap_token, fingerprint_json, created_at, egress_policy, source_execution_id, carrier_tier
+		       superseded, bootstrap_token, fingerprint_json, created_at, egress_policy, source_execution_id, carrier_tier, manifest_digest
 		FROM kt_snapshots`)
 	if err != nil {
 		return nil, err
@@ -601,7 +602,7 @@ func (s *PostgresMetadataStore) ListAllSnapshots(ctx context.Context) ([]Snapsho
 			&snap.SnapshotID, &snap.TenantID, &snap.OwnerBound, &kindStr, &snap.TemplateID, &snap.SourceSandboxID, &snap.ParentSnapshotID,
 			&snap.BaseImage, &snap.ManifestURI, &snap.OriginNodeID, &snap.OriginPeerAddr,
 			&snap.TotalMemoryBytes, &snap.DirtyMemoryBytes, &snap.DirtyChunks, &snap.ReusedChunks,
-			&snap.Superseded, &snap.BootstrapToken, &fpRaw, &snap.CreatedAt, &snap.EgressPolicy, &snap.SourceExecutionID, &snap.CarrierTier,
+			&snap.Superseded, &snap.BootstrapToken, &fpRaw, &snap.CreatedAt, &snap.EgressPolicy, &snap.SourceExecutionID, &snap.CarrierTier, &snap.ManifestDigest,
 		); err != nil {
 			return nil, err
 		}

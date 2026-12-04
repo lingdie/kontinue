@@ -106,6 +106,17 @@ ktctl verify-snapshots --concurrency 4
 
 The command holds the shared snapshot publication lock, excluding physical garbage collection during verification. It checks manifests for all enumerated PostgreSQL snapshot rows. It compares the memory restore fingerprints in the catalog and manifest, or their architectures for a filesystem-only snapshot. It then validates page layout and reads each referenced checkpoint artifact and distinct nonzero memory chunk. It verifies the declared length and BLAKE3 digest. The reported byte count covers those objects. A missing object, unreadable manifest or digest mismatch exits with an error identifying the failed snapshot. Compare the reported snapshot count with the captured inventory. Shared volumes, application secrets, database completeness and guest execution have separate acceptance checks.
 
+The PostgreSQL snapshot row contains the BLAKE3 digest of the capture manifest. Restore, prewarm, backup verification and collection check this digest before trusting the page map. Learned first-touch page order may vary independently. Preserve the digest with the database backup. Development snapshot rows created before this field existed need the digest from an independently trusted capture receipt for these operations. Hashing an unverified CAS copy would also certify any corruption already in that copy.
+
+To rehearse a late ArenaFS release, run the following on a Linux host with FUSE access and a disposable Redis instance. The test mounts a view through the independent pager's Unix socket, reads pages in a known order, removes the shared manifest, and releases the view. It verifies that the manifest stays deleted and a second worker cache receives the read order from Redis.
+
+```sh
+KONTINUE_TEST_FUSE=1 KONTINUE_TEST_REDIS=127.0.0.1:6379 \
+  go test -count=1 -run '^TestIndependentPagerReleaseSharesHintsWithoutRepublishing$' -v ./internal/node/arena
+```
+
+On 2026-12-01 an arm64 Kind node ran this test with a real FUSE mount and the cluster Redis. The second worker cache received the observed order `[2, 0]`. In the same isolated cluster the deployed collector kept all MinIO objects while a live manifest was missing, while its counts conflicted with PostgreSQL, while it referenced a different valid page of the same length, and while a new capture awaited publication. After repair and publication it reclaimed the exclusive page and retained both shared pages.
+
 ## Exercise a guest before and after backup
 
 Set `KONTINUE_TENANT_TOKEN` in the environment. Use direct endpoints for the API and gateway. The receipt contains a sandbox access token and a signed link. Place it in a private directory outside the cluster and retain it until both copies of the fixture have been cleaned up.

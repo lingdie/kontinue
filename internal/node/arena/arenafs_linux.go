@@ -67,18 +67,19 @@ func releaseDisconnectedArenaFS(path string, expected *ViewIdentity, statErr err
 	return unix.Rmdir(path)
 }
 
-func (h *fuseViewHandle) RecordedFaults() []uint32 {
+func (h *fuseViewHandle) pageHints() *pageHints {
 	if h.reader == nil {
 		return nil
 	}
-	return h.reader.RecordedHotPages()
-}
-
-func (h *fuseViewHandle) SnapshotID() string {
-	if h.reader == nil {
-		return ""
+	order := h.reader.RecordedHotPages()
+	if len(order) == 0 {
+		return nil
 	}
-	return h.reader.SnapshotID()
+	digest, err := h.reader.manifest.CheckpointDigest()
+	if err != nil {
+		return nil
+	}
+	return &pageHints{Digest: digest, Order: order}
 }
 
 func (h *fuseViewHandle) Close() error {

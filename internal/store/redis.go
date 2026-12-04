@@ -143,6 +143,15 @@ func (c *RedisRuntimeCatalog) Ping(ctx context.Context) error {
 
 func (c *RedisRuntimeCatalog) Close() error { return c.rdb.Close() }
 
+// Prefetch advice expires independently of snapshots and never authorizes a restore.
+func (c *RedisRuntimeCatalog) WritePageHints(ctx context.Context, digest string, data []byte) error {
+	return c.rdb.Set(ctx, "kt:prefetch:"+digest, data, 7*24*time.Hour).Err()
+}
+
+func (c *RedisRuntimeCatalog) ReadPageHints(ctx context.Context, digest string) ([]byte, error) {
+	return c.rdb.GetRange(ctx, "kt:prefetch:"+digest, 0, 64*1024).Bytes()
+}
+
 var luaRegisterIdleSlot = redis.NewScript(luaWriterPool + `
 local writer = writerID()
 if writer ~= ARGV[5] then return 0 end

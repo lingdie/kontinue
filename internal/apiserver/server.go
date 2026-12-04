@@ -1285,6 +1285,13 @@ func (s *Server) publishCheckpoint(ctx context.Context, prep *protocol.PrepareCh
 		BootstrapToken:    prep.BootstrapToken,
 		Fingerprint:       snapRes.Manifest.Fingerprint,
 	}
+	snapRec.ManifestDigest, err = snapRes.Manifest.CheckpointDigest()
+	if err != nil {
+		return nil, err
+	}
+	if err := snapRec.ValidateManifest(&snapRes.Manifest); err != nil {
+		return nil, err
+	}
 	var event store.WebhookBuilder
 	if prep.Kind == protocol.SnapshotKindPersistent {
 		event = recordEvent("sandbox.snapshot.created", snapRec, publicSnapshot)
@@ -1920,27 +1927,24 @@ func (s *Server) collectSnapshots(ctx context.Context) error {
 }
 
 func (s *Server) gcManifest(ctx context.Context, snap store.SnapshotRecord) (*protocol.SnapshotManifest, error) {
+	if !protocol.ValidSnapshotID(snap.SnapshotID) {
+		return nil, fmt.Errorf("invalid snapshot ID in metadata")
+	}
 	mf, err := s.cfg.CAS.GetManifest(ctx, snap.SnapshotID)
 	if err != nil {
 		return nil, fmt.Errorf("read manifest %s: %w", snap.SnapshotID, err)
 	}
-	if mf == nil || mf.SnapshotID != snap.SnapshotID || mf.PagesImgTotalSize != snap.TotalMemoryBytes {
-		return nil, fmt.Errorf("invalid manifest for %s", snap.SnapshotID)
-	}
-	var size int64
-	for _, ch := range mf.Chunks {
-		if ch.Offset != size || ch.Length <= 0 || (!ch.ZeroChunk && ch.Blake3Hash == "") {
-			return nil, fmt.Errorf("invalid chunk in manifest %s", snap.SnapshotID)
-		}
-		size += int64(ch.Length)
-	}
-	if size != mf.PagesImgTotalSize {
-		return nil, fmt.Errorf("incomplete manifest %s", snap.SnapshotID)
+	if err := snap.ValidateManifest(mf); err != nil {
+		return nil, err
 	}
 	return mf, nil
 }
 
 func (s *Server) broadcastL1Prewarm(ctx context.Context, snapshotID string) {
+	snapshot, err := s.cfg.Meta.GetSnapshot(ctx, snapshotID)
+	if err != nil {
+		return
+	}
 	nodes, err := s.cfg.Catalog.ListHealthyNodes(ctx)
 	if err != nil {
 		return
@@ -1948,7 +1952,7 @@ func (s *Server) broadcastL1Prewarm(ctx context.Context, snapshotID string) {
 	for _, n := range nodes {
 		if nc, cErr := s.nodeClient(ctx, n.NodeID, n.GRPCAddr); cErr == nil {
 			_, _ = nc.PrewarmTemplate(ctx, &protocol.PrewarmTemplateRequest{
-				SnapshotID: snapshotID,
+				SnapshotID: snapshotID, ManifestDigest: snapshot.ManifestDigest,
 				PinInTmpfs: true,
 			})
 		}

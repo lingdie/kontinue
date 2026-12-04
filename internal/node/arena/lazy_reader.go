@@ -31,9 +31,10 @@ const peerTimeout = 300 * time.Millisecond
 // - Serves zero-page holes at 0 I/O cost;
 // - Deduplicates concurrent page faults on the same 2MiB chunk via singleflight;
 // - Fetches missing chunks in priority order: Local L2 CAS -> OriginNode P2P -> S3/CAS Backend;
-// - Optionally records first-touch chunk indices to generate hot-pages.idx during template build;
+// - Optionally records first-touch chunk indices for subsequent restores;
 // - Runs a bounded background Hot-Page Prefetcher.
 type LazyPageReader struct {
+	hotPages    []uint32
 	manifest    *protocol.SnapshotManifest
 	localCASDir string
 	remoteStore storage.Backend
@@ -57,6 +58,7 @@ type LazyPageReader struct {
 }
 
 type LazyReaderOptions struct {
+	HotPageIndices []uint32
 	NodeRPC        *noderpc.Identity
 	Manifest       *protocol.SnapshotManifest
 	LocalCASDir    string
@@ -84,6 +86,7 @@ func NewLazyPageReader(opts LazyReaderOptions) (*LazyPageReader, error) {
 
 	r := &LazyPageReader{
 		manifest:    opts.Manifest,
+		hotPages:    opts.HotPageIndices,
 		localCASDir: opts.LocalCASDir,
 		remoteStore: opts.RemoteStore,
 		sparseFile:  f,
@@ -119,13 +122,6 @@ func (r *LazyPageReader) Size() int64 {
 	return r.manifest.PagesImgTotalSize
 }
 
-func (r *LazyPageReader) SnapshotID() string {
-	if r.manifest == nil {
-		return ""
-	}
-	return r.manifest.SnapshotID
-}
-
 func (r *LazyPageReader) RecordedHotPages() []uint32 {
 	r.traceMu.Lock()
 	defer r.traceMu.Unlock()
@@ -137,7 +133,7 @@ func (r *LazyPageReader) recordTouch(chunkIdx uint32) {
 		return
 	}
 	r.traceMu.Lock()
-	if !r.seenFault[chunkIdx] {
+	if len(r.faultSequence) < maxHotChunks && !r.seenFault[chunkIdx] {
 		r.seenFault[chunkIdx] = true
 		r.faultSequence = append(r.faultSequence, chunkIdx)
 	}
@@ -284,7 +280,7 @@ func validChunkData(data []byte, expectedHash string) bool {
 	return hex.EncodeToString(sum[:]) == expectedHash
 }
 
-// StartHotPagePrefetcher proactively warms known hot pages recorded in manifest.HotPageIndices
+// StartHotPagePrefetcher proactively warms known hot pages in observed first-touch order
 // followed by remaining cold pages in the background without blocking foreground faults.
 func (r *LazyPageReader) StartHotPagePrefetcher(parentCtx context.Context, workers int) {
 	if workers <= 0 {
@@ -295,7 +291,7 @@ func (r *LazyPageReader) StartHotPagePrefetcher(parentCtx context.Context, worke
 
 	order := make([]int, 0, len(r.manifest.Chunks))
 	queued := make(map[int]bool, len(r.manifest.Chunks))
-	for _, hotIdx := range r.manifest.HotPageIndices {
+	for _, hotIdx := range r.hotPages {
 		i := int(hotIdx)
 		if i >= 0 && i < len(r.manifest.Chunks) && !queued[i] {
 			queued[i] = true

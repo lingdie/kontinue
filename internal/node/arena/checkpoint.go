@@ -132,9 +132,11 @@ func (m *Manager) RecoverCheckpoint(ctx context.Context, mf *protocol.SnapshotMa
 }
 
 func sameCheckpointManifest(a, b *protocol.SnapshotManifest) bool {
-	left, leftErr := json.Marshal(a)
-	right, rightErr := json.Marshal(b)
-	return leftErr == nil && rightErr == nil && bytes.Equal(left, right)
+	if a == nil || b == nil {
+		return false
+	}
+	left, err := a.CheckpointDigest()
+	return err == nil && b.VerifyCheckpointDigest(left) == nil
 }
 
 func forEachCheckpointBlob(ctx context.Context, mf *protocol.SnapshotManifest, visit func(context.Context, checkpointBlob) error) error {

@@ -137,8 +137,6 @@ pub struct SnapshotManifest {
     pub rootfs_upper_tar_size: i64,
     #[serde(default)]
     pub chunks: Vec<ChunkRef>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hot_page_indices: Vec<u32>,
     #[serde(default)]
     pub origin_node_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

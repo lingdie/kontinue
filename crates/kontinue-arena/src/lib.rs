@@ -181,7 +181,6 @@ pub fn chunk_and_diff_snapshot(input: ChunkDiffInput<'_>) -> Result<SnapshotMani
         rootfs_upper_tar_hash: rootfs_hash,
         rootfs_upper_tar_size: rootfs_size,
         chunks,
-        hot_page_indices: Vec::new(),
         origin_node_id: input.origin_node_id.to_string(),
         origin_peer_addr: input.origin_peer_addr.to_string(),
         bootstrap_token: input.bootstrap_token.to_string(),

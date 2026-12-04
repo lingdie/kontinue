@@ -90,3 +90,67 @@ func TestRestoreRepairsCoreCacheOnlyFromVerifiedObjects(t *testing.T) {
 	}
 	defer m.ReleaseView(warm)
 }
+
+func TestPublishedManifestRejectsChangedPagesAndRepairsStalePin(t *testing.T) {
+	ctx := t.Context()
+	remote, err := storage.NewLocalFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewManager(ManagerConfig{L1TmpfsDir: t.TempDir(), L2CASDir: t.TempDir(), ViewsDir: t.TempDir(), NodeID: "worker", RemoteStore: remote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	raw := t.TempDir()
+	for name, body := range map[string]string{protocol.GVisorCheckpointImg: "checkpoint", protocol.GVisorPagesMetaImg: "", protocol.GVisorPagesImg: "good"} {
+		if err := os.WriteFile(filepath.Join(raw, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mf, _, err := m.IngestRawCheckpoint(ctx, IngestOptions{SnapshotID: "capture", Kind: protocol.SnapshotKindPersistent, RawCheckpointDir: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := mf.CheckpointDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := *mf
+	changed.Chunks = append([]protocol.ChunkRef(nil), mf.Chunks...)
+	changed.Chunks[0].Blake3Hash = fmt.Sprintf("%x", blake3.Sum256([]byte("oops")))
+	key := storage.ChunkKey(changed.Chunks[0].Blake3Hash)
+	if err := remote.PutBlob(ctx, key, bytes.NewReader([]byte("oops")), 4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remote.PutManifest(ctx, mf.SnapshotID, &changed); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.writeCheckpointManifest(&changed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.PrewarmToL1Tmpfs(ctx, &changed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ResolvePublishedManifest(ctx, mf.SnapshotID, digest); err == nil {
+		t.Fatal("accepted a different page map of the same size and timestamp")
+	}
+	if _, err := remote.PutManifest(ctx, mf.SnapshotID, mf); err != nil {
+		t.Fatal(err)
+	}
+	fixed, err := m.ResolvePublishedManifest(ctx, mf.SnapshotID, digest)
+	if err != nil || !sameCheckpointManifest(fixed, mf) {
+		t.Fatalf("failed to repair from the published image: %v", err)
+	}
+	view, tier, _, err := m.PrepareRestoreView(ctx, fixed, "repaired")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tier == TierL1Tmpfs {
+		t.Fatal("accepted an L1 pin created from the incorrect map")
+	}
+	got, err := os.ReadFile(filepath.Join(view, protocol.GVisorPagesImg))
+	if err != nil || string(got) != "good" {
+		t.Fatalf("restored %q: %v", got, err)
+	}
+}

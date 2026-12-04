@@ -52,7 +52,11 @@ func (f fixture) snapshot(t *testing.T, id string) *protocol.SnapshotManifest {
 			{Index: 2, Offset: 8, Length: 2, ZeroChunk: true},
 		},
 	}
-	rec := &store.SnapshotRecord{SnapshotID: id, Kind: mf.Kind, BaseImage: mf.BaseImage, BootstrapToken: mf.BootstrapToken, Fingerprint: mf.Fingerprint,
+	manifestDigest, err := mf.CheckpointDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &store.SnapshotRecord{ManifestDigest: manifestDigest, SnapshotID: id, Kind: mf.Kind, BaseImage: mf.BaseImage, BootstrapToken: mf.BootstrapToken, Fingerprint: mf.Fingerprint,
 		TotalMemoryBytes: 10, DirtyMemoryBytes: 8, DirtyChunks: 2}
 	if err := f.meta.CreateSnapshot(t.Context(), rec); err != nil {
 		t.Fatal(err)
@@ -72,7 +76,11 @@ func TestVerifySharedPageObjectsAndFilesystem(t *testing.T) {
 	f.snapshot(t, "b")
 	layer := &protocol.SnapshotManifest{SchemaVersion: 1, Kind: protocol.SnapshotKindPersistent,
 		SnapshotID: "fs", Fingerprint: protocol.CompatibilityFingerprint{Architecture: "arm64"}, RootfsUpperTarHash: digest("layer"), RootfsUpperTarSize: 5}
-	if err := f.meta.CreateSnapshot(t.Context(), &store.SnapshotRecord{SnapshotID: "fs", Kind: layer.Kind, Fingerprint: layer.Fingerprint}); err != nil {
+	manifestDigest, err := layer.CheckpointDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.meta.CreateSnapshot(t.Context(), &store.SnapshotRecord{ManifestDigest: manifestDigest, SnapshotID: "fs", Kind: layer.Kind, Fingerprint: layer.Fingerprint}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.cas.PutManifest(t.Context(), "fs", layer); err != nil {

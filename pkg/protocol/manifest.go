@@ -1,8 +1,12 @@
 package protocol
 
 import (
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"time"
+
+	"lukechampine.com/blake3"
 )
 
 const (
@@ -14,7 +18,6 @@ const (
 	GVisorPagesImg      = "pages.img"
 	RootfsUpperTar      = "rootfs-upper.tar"
 	ManifestFileName    = "kontinue-manifest.json"
-	HotPagesFileName    = "hot-pages.idx"
 )
 
 type SnapshotKind string
@@ -88,11 +91,34 @@ type SnapshotManifest struct {
 	RootfsUpperTarHash string                   `json:"rootfsUpperTarHash,omitempty"`
 	RootfsUpperTarSize int64                    `json:"rootfsUpperTarSize,omitempty"`
 	Chunks             []ChunkRef               `json:"chunks,omitempty"`
-	HotPageIndices     []uint32                 `json:"hotPageIndices,omitempty"`
 	OriginNodeID       string                   `json:"originNodeId"`
 	OriginPeerAddr     string                   `json:"originPeerAddr,omitempty"`
 	BootstrapToken     string                   `json:"bootstrapToken,omitempty"`
 	Fingerprint        CompatibilityFingerprint `json:"fingerprint"`
+}
+
+// CheckpointDigest binds the recovery data returned by the worker to the catalog.
+func (m *SnapshotManifest) CheckpointDigest() (string, error) {
+	data, err := json.Marshal(m)
+	if err != nil {
+		return "", err
+	}
+	sum := blake3.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func (m *SnapshotManifest) VerifyCheckpointDigest(expected string) error {
+	if !ValidChunkHash(expected) {
+		return fmt.Errorf("snapshot %s is missing a valid publication digest", m.SnapshotID)
+	}
+	actual, err := m.CheckpointDigest()
+	if err != nil {
+		return err
+	}
+	if actual != expected {
+		return fmt.Errorf("snapshot %s differs from its publication digest", m.SnapshotID)
+	}
+	return nil
 }
 
 // ValidChunkHash checks the canonical, lowercase BLAKE3 object name.

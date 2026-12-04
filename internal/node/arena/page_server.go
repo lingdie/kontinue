@@ -35,9 +35,10 @@ type pageRegistration struct {
 }
 
 type pageRequest struct {
-	Manifest   *protocol.SnapshotManifest `json:"manifest"`
-	Peer       string                     `json:"peer"`
-	Mountpoint FileIdentity               `json:"mountpoint"`
+	HotPageIndices []uint32                   `json:"hotPageIndices,omitempty"`
+	Manifest       *protocol.SnapshotManifest `json:"manifest"`
+	Peer           string                     `json:"peer"`
+	Mountpoint     FileIdentity               `json:"mountpoint"`
 }
 
 func (m *Manager) registrationPath(id string) string {
@@ -91,13 +92,17 @@ func (m *Manager) registerPageRequest(id, path, snapshot string) (FileIdentity, 
 	return st, m.storeRegistration(id, pageRegistration{SnapshotID: snapshot, Mountpoint: st}, true)
 }
 
-type pageClient struct{ http *http.Client }
+type pageClient struct {
+	http          *http.Client
+	savePageHints func(*pageHints)
+}
 
-func newPageClient(socket string) *pageClient {
-	return &pageClient{&http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+func newPageClient(socket string, save func(*pageHints)) *pageClient {
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, "unix", socket)
-	}}}}
+	}}
+	return &pageClient{http: &http.Client{Transport: transport}, savePageHints: save}
 }
 
 func (c *pageClient) call(ctx context.Context, method, path string, in, out any) error {
@@ -137,7 +142,12 @@ func (c *pageClient) prepare(ctx context.Context, id string, req pageRequest) (p
 }
 
 func (c *pageClient) release(ctx context.Context, id string, expected *ViewIdentity) error {
-	return c.call(ctx, http.MethodDelete, "/views/"+url.PathEscape(id), expected, nil)
+	var hints *pageHints
+	if err := c.call(ctx, http.MethodDelete, "/views/"+url.PathEscape(id), expected, &hints); err != nil {
+		return err
+	}
+	c.savePageHints(hints)
+	return nil
 }
 
 type servedView struct {
@@ -206,6 +216,7 @@ func (m *Manager) PageServerHandler() http.Handler {
 			// A repeated release is successful only after the view and staging are gone.
 			if _, statErr := os.Lstat(filepath.Join(m.cfg.ViewsDir, id)); errors.Is(statErr, os.ErrNotExist) {
 				if st, e := m.stagingIdentity(id); e == nil && st == (FileIdentity{}) {
+					_ = json.NewEncoder(w).Encode(nil)
 					return
 				}
 			}
@@ -239,9 +250,12 @@ func (m *Manager) PageServerHandler() http.Handler {
 				http.Error(w, "ArenaFS release identity changed", http.StatusConflict)
 				return
 			}
-			if err := m.releaseServedPages(id, reg); err != nil {
+			hints, err := m.releaseServedPages(id, reg)
+			if err != nil {
 				http.Error(w, err.Error(), http.StatusConflict)
+				return
 			}
+			_ = json.NewEncoder(w).Encode(hints)
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
@@ -264,7 +278,7 @@ func (m *Manager) servePages(ctx context.Context, id string, reg *pageRegistrati
 	if st, err := m.stagingIdentity(id); err != nil || st != (FileIdentity{}) {
 		return fmt.Errorf("ArenaFS staging is already occupied: %s", id)
 	}
-	_, copied, err := m.preparePages(ctx, req.Manifest, path, req.Peer, false, true)
+	_, copied, err := m.preparePages(ctx, path, req, false, true)
 	if err != nil {
 		return err
 	}
@@ -282,7 +296,8 @@ func (m *Manager) servePages(ctx context.Context, id string, reg *pageRegistrati
 	return nil
 }
 
-func (m *Manager) releaseServedPages(id string, reg pageRegistration) error {
+func (m *Manager) releaseServedPages(id string, reg pageRegistration) (*pageHints, error) {
+	var hints *pageHints
 	path := filepath.Join(m.cfg.ViewsDir, id)
 	m.mu.RLock()
 	active := m.activeViews[path] != nil
@@ -292,7 +307,7 @@ func (m *Manager) releaseServedPages(id string, reg pageRegistration) error {
 		if reg.Identity.PageServerID == "" {
 			live, err := m.DescribeView(path)
 			if err != nil || !live.ArenaFS || live.Mountpoint != reg.Mountpoint {
-				return fmt.Errorf("unconfirmed ArenaFS mount: %s", id)
+				return nil, fmt.Errorf("unconfirmed ArenaFS mount: %s", id)
 			}
 			live.PageServerID = m.pageServerID
 			reg.Identity = *live
@@ -300,48 +315,49 @@ func (m *Manager) releaseServedPages(id string, reg pageRegistration) error {
 		if err := verifyServedView(path, reg.Identity); err != nil {
 			st, statErr := directoryIdentity(path)
 			if !reg.Retiring || statErr != nil || (st != reg.Mountpoint && st != (FileIdentity{})) {
-				return err
+				return nil, err
 			}
 		}
 		st, err := m.stagingIdentity(id)
 		if err != nil || (st != reg.Identity.Staging && !(reg.Retiring && st == (FileIdentity{}))) {
-			return fmt.Errorf("ArenaFS staging identity changed: %s", id)
+			return nil, fmt.Errorf("ArenaFS staging identity changed: %s", id)
 		}
 		if !reg.Retiring {
 			reg.Retiring = true
 			if err := m.storeRegistration(id, reg, false); err != nil {
-				return err
+				return nil, err
 			}
 		}
-		if err := m.ReleaseView(path); err != nil {
-			return err
+		hints, err = m.unmountView(path)
+		if err != nil {
+			return nil, err
 		}
 	} else if reg.Identity.PageServerID != "" {
 		// The paging process itself restarted. Release only the recorded,
 		// disconnected filesystem and its original staging directory.
 		if err := m.ConfirmReleaseView(id, path, &reg.Identity); err != nil {
-			return err
+			return nil, err
 		}
 	} else {
 		st, err := directoryIdentity(path)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if stage, err := m.stagingIdentity(id); err != nil || stage != (FileIdentity{}) {
-			return fmt.Errorf("unconfirmed ArenaFS staging: %s", id)
+			return nil, fmt.Errorf("unconfirmed ArenaFS staging: %s", id)
 		}
 		if st != (FileIdentity{}) {
 			if st != reg.Mountpoint {
-				return fmt.Errorf("ArenaFS mountpoint changed: %s", id)
+				return nil, fmt.Errorf("ArenaFS mountpoint changed: %s", id)
 			}
 			if err := os.Remove(path); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
 	regPath := m.registrationPath(id)
 	if err := os.Remove(regPath); err != nil {
-		return err
+		return nil, err
 	}
-	return syncDirectory(filepath.Dir(regPath))
+	return hints, syncDirectory(filepath.Dir(regPath))
 }

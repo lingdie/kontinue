@@ -190,7 +190,11 @@ func (n *checkpointReplayNode) GetLatestSnapshotResult(_ context.Context, req *p
 	if n.result == "unavailable" {
 		return nil, status.Error(codes.Unavailable, "node journal temporarily unavailable")
 	}
-	return &protocol.GetLatestSnapshotResultResponse{Found: n.result == "found", Manifest: protocol.SnapshotManifest{SnapshotID: req.SnapshotID}, ManifestURI: "file://pending"}, nil
+	mf := protocol.SnapshotManifest{SchemaVersion: 1, SnapshotID: req.SnapshotID, Kind: prep.Kind, TemplateID: prep.TemplateID, BaseImage: prep.BaseImage,
+		ParentSnapshotID: prep.ParentSnapshotID, BootstrapToken: prep.BootstrapToken, Fingerprint: protocol.CompatibilityFingerprint{Architecture: "amd64", CPUProfileHash: "cpu", RunscVersion: "fixture"},
+		IncludeMemory: true, ChunkSize: protocol.DefaultChunkSize, CheckpointImgSize: 1,
+		CheckpointImgHash: strings.Repeat("a", 64), PagesMetaImgHash: strings.Repeat("b", 64)}
+	return &protocol.GetLatestSnapshotResultResponse{Found: n.result == "found", Manifest: mf, ManifestURI: "file://pending"}, nil
 }
 
 func (n *checkpointReplayNode) PrepareCheckpoint(context.Context, *protocol.PrepareCheckpointRequest) (*protocol.PrepareCheckpointResponse, error) {

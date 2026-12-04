@@ -3,6 +3,7 @@ package apiserver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/kontinue-sh/kontinue/internal/store"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/storage"
+	"lukechampine.com/blake3"
 )
 
 type unreliableCAS struct {
@@ -42,29 +44,65 @@ func TestSnapshotGCRetriesWithoutDeletingSharedPages(t *testing.T) {
 	cas := &unreliableCAS{LocalFSBackend: backend}
 	meta := store.NewMemoryMetadataStore()
 	server := NewServer(ServerConfig{Meta: meta, Catalog: store.NewMemoryRuntimeCatalog(), CAS: cas})
-	save := func(id string, doomed bool, hashes ...string) {
+	hash := func(data string) string { return fmt.Sprintf("%x", blake3.Sum256([]byte(data))) }
+	save := func(id string, doomed bool, pages ...string) {
 		t.Helper()
-		mf := &protocol.SnapshotManifest{SnapshotID: id, PagesImgTotalSize: int64(len(hashes))}
-		for i, h := range hashes {
-			mf.Chunks = append(mf.Chunks, protocol.ChunkRef{Offset: int64(i), Length: 1, Blake3Hash: h})
-			if err := cas.PutBlob(ctx, storage.ChunkKey(h), strings.NewReader("x"), 1); err != nil {
+		mf := &protocol.SnapshotManifest{SchemaVersion: 1, SnapshotID: id, Kind: protocol.SnapshotKindSessionSuspend, BaseImage: "image",
+			IncludeMemory: true, PagesImgTotalSize: int64(len(pages)), ChunkSize: 1, DirtyChunkCount: int32(len(pages)), DirtyMemoryBytes: int64(len(pages)),
+			CheckpointImgHash: hash("c"), CheckpointImgSize: 1, PagesMetaImgHash: hash(""),
+			Fingerprint: protocol.CompatibilityFingerprint{Architecture: "amd64", CPUProfileHash: "cpu", RunscVersion: "runsc-test"}}
+		for i, page := range pages {
+			h := hash(page)
+			mf.Chunks = append(mf.Chunks, protocol.ChunkRef{Index: uint32(i), Offset: int64(i), Length: 1, Blake3Hash: h})
+			if err := cas.PutBlob(ctx, storage.ChunkKey(h), strings.NewReader(page), int64(len(page))); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if _, err := cas.PutManifest(ctx, id, mf); err != nil {
 			t.Fatal(err)
 		}
-		if err := meta.CreateSnapshot(ctx, &store.SnapshotRecord{SnapshotID: id, Superseded: doomed, TotalMemoryBytes: mf.PagesImgTotalSize}); err != nil {
+		digest, err := mf.CheckpointDigest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := meta.CreateSnapshot(ctx, &store.SnapshotRecord{ManifestDigest: digest, SnapshotID: id, Superseded: doomed, TotalMemoryBytes: mf.PagesImgTotalSize, Kind: mf.Kind, BaseImage: mf.BaseImage, DirtyMemoryBytes: mf.DirtyMemoryBytes, DirtyChunks: mf.DirtyChunkCount, Fingerprint: mf.Fingerprint}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	save("old", true, "shared", "unreferenced", "publishing")
-	save("active", false, "shared")
+	save("old", true, "s", "u", "p")
+	save("active", false, "s")
 	cas.unreadable = "active"
 	if err := server.collectSnapshots(ctx); err == nil || cas.deletes != 0 {
 		t.Fatalf("incomplete mark: err=%v deletes=%d", err, cas.deletes)
 	}
 	cas.unreadable = ""
+	active, err := cas.GetManifest(ctx, "active")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, damage := range []func(*protocol.SnapshotManifest){
+		func(m *protocol.SnapshotManifest) { m.Chunks[0].Blake3Hash = "incomplete" },
+		func(m *protocol.SnapshotManifest) { m.Chunks[0].Blake3Hash = hash("u") },
+		// A valid zero run can hide a live shared object. Its counters now disagree with the catalog.
+		func(m *protocol.SnapshotManifest) {
+			m.Chunks[0] = protocol.ChunkRef{Length: 1, ZeroChunk: true}
+			m.DirtyMemoryBytes, m.DirtyChunkCount, m.ZeroChunkCount = 0, 0, 1
+		},
+		func(m *protocol.SnapshotManifest) { m.BaseImage = "another-image" },
+	} {
+		changed := *active
+		changed.Chunks = append([]protocol.ChunkRef(nil), active.Chunks...)
+		damage(&changed)
+		if _, err := cas.PutManifest(ctx, "active", &changed); err != nil {
+			t.Fatal(err)
+		}
+		if err := server.collectSnapshots(ctx); err == nil || cas.deletes != 0 {
+			t.Fatalf("corrupt live manifest allowed a sweep: err=%v deletes=%d", err, cas.deletes)
+		}
+	}
+	if _, err := cas.PutManifest(ctx, "active", active); err != nil {
+		t.Fatal(err)
+	}
 	pending := &store.SandboxRecord{SandboxID: "publisher", State: store.SandboxStateSuspending, PendingSnapshotID: "new"}
 	if err := meta.CreateSandbox(ctx, pending); err != nil {
 		t.Fatal(err)
@@ -79,7 +117,7 @@ func TestSnapshotGCRetriesWithoutDeletingSharedPages(t *testing.T) {
 	deadline, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
 	err = server.collectSnapshots(deadline)
 	cancel()
-	save("new", false, "publishing")
+	save("new", false, "p")
 	publish()
 	if !errors.Is(err, context.DeadlineExceeded) || cas.deletes != 0 {
 		t.Fatalf("GC overlapped pending upload: %v", err)
@@ -95,7 +133,7 @@ func TestSnapshotGCRetriesWithoutDeletingSharedPages(t *testing.T) {
 	if err := server.collectSnapshots(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for hash, want := range map[string]bool{"shared": true, "unreferenced": false, "publishing": true} {
+	for hash, want := range map[string]bool{hash("s"): true, hash("u"): false, hash("p"): true} {
 		got, err := cas.HasBlob(ctx, storage.ChunkKey(hash))
 		if err != nil || got != want {
 			t.Fatalf("chunk %s: exists=%t err=%v", hash, got, err)

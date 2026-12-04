@@ -118,6 +118,7 @@ type ExecuteCheckpointResponse struct {
 }
 
 type ActivateSlotRequest struct {
+	ManifestDigest        string            `json:"manifestDigest,omitempty"`
 	VolumeStoreID         string            `json:"volumeStoreId,omitempty"`
 	RequireEgressPolicy   bool              `json:"requireEgressPolicy,omitempty"`
 	EgressPolicy          *EgressPolicy     `json:"egressPolicy,omitempty"`
@@ -187,8 +188,9 @@ type ReleaseSlotResponse struct {
 }
 
 type PrewarmTemplateRequest struct {
-	SnapshotID string `json:"snapshotId"`
-	PinInTmpfs bool   `json:"pinInTmpfs"`
+	ManifestDigest string `json:"manifestDigest"`
+	SnapshotID     string `json:"snapshotId"`
+	PinInTmpfs     bool   `json:"pinInTmpfs"`
 }
 
 type PrewarmTemplateResponse struct {

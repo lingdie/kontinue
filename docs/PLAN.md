@@ -305,7 +305,7 @@ flowchart TB
 - [x] **M3.1 P2P.** `NodeArenaP2PService` serves `GetManifest`, `GetChunk`, and `StreamChunks`. A restoring node tries the origin node's memory or NVMe, then remote CAS. Covered by `internal/node/arena/arena_test.go`.
 - [x] **M3.2 ArenaFS.** `go-fuse/v2` exposes a read-only virtual `pages.img`. A bitmap and `singleflight` fetch missing 2MiB chunks. `wait --restore` does not unmount the view. The view stays until `ReleaseSlot`, so a later guest read can still fault a page in.
   - [x] On Kind, `CAS_HTTP_URL` points at a dedicated MinIO. After local chunk files were deleted and the origin node was removed, a 1GB random buffer restored with the same SHA-256, `2bd667fa429401ad3eba5c13e372b44aba3f7ac5c1ad7ee423d0d7cf8c0e9121`. All 515 chunks were on the destination node. The resume API returned in 0.40s.
-- [x] **M3.3 Hot pages.** `StartHotPagePrefetcher` and `RecordedHotPages` exist. `HotPageIndices` is the order of real `pages.img` reads, recorded when the L3 view is released. An earlier Kind trace started `0, 1, 2, 3, 4, 26, 14, 16`.
+- [x] **M3.3 Hot pages.** `StartHotPagePrefetcher` and `RecordedHotPages` exist. On L3 view release, the pager returns the first-touch order of real `pages.img` reads to the worker. The worker caches up to 4,096 chunk indices locally and shares them by checkpoint digest through Redis for seven days. An earlier Kind trace started `0, 1, 2, 3, 4, 26, 14, 16`.
 
 ### M4: Fallback, GC, and the cluster bundle (90%)
 

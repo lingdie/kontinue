@@ -80,6 +80,10 @@ func TestActivationChecksResolvedManifestBeforeClaim(t *testing.T) {
 			if _, err := remote.PutManifest(ctx, req.SnapshotID, mf); err != nil {
 				t.Fatal(err)
 			}
+			req.ManifestDigest, err = mf.CheckpointDigest()
+			if err != nil {
+				t.Fatal(err)
+			}
 			_, err = s.ActivateSlot(ctx, req)
 			if driver.started != tc.start {
 				t.Fatalf("driver started=%v: %v", driver.started, err)

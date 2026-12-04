@@ -130,18 +130,27 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 	if len(mounts) != 0 {
 		volumeStoreID = s.cfg.VolumeStoreID
 	}
+	var snapshot *store.SnapshotRecord
+	if sb.ActiveSnapshotID != "" {
+		snapshot, err = s.cfg.Meta.GetSnapshot(ctx, sb.ActiveSnapshotID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if sb.PendingPlacement == nil {
 		request := PlacementRequest{VolumeStoreID: volumeStoreID, RequireEgressPolicy: s.cfg.RequireEgressPolicy || sb.EgressPolicy != nil, LifecycleID: sb.LifecycleID, Tier: sb.Tier, SnapshotID: sb.ActiveSnapshotID, OriginNodeID: sb.OriginNodeID, AllowFilesystemOnlyFallback: sb.AllowFilesystemOnlyFallback}
-		if sb.ActiveSnapshotID != "" {
-			snapshot, err := s.cfg.Meta.GetSnapshot(ctx, sb.ActiveSnapshotID)
-			if err != nil {
-				return nil, err
-			}
+		if snapshot != nil {
 			request.RequiredFingerprint = snapshot.Fingerprint
 			request.emptyPageImage = snapshot.TotalMemoryBytes == 0
 			request.checkLocalRestore = s.checkLocalRestore
 			if s.cfg.CAS != nil {
-				request.getManifest = s.cfg.CAS.GetManifest
+				request.getManifest = func(ctx context.Context, id string) (*protocol.SnapshotManifest, error) {
+					mf, err := s.cfg.CAS.GetManifest(ctx, id)
+					if err != nil {
+						return nil, err
+					}
+					return mf, snapshot.ValidateManifest(mf)
+				}
 			}
 		}
 		wait := func(waitCtx context.Context, ready func(context.Context) error) error {
@@ -217,6 +226,9 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 	req := &protocol.ActivateSlotRequest{VolumeStoreID: volumeStoreID, EgressPolicy: sb.EgressPolicy, Slot: p.Slot, SandboxID: sb.SandboxID, ExecutionID: sb.ExecutionID, LifecycleID: sb.LifecycleID,
 		TemplateID: sb.TemplateID, SnapshotID: sb.ActiveSnapshotID, RestoreMode: p.RestoreMode,
 		BaseImage: sb.BaseImage, BootstrapToken: sb.BootstrapToken, AccessToken: sb.AccessToken, EnvVars: sb.EnvVars, Volumes: mounts, CPUMillis: sb.CPUMillis, MemoryBytes: sb.MemoryBytes, DeferRoutePublication: true}
+	if snapshot != nil {
+		req.ManifestDigest = snapshot.ManifestDigest
+	}
 	result, err := hydrateAssignedSlot(ctx, node, req, sb.TenantID, p.RequireEgressPolicy)
 	if err != nil {
 		if status.Code(err) == codes.FailedPrecondition {

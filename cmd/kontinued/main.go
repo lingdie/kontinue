@@ -131,7 +131,9 @@ func main() {
 		log.Fatalf("lock node ownership: %v", err)
 	}
 	defer lock.Close()
+	pageHints, _ := catalog.(arena.PageHintStore)
 	arenaMgr, err := arena.NewManager(arena.ManagerConfig{
+		PageHints:        pageHints,
 		PageServerSocket: *pageSocket,
 		LookupPeer:       catalog.GetNodeHeartbeat,
 		NodeRPC:          nodeRPC,

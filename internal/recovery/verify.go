@@ -44,20 +44,8 @@ func VerifySnapshots(ctx context.Context, meta store.MetadataStore, cas storage.
 		if err != nil {
 			return result, fmt.Errorf("read manifest %s: %w", snap.SnapshotID, err)
 		}
-		if mf == nil || mf.SchemaVersion != 1 || mf.SnapshotID != snap.SnapshotID ||
-			mf.Kind != snap.Kind || mf.BaseImage != snap.BaseImage || mf.TemplateID != snap.TemplateID ||
-			mf.ParentSnapshotID != snap.ParentSnapshotID || mf.BootstrapToken != snap.BootstrapToken ||
-			mf.PagesImgTotalSize != snap.TotalMemoryBytes || mf.DirtyMemoryBytes != snap.DirtyMemoryBytes ||
-			mf.DirtyChunkCount != snap.DirtyChunks || mf.ReusedChunkCount != snap.ReusedChunks {
-			return result, fmt.Errorf("snapshot %s manifest and metadata disagree", snap.SnapshotID)
-		}
-		// Restore placement reads PostgreSQL while the worker reads the CAS
-		// manifest. Verify the identity each will use before reading page data.
-		if mf.IncludeMemory && !mf.Fingerprint.CompatibleWith(snap.Fingerprint) {
-			return result, fmt.Errorf("snapshot %s has missing or conflicting memory restore fingerprints", snap.SnapshotID)
-		}
-		if !mf.IncludeMemory && !mf.Fingerprint.SameArchitecture(snap.Fingerprint) {
-			return result, fmt.Errorf("snapshot %s has missing or conflicting filesystem architectures", snap.SnapshotID)
+		if err := snap.ValidateManifest(mf); err != nil {
+			return result, err
 		}
 		if err := verifyManifest(ctx, cas, mf, workers, seen, &result); err != nil {
 			return result, fmt.Errorf("verify snapshot %s: %w", snap.SnapshotID, err)
@@ -68,11 +56,6 @@ func VerifySnapshots(ctx context.Context, meta store.MetadataStore, cas storage.
 }
 
 func verifyManifest(ctx context.Context, cas storage.Backend, mf *protocol.SnapshotManifest, workers int, seen map[[32]byte]int32, result *Verification) error {
-	// Each upload publishes page objects and core artifacts before its manifest.
-	// Validate the entire page map before using its strings as storage keys.
-	if err := mf.ValidateCheckpoint(); err != nil {
-		return err
-	}
 	group, workCtx := errgroup.WithContext(ctx)
 	group.SetLimit(workers)
 	var count int

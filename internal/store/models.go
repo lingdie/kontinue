@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
@@ -81,6 +82,7 @@ type TemplateRecord struct {
 }
 
 type SnapshotRecord struct {
+	ManifestDigest    string                            `json:"-"`
 	CarrierTier       string                            `json:"-"`
 	SourceExecutionID int64                             `json:"-"`
 	EgressPolicy      *protocol.EgressPolicy            `json:"egressPolicy,omitempty"`
@@ -103,6 +105,30 @@ type SnapshotRecord struct {
 	BootstrapToken    string                            `json:"bootstrapToken,omitempty"`
 	Fingerprint       protocol.CompatibilityFingerprint `json:"fingerprint"`
 	CreatedAt         time.Time                         `json:"createdAt"`
+}
+
+// ValidateManifest checks the page map and restore identity against the
+// published catalog before recovery or garbage collection uses its object keys.
+func (snap *SnapshotRecord) ValidateManifest(mf *protocol.SnapshotManifest) error {
+	if mf == nil || mf.SchemaVersion != 1 || mf.SnapshotID != snap.SnapshotID ||
+		mf.Kind != snap.Kind || mf.BaseImage != snap.BaseImage || mf.TemplateID != snap.TemplateID ||
+		mf.ParentSnapshotID != snap.ParentSnapshotID || mf.BootstrapToken != snap.BootstrapToken ||
+		mf.PagesImgTotalSize != snap.TotalMemoryBytes || mf.DirtyMemoryBytes != snap.DirtyMemoryBytes ||
+		mf.DirtyChunkCount != snap.DirtyChunks || mf.ReusedChunkCount != snap.ReusedChunks {
+		return fmt.Errorf("snapshot %s manifest and metadata disagree", snap.SnapshotID)
+	}
+	// Restore placement reads PostgreSQL while the worker reads the CAS
+	// manifest. Verify the identity each will use before reading page data.
+	if mf.IncludeMemory && !mf.Fingerprint.CompatibleWith(snap.Fingerprint) {
+		return fmt.Errorf("snapshot %s has missing or conflicting memory restore fingerprints", snap.SnapshotID)
+	}
+	if !mf.IncludeMemory && !mf.Fingerprint.SameArchitecture(snap.Fingerprint) {
+		return fmt.Errorf("snapshot %s has missing or conflicting filesystem architectures", snap.SnapshotID)
+	}
+	if err := mf.ValidateCheckpoint(); err != nil {
+		return fmt.Errorf("snapshot %s: %w", snap.SnapshotID, err)
+	}
+	return mf.VerifyCheckpointDigest(snap.ManifestDigest)
 }
 
 type ActivationPlacement struct {

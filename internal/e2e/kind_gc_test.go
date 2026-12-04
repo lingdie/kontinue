@@ -116,30 +116,49 @@ func TestKindSnapshotGC(t *testing.T) {
 		t.Cleanup(func() { object("DELETE", key, "") })
 	}
 	length := int32(len(id) + 2)
-	putManifest := func(snap string, hashes ...string) {
-		t.Helper()
-		m := protocol.SnapshotManifest{SnapshotID: snap, PagesImgTotalSize: int64(len(hashes)) * int64(length)}
+	manifest := func(snap string, hashes ...string) protocol.SnapshotManifest {
+		size := int64(len(hashes)) * int64(length)
+		m := protocol.SnapshotManifest{SchemaVersion: 1, SnapshotID: snap, Kind: protocol.SnapshotKindSessionSuspend, BaseImage: "fixture",
+			IncludeMemory: true, ChunkSize: length, PagesImgTotalSize: size, DirtyMemoryBytes: size, DirtyChunkCount: int32(len(hashes)),
+			CheckpointImgSize: 1, CheckpointImgHash: fmt.Sprintf("%x", blake3.Sum256([]byte("c"))), PagesMetaImgHash: fmt.Sprintf("%x", blake3.Sum256(nil)),
+			Fingerprint: protocol.CompatibilityFingerprint{Architecture: "amd64", CPUProfileHash: "cpu", RunscVersion: "fixture"}}
 		for i, h := range hashes {
 			m.Chunks = append(m.Chunks, protocol.ChunkRef{Index: uint32(i), Offset: int64(i) * int64(length), Length: length, Blake3Hash: h})
 		}
+		return m
+	}
+	put := func(key, value string) {
+		t.Helper()
+		if code := object("PUT", key, value); code != "200" {
+			t.Fatalf("store fixture object HTTP %s", code)
+		}
+		t.Cleanup(func() { object("DELETE", key, "") })
+	}
+	putManifest := func(m protocol.SnapshotManifest) {
+		t.Helper()
 		body, err := json.Marshal(m)
 		if err != nil {
 			t.Fatal(err)
 		}
-		key := storage.ArtifactKey(snap, protocol.ManifestFileName)
-		if got := object("PUT", key, string(body)); got != "200" {
-			t.Fatalf("store manifest HTTP %s", got)
+		put(storage.ArtifactKey(m.SnapshotID, protocol.ManifestFileName), string(body))
+	}
+	row := func(m protocol.SnapshotManifest, obsolete bool) string {
+		t.Helper()
+		digest, err := m.CheckpointDigest()
+		if err != nil {
+			t.Fatal(err)
 		}
-		t.Cleanup(func() { object("DELETE", key, "") })
+		return fmt.Sprintf(`INSERT INTO kt_snapshots (snapshot_id,kind,base_image,manifest_uri,origin_node_id,total_memory_bytes,dirty_memory_bytes,dirty_chunks,superseded,fingerprint_json,manifest_digest,created_at) VALUES ('%s','SessionSuspend','fixture','test','test',%d,%d,%d,%t,'{"architecture":"amd64","cpuProfileHash":"cpu","runscVersion":"fixture"}','%s',now());`, m.SnapshotID, m.PagesImgTotalSize, m.DirtyMemoryBytes, m.DirtyChunkCount, obsolete, digest)
 	}
-	row := func(snap string, obsolete bool, n int) string {
-		return fmt.Sprintf(`INSERT INTO kt_snapshots (snapshot_id,kind,base_image,manifest_uri,origin_node_id,total_memory_bytes,superseded,fingerprint_json,created_at) VALUES ('%s','SESSION_SUSPEND','fixture','test','test',%d,%t,'{}',now());`, snap, n*int(length), obsolete)
+	for _, snap := range []string{old, active, pending} {
+		put(storage.ArtifactKey(snap, protocol.GVisorCheckpointImg), "c")
+		put(storage.ArtifactKey(snap, protocol.GVisorPagesMetaImg), "")
 	}
-	putManifest(old, chunks...)
+	putManifest(manifest(old, chunks...))
 	t.Cleanup(func() {
 		sql(fmt.Sprintf("DELETE FROM kt_sandboxes WHERE sandbox_id='%s'; DELETE FROM kt_snapshots WHERE snapshot_id IN ('%s','%s','%s');", id, old, active, pending))
 	})
-	sql("BEGIN;" + row(old, true, 3) + row(active, false, 1) + "COMMIT;")
+	sql("BEGIN;" + row(manifest(old, chunks...), true) + row(manifest(active, chunks[0]), false) + "COMMIT;")
 	logContains := func(fragment string) bool {
 		return strings.Contains(kube("", "logs", "deploy/kontinue-apiserver", "--since=2m", "--tail=500"), fragment)
 	}
@@ -153,13 +172,23 @@ func TestKindSnapshotGC(t *testing.T) {
 	}
 	waitFor("incomplete live manifest", func() bool { return logContains("read manifest " + active) })
 	assertIntact()
+	// This page map is internally valid, but contradicts the published memory counts.
+	damaged := manifest(active, chunks[0])
+	damaged.Chunks[0] = protocol.ChunkRef{Length: length, ZeroChunk: true}
+	damaged.DirtyMemoryBytes, damaged.DirtyChunkCount, damaged.ZeroChunkCount = 0, 0, 1
+	putManifest(damaged)
+	waitFor("conflicting live manifest", func() bool { return logContains("snapshot " + active + " manifest and metadata disagree") })
+	assertIntact()
+	putManifest(manifest(active, chunks[1]))
+	waitFor("different live page", func() bool { return logContains("snapshot " + active + " differs from its publication digest") })
+	assertIntact()
 	// Persist the upload intent before restoring access to the other live manifest.
 	sql(fmt.Sprintf(`INSERT INTO kt_sandboxes (sandbox_id,state,active_snapshot_id,updated_at,payload_json) VALUES ('%s','FAILED','',now(),'{"sandboxId":"%s","state":"FAILED","pendingSnapshotId":"%s"}');`, id, id, pending))
-	putManifest(active, chunks[0])
+	putManifest(manifest(active, chunks[0]))
 	waitFor("unpublished snapshot", func() bool { return logContains("snapshot " + pending + " awaits publication") })
 	assertIntact()
-	putManifest(pending, chunks[2])
-	sql("BEGIN;" + row(pending, false, 1) + fmt.Sprintf("DELETE FROM kt_sandboxes WHERE sandbox_id='%s'; COMMIT;", id))
+	putManifest(manifest(pending, chunks[2]))
+	sql("BEGIN;" + row(manifest(pending, chunks[2]), false) + fmt.Sprintf("DELETE FROM kt_sandboxes WHERE sandbox_id='%s'; COMMIT;", id))
 	waitFor("collection", func() bool {
 		return sql(fmt.Sprintf("SELECT count(*) FROM kt_snapshots WHERE snapshot_id='%s';", old)) == "0"
 	})
@@ -169,5 +198,5 @@ func TestKindSnapshotGC(t *testing.T) {
 			t.Fatalf("chunk %d HTTP %s", i, code)
 		}
 	}
-	t.Logf("%s: missing manifest and unpublished capture preserved all chunks; exclusive chunk reclaimed, both shared chunks retained", id)
+	t.Logf("%s: missing manifest, conflicting live page map and unpublished capture preserved all chunks; exclusive chunk reclaimed, both shared chunks retained", id)
 }
