@@ -319,6 +319,31 @@ fn post_unix_json(sock_path: &str, http_path: &str, body: &[u8]) {
     let _ = stream.read(&mut sink);
 }
 
+// This wrapper waits for just one native command before recording its span.
+// RUSAGE_CHILDREN includes that CLI and any descendants it already reaped.
+// Detached sentry and gofer processes are outside these counters.
+fn restore_child_usage() -> BTreeMap<String, String> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage initializes the entire result on success.
+    if unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, usage.as_mut_ptr()) } != 0 {
+        return BTreeMap::new();
+    }
+    let usage = unsafe { usage.assume_init() };
+    let micros = |t: libc::timeval| i128::from(t.tv_sec) * 1_000_000 + i128::from(t.tv_usec);
+    [
+        ("user_cpu_us", micros(usage.ru_utime)),
+        ("system_cpu_us", micros(usage.ru_stime)),
+        ("minor_faults", i128::from(usage.ru_minflt)),
+        ("major_faults", i128::from(usage.ru_majflt)),
+        ("input_blocks", i128::from(usage.ru_inblock)),
+        ("voluntary_switches", i128::from(usage.ru_nvcsw)),
+        ("involuntary_switches", i128::from(usage.ru_nivcsw)),
+    ]
+    .into_iter()
+    .map(|(key, value)| (format!("runsc.reaped.{key}"), value.to_string()))
+    .collect()
+}
+
 fn main() {
     let real_runsc =
         std::env::var("KONTINUE_REAL_RUNSC").unwrap_or_else(|_| "/usr/local/bin/runsc".to_string());
@@ -385,7 +410,7 @@ fn main() {
     let start_sys = SystemTime::now();
     let start_inst = Instant::now();
     let status = Command::new(&real_runsc).args(&plan.final_args).status();
-    let exit_code = match status {
+    let exit_code = match &status {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
             eprintln!("kontinue-runsc exec {} failed: {}", real_runsc, e);
@@ -411,7 +436,11 @@ fn main() {
                     "ERROR".to_string()
                 },
                 error_message: String::new(),
-                attributes: BTreeMap::new(),
+                attributes: if status.is_ok() && plan.subcommand == "restore" {
+                    restore_child_usage()
+                } else {
+                    BTreeMap::new()
+                },
             };
             if let Ok(raw) = serde_json::to_vec(&vec![span]) {
                 post_unix_json(&arena_sock, "/debug/traces", &raw);
@@ -419,7 +448,13 @@ fn main() {
         }
     }
 
-    if exit_code == 0 {
+    // ReleaseSlot owns the restore view. A separate runsc wait process is
+    // useful only when explicitly collecting the background-restore trace.
+    let trace_restore_wait = matches!(
+        std::env::var("KONTINUE_TRACE_RESTORE_WAIT").as_deref(),
+        Ok("1")
+    );
+    if exit_code == 0 && trace_restore_wait {
         if let (Some(cid), Some(view), Ok(self_bin)) = (
             plan.watch_container_id,
             plan.watch_view_path,

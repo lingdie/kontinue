@@ -99,6 +99,7 @@ name = "kontinue-runsc"
 version = "0.1.0"
 dependencies = [
  "kt-protocol",
+ "libc",
  "serde",
  "serde_json",
 ]
