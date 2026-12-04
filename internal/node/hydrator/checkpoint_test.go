@@ -150,7 +150,7 @@ func (d *checkpointRecordingDriver) CheckpointSandboxContainer(ctx context.Conte
 }
 
 func TestPublishedCheckpointRecoversBeforeReceiptCommit(t *testing.T) {
-	for _, failure := range []string{"complete upload", "missing remote chunk", "changed core artifact", "no staged receipt"} {
+	for _, failure := range []string{"complete upload", "missing remote chunk", "changed remote chunk", "changed core artifact", "both chunks damaged", "no staged receipt"} {
 		t.Run(failure, func(t *testing.T) {
 			ctx := context.Background()
 			guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -228,6 +228,18 @@ func TestPublishedCheckpointRecoversBeforeReceiptCommit(t *testing.T) {
 				if err := backend.DeleteBlob(ctx, storage.ChunkKey(published.Chunks[0].Blake3Hash)); err != nil {
 					t.Fatal(err)
 				}
+			case "changed remote chunk", "both chunks damaged":
+				ch := published.Chunks[0]
+				key := storage.ChunkKey(ch.Blake3Hash)
+				data := bytes.Repeat([]byte{'x'}, int(ch.Length))
+				if err := backend.PutBlob(ctx, key, bytes.NewReader(data), int64(len(data))); err != nil {
+					t.Fatal(err)
+				}
+				if failure == "both chunks damaged" {
+					if err := os.WriteFile(filepath.Join(arenaCfg.L2CASDir, key), data, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
 			case "changed core artifact":
 				data := bytes.Repeat([]byte{'x'}, int(published.CheckpointImgSize))
 				key := storage.ArtifactKey(prep.TargetSnapshotID, protocol.GVisorCheckpointImg)
@@ -264,7 +276,7 @@ func TestPublishedCheckpointRecoversBeforeReceiptCommit(t *testing.T) {
 			}
 			got, err := s.GetLatestSnapshotResult(ctx, &query)
 			switch failure {
-			case "complete upload":
+			case "complete upload", "missing remote chunk", "changed remote chunk", "changed core artifact":
 				if err != nil || got == nil || !got.Found || !reflect.DeepEqual(got.Manifest, *published) || got.ManifestURI != backend.ManifestURI(prep.TargetSnapshotID) {
 					t.Fatalf("missing original receipt: got=%+v err=%v", got, err)
 				}
@@ -272,7 +284,16 @@ func TestPublishedCheckpointRecoversBeforeReceiptCommit(t *testing.T) {
 				if err != nil || len(claims) != 1 || claims[0].StagedCheckpoint != nil || claims[0].LastCheckpoint == nil {
 					t.Fatalf("receipt was not finalized: claims=%+v err=%v", claims, err)
 				}
-			case "missing remote chunk", "changed core artifact":
+				for key, want := range map[string]string{
+					storage.ChunkKey(published.Chunks[0].Blake3Hash):                        "pages.img for capture 1",
+					storage.ArtifactKey(published.SnapshotID, protocol.GVisorCheckpointImg): "checkpoint.img for capture 1",
+				} {
+					got, err := backend.GetBlob(ctx, key)
+					if err != nil || string(got) != want {
+						t.Fatalf("failed to repair %s: %v", key, err)
+					}
+				}
+			case "both chunks damaged":
 				if err == nil {
 					t.Fatal("confirmed an incomplete snapshot")
 				}
@@ -285,7 +306,7 @@ func TestPublishedCheckpointRecoversBeforeReceiptCommit(t *testing.T) {
 				t.Fatal(err)
 			}
 			replayed, err := s.ExecuteCheckpoint(ctx, &execute)
-			if failure == "complete upload" {
+			if failure != "both chunks damaged" && failure != "no staged receipt" {
 				if err != nil || replayed == nil || !reflect.DeepEqual(replayed.Manifest, *published) {
 					t.Fatalf("CRI retry did not replay the original snapshot: %v", err)
 				}

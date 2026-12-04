@@ -267,25 +267,26 @@ func (m *Manager) IngestRawCheckpoint(ctx context.Context, opts IngestOptions) (
 	}
 
 	var parentManifest *protocol.SnapshotManifest
-	var parentPath string
 	if opts.ParentSnapshotID != "" {
-		if pm, err := m.ResolveManifest(ctx, opts.ParentSnapshotID); err == nil {
-			parentManifest = pm
-			parentPath = filepath.Join(m.cfg.L2CASDir, storage.ArtifactKey(opts.ParentSnapshotID, protocol.ManifestFileName))
-			if _, statErr := os.Stat(parentPath); statErr != nil {
-				rawPM, _ := json.Marshal(pm)
-				_ = writeAtomicFile(parentPath, rawPM)
-			}
-		}
+		// The current capture contains every page. An unavailable parent
+		// disables deduplication without changing the recorded lineage.
+		parentManifest, _ = m.ResolveManifest(ctx, opts.ParentSnapshotID)
 	}
-
+	fpJSON, err := json.Marshal(opts.Fingerprint)
+	if err != nil {
+		return nil, "", err
+	}
 	outManifestPath := filepath.Join(m.cfg.L2CASDir, storage.ArtifactKey(opts.SnapshotID, protocol.ManifestFileName))
 	var manifest *protocol.SnapshotManifest
 
 	if m.cfg.RustArenaHelper != "" {
 		if _, err := os.Stat(m.cfg.RustArenaHelper); err == nil {
-			draftPath := filepath.Join(opts.RawCheckpointDir, protocol.ManifestFileName)
-			fpJSON, _ := json.Marshal(opts.Fingerprint)
+			drafts, err := os.MkdirTemp(m.cfg.L2CASDir, ".chunk-diff-")
+			if err != nil {
+				return nil, "", err
+			}
+			defer os.RemoveAll(drafts)
+			draftPath := filepath.Join(drafts, protocol.ManifestFileName)
 			args := []string{
 				"chunk-diff",
 				"--snapshot-id", opts.SnapshotID,
@@ -294,13 +295,23 @@ func (m *Manager) IngestRawCheckpoint(ctx context.Context, opts IngestOptions) (
 				"--base-image", opts.BaseImage,
 				"--origin-node", m.cfg.NodeID,
 				"--origin-peer", m.cfg.P2PAddr,
-				"--bootstrap-token", opts.BootstrapToken,
+				"--parent-snapshot-id", opts.ParentSnapshotID,
 				"--input-dir", opts.RawCheckpointDir,
 				"--cas-dir", m.cfg.L2CASDir,
 				"--output-manifest", draftPath,
 				"--fingerprint-json", string(fpJSON),
 			}
-			if parentPath != "" {
+			if parentManifest != nil {
+				parentPath := filepath.Join(drafts, "parent.json")
+				parent := *parentManifest
+				parent.BootstrapToken = ""
+				raw, err := json.Marshal(&parent)
+				if err != nil {
+					return nil, "", err
+				}
+				if err := writeAtomicFile(parentPath, raw); err != nil {
+					return nil, "", err
+				}
 				args = append(args, "--parent-manifest", parentPath)
 			}
 			cmd := exec.CommandContext(ctx, m.cfg.RustArenaHelper, args...)
@@ -324,7 +335,7 @@ func (m *Manager) IngestRawCheckpoint(ctx context.Context, opts IngestOptions) (
 
 	if manifest == nil {
 		var err error
-		manifest, err = m.chunkAndDiffGo(opts, parentManifest)
+		manifest, err = m.chunkAndDiffGo(ctx, opts, parentManifest)
 		if err != nil {
 			retErr = err
 			return nil, "", err
@@ -334,9 +345,20 @@ func (m *Manager) IngestRawCheckpoint(ctx context.Context, opts IngestOptions) (
 	// HotPageIndices is filled later from the read order gVisor actually issues
 	// against the ArenaFS pages file. A build-time scan cannot see that order.
 
-	if manifest.SnapshotID != opts.SnapshotID || manifest.IncludeMemory == opts.FilesystemOnly {
-		return nil, "", fmt.Errorf("checkpoint identity or restore mode differs from capture request for %s", opts.SnapshotID)
+	capturedFP, err := json.Marshal(manifest.Fingerprint)
+	if err != nil {
+		return nil, "", err
 	}
+	if manifest.SnapshotID != opts.SnapshotID || manifest.IncludeMemory == opts.FilesystemOnly ||
+		manifest.Kind != opts.Kind || manifest.ParentSnapshotID != opts.ParentSnapshotID ||
+		manifest.TemplateID != opts.TemplateID || manifest.BaseImage != opts.BaseImage ||
+		manifest.OriginNodeID != m.cfg.NodeID || manifest.OriginPeerAddr != m.cfg.P2PAddr ||
+		!bytes.Equal(capturedFP, fpJSON) {
+		return nil, "", fmt.Errorf("checkpoint provenance or restore mode differs from the request for %s", opts.SnapshotID)
+	}
+	// The chunker needs page data and provenance. The guest credential is
+	// attached by the node and never sent through the helper command line.
+	manifest.BootstrapToken = opts.BootstrapToken
 	if err := manifest.ValidateCheckpoint(); err != nil {
 		retErr = err
 		return nil, "", err
@@ -419,33 +441,13 @@ func skipThawTouchOrder(chunks []protocol.ChunkRef) []protocol.ChunkRef {
 func (m *Manager) uploadSnapshotToRemote(ctx context.Context, mf *protocol.SnapshotManifest) (uri string, err error) {
 	ctx, span := telemetry.StartSpan(ctx, "kontinue-arena", "arena.upload_snapshot", attribute.String(telemetry.AttrSnapshotID, mf.SnapshotID))
 	defer func() { telemetry.EndSpan(span, err) }()
-	for _, art := range checkpointArtifacts(mf) {
-		data, err := os.ReadFile(filepath.Join(m.cfg.L2CASDir, art.key))
-		if err != nil {
-			return "", err
+	if err := forEachCheckpointBlob(ctx, mf, func(ctx context.Context, blob checkpointBlob) error {
+		if blob.reused {
+			return m.ensureRemoteCheckpointBlob(ctx, blob)
 		}
-		if err := m.cfg.RemoteStore.PutBlob(ctx, art.key, bytes.NewReader(data), int64(len(data))); err != nil {
-			return "", err
-		}
-	}
-
-	for _, ch := range mf.Chunks {
-		if ch.ZeroChunk {
-			continue
-		}
-		key := storage.ChunkKey(ch.Blake3Hash)
-		if ch.ReusedFromParent {
-			if exists, err := m.cfg.RemoteStore.HasBlob(ctx, key); err == nil && exists {
-				continue
-			}
-		}
-		data, err := os.ReadFile(filepath.Join(m.cfg.L2CASDir, key))
-		if err != nil {
-			return "", err
-		}
-		if err := m.cfg.RemoteStore.PutBlob(ctx, key, bytes.NewReader(data), int64(len(data))); err != nil {
-			return "", err
-		}
+		return m.uploadCheckpointBlob(ctx, blob)
+	}); err != nil {
+		return "", err
 	}
 	return m.cfg.RemoteStore.PutManifest(ctx, mf.SnapshotID, mf)
 }
@@ -937,7 +939,7 @@ func (m *Manager) StageFilesystemLayer(ctx context.Context, mf *protocol.Snapsho
 }
 
 // chunkAndDiffGo is the pure-Go 2MiB Blake3 fallback matching crates/kontinue-arena byte-for-byte.
-func (m *Manager) chunkAndDiffGo(opts IngestOptions, parent *protocol.SnapshotManifest) (*protocol.SnapshotManifest, error) {
+func (m *Manager) chunkAndDiffGo(ctx context.Context, opts IngestOptions, parent *protocol.SnapshotManifest) (*protocol.SnapshotManifest, error) {
 	parentSet := make(map[string]bool)
 	if parent != nil {
 		for _, ch := range parent.Chunks {
@@ -990,6 +992,9 @@ func (m *Manager) chunkAndDiffGo(opts IngestOptions, parent *protocol.SnapshotMa
 		buf := make([]byte, protocol.DefaultChunkSize)
 		var idx uint32
 		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			n, rErr := io.ReadFull(f, buf)
 			if rErr == io.EOF {
 				break
@@ -1029,7 +1034,7 @@ func (m *Manager) chunkAndDiffGo(opts IngestOptions, parent *protocol.SnapshotMa
 					}
 				} else {
 					reusedCnt++
-					if _, statErr := os.Stat(chunkFile); statErr != nil {
+					if verifyLocalCheckpointBlob(chunkFile, checkpointBlob{key: h, hash: h, size: int64(n)}) != nil {
 						if err := writeAtomicFile(chunkFile, slice); err != nil {
 							return nil, err
 						}
@@ -1076,7 +1081,6 @@ func (m *Manager) chunkAndDiffGo(opts IngestOptions, parent *protocol.SnapshotMa
 		Chunks:             chunks,
 		OriginNodeID:       m.cfg.NodeID,
 		OriginPeerAddr:     m.cfg.P2PAddr,
-		BootstrapToken:     opts.BootstrapToken,
 		Fingerprint:        opts.Fingerprint,
 	}
 	return mf, nil
@@ -1098,18 +1102,6 @@ func (m *Manager) WriteCheckpointDescriptor(path string, mf *protocol.SnapshotMa
 }
 
 func writeKubeletCheckpointTar(tarPath string, mf *protocol.SnapshotManifest, manifestURI, localArenaPath string) error {
-	if err := os.MkdirAll(filepath.Dir(tarPath), 0o700); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(tarPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	tw := tar.NewWriter(f)
-	defer tw.Close()
-
 	desc := protocol.KubeletCheckpointDescriptor{
 		SnapshotID:     mf.SnapshotID,
 		ArenaLocalPath: localArenaPath,
@@ -1118,23 +1110,49 @@ func writeKubeletCheckpointTar(tarPath string, mf *protocol.SnapshotManifest, ma
 		TotalBytes:     mf.PagesImgTotalSize + mf.CheckpointImgSize + mf.PagesMetaImgSize,
 		DirtyBytes:     mf.DirtyMemoryBytes,
 	}
-	descRaw, _ := json.MarshalIndent(desc, "", "  ")
-	mfRaw, _ := json.MarshalIndent(mf, "", "  ")
+	descRaw, err := json.MarshalIndent(desc, "", "  ")
+	if err != nil {
+		return err
+	}
+	mfRaw, err := json.MarshalIndent(mf, "", "  ")
+	if err != nil {
+		return err
+	}
 
+	dir := filepath.Dir(tarPath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".checkpoint-*.tar")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	tw := tar.NewWriter(f)
 	addEntry := func(name string, body []byte) error {
 		if err := tw.WriteHeader(&tar.Header{
 			Name:    name,
 			Mode:    0o600,
 			Size:    int64(len(body)),
-			ModTime: time.Now(),
+			ModTime: mf.CreatedAt,
 		}); err != nil {
 			return err
 		}
 		_, err := tw.Write(body)
 		return err
 	}
-	if err := addEntry("kontinue-descriptor.json", descRaw); err != nil {
+	err = addEntry("kontinue-descriptor.json", descRaw)
+	if err == nil {
+		err = addEntry(protocol.ManifestFileName, mfRaw)
+	}
+	if err = errors.Join(err, tw.Close()); err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	return addEntry(protocol.ManifestFileName, mfRaw)
+	if err := os.Rename(f.Name(), tarPath); err != nil {
+		return err
+	}
+	return syncDirectory(dir)
 }

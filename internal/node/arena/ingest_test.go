@@ -1,27 +1,37 @@
 package arena
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/storage"
+	"lukechampine.com/blake3"
 )
+
+func captureEngine(t *testing.T, engine string) string {
+	t.Helper()
+	if engine == "go" {
+		return ""
+	}
+	helper := filepath.Join("..", "..", "..", "bin", "kontinue-arena-helper")
+	if _, err := os.Stat(helper); errors.Is(err, os.ErrNotExist) {
+		t.Skip("build the Rust helper with make build-rust")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return helper
+}
 
 func TestIngestRequiresArtifactsForRequestedRestoreMode(t *testing.T) {
 	for _, engine := range []string{"go", "rust"} {
 		t.Run(engine, func(t *testing.T) {
-			var helper string
-			if engine == "rust" {
-				helper = filepath.Join("..", "..", "..", "bin", "kontinue-arena-helper")
-				if _, err := os.Stat(helper); errors.Is(err, os.ErrNotExist) {
-					t.Skip("build the Rust helper with make build-rust")
-				} else if err != nil {
-					t.Fatal(err)
-				}
-			}
+			helper := captureEngine(t, engine)
 			for _, tc := range []struct {
 				name      string
 				omit      map[string]bool
@@ -85,5 +95,111 @@ func TestIngestRequiresArtifactsForRequestedRestoreMode(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestIncrementalCaptureRepairsReusedPages(t *testing.T) {
+	for _, engine := range []string{"go", "rust"} {
+		t.Run(engine, func(t *testing.T) {
+			remote, err := storage.NewLocalFSBackend(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := t.TempDir()
+			m, err := NewManager(ManagerConfig{L2CASDir: root, RemoteStore: remote, RustArenaHelper: captureEngine(t, engine)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			raw := t.TempDir()
+			good := []byte("live page")
+			for _, name := range []string{protocol.GVisorCheckpointImg, protocol.GVisorPagesMetaImg, protocol.GVisorPagesImg} {
+				if err := os.WriteFile(filepath.Join(raw, name), good, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			opts := IngestOptions{SnapshotID: "base", Kind: protocol.SnapshotKindPersistent, RawCheckpointDir: raw, ParentSnapshotID: "unavailable-parent", BootstrapToken: "guest-credential"}
+			base, _, err := m.IngestRawCheckpoint(t.Context(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if base.ParentSnapshotID != opts.ParentSnapshotID || base.BootstrapToken != opts.BootstrapToken || base.ReusedChunkCount != 0 {
+				t.Fatal("full capture lost its lineage or guest identity")
+			}
+			key := storage.ChunkKey(base.Chunks[0].Blake3Hash)
+			bad := bytes.Repeat([]byte{'x'}, len(good))
+			if err := remote.PutBlob(t.Context(), key, bytes.NewReader(bad), int64(len(bad))); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, key), bad, 0600); err != nil {
+				t.Fatal(err)
+			}
+			opts.ParentSnapshotID, opts.SnapshotID = base.SnapshotID, "new"
+			next, _, err := m.IngestRawCheckpoint(t.Context(), opts)
+			if err != nil || next.ReusedChunkCount != 1 || next.DirtyChunkCount != 0 {
+				t.Fatalf("invalid incremental capture: %v", err)
+			}
+			localPage, err := os.ReadFile(filepath.Join(root, key))
+			if err != nil || !bytes.Equal(localPage, good) {
+				t.Fatalf("invalid local page: %v", err)
+			}
+			remotePage, err := remote.GetBlob(t.Context(), key)
+			if err != nil || !bytes.Equal(remotePage, good) {
+				t.Fatalf("invalid remote page: %v", err)
+			}
+		})
+	}
+}
+
+func TestIngestRejectsMislabeledHelperResult(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	helper := filepath.Join(dir, "helper")
+	t.Setenv("CAPTURE_DRAFT", filepath.Join(dir, "draft.json"))
+	t.Setenv("CAPTURE_ARGS", filepath.Join(dir, "args"))
+	script := `#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "$CAPTURE_ARGS"
+shift
+while [ "$#" -gt 1 ]; do
+    if [ "$1" = --output-manifest ]; then cp "$CAPTURE_DRAFT" "$2"; exit; fi
+    shift 2
+done
+exit 1
+`
+	if err := os.WriteFile(helper, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewManager(ManagerConfig{NodeID: "worker", L2CASDir: t.TempDir(), RustArenaHelper: helper})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	fp := protocol.CompatibilityFingerprint{Architecture: "amd64", CPUProfileHash: "profile", RunscVersion: "source"}
+	opts := IngestOptions{SnapshotID: "capture", Kind: protocol.SnapshotKindPersistent, RawCheckpointDir: t.TempDir(), Fingerprint: fp, BootstrapToken: "private-guest-credential",
+		BeforePublish: func(*protocol.SnapshotManifest, string) error { t.Fatal("staged a mislabeled snapshot"); return nil }}
+	mf := protocol.SnapshotManifest{SchemaVersion: 1, SnapshotID: opts.SnapshotID, Kind: opts.Kind, OriginNodeID: "worker", Fingerprint: fp, ChunkSize: protocol.DefaultChunkSize, IncludeMemory: true,
+		CheckpointImgHash: fmt.Sprintf("%x", blake3.Sum256([]byte("a"))), CheckpointImgSize: 1, PagesMetaImgHash: fmt.Sprintf("%x", blake3.Sum256(nil))}
+	for _, change := range []func(*protocol.SnapshotManifest){
+		func(m *protocol.SnapshotManifest) { m.Fingerprint.RunscVersion = "other" },
+		func(m *protocol.SnapshotManifest) { m.ParentSnapshotID = "other" },
+		func(m *protocol.SnapshotManifest) { m.OriginNodeID = "other" },
+	} {
+		draft := mf
+		change(&draft)
+		data, err := json.Marshal(draft)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(os.Getenv("CAPTURE_DRAFT"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := m.IngestRawCheckpoint(ctx, opts); err == nil {
+			t.Fatal("accepted incorrect provenance")
+		}
+	}
+	args, err := os.ReadFile(os.Getenv("CAPTURE_ARGS"))
+	if err != nil || bytes.Contains(args, []byte(opts.BootstrapToken)) {
+		t.Fatal("helper received guest credential or failed to run")
 	}
 }

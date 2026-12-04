@@ -16,10 +16,10 @@ import (
 )
 
 type checkpointBlob struct {
-	key              string
-	hash             string
-	size             int64
-	contentAddressed bool
+	key    string
+	hash   string
+	size   int64
+	reused bool
 }
 
 func checkpointArtifacts(mf *protocol.SnapshotManifest) []checkpointBlob {
@@ -106,7 +106,7 @@ func (m *Manager) RecoverCheckpoint(ctx context.Context, mf *protocol.SnapshotMa
 			if !sameCheckpointManifest(remote, mf) {
 				return fmt.Errorf("remote manifest for %s differs from the staged checkpoint", mf.SnapshotID)
 			}
-			if err := m.verifyCheckpointBlobs(ctx, mf, true); err != nil {
+			if err := forEachCheckpointBlob(ctx, mf, m.ensureRemoteCheckpointBlob); err != nil {
 				return err
 			}
 			if local == nil {
@@ -118,16 +118,17 @@ func (m *Manager) RecoverCheckpoint(ctx context.Context, mf *protocol.SnapshotMa
 			return err
 		}
 	}
-	if err := m.verifyCheckpointBlobs(ctx, mf, false); err != nil {
-		return err
-	}
-	if local != nil {
-		if m.cfg.RemoteStore == nil {
+	if m.cfg.RemoteStore == nil {
+		if err := forEachCheckpointBlob(ctx, mf, func(_ context.Context, blob checkpointBlob) error {
+			return verifyLocalCheckpointBlob(filepath.Join(m.cfg.L2CASDir, blob.key), blob)
+		}); err != nil {
+			return err
+		}
+		if local != nil {
 			return nil
 		}
-		_, err := m.uploadSnapshotToRemote(ctx, mf)
-		return err
 	}
+
 	return m.publishCheckpointManifest(ctx, mf)
 }
 
@@ -137,11 +138,11 @@ func sameCheckpointManifest(a, b *protocol.SnapshotManifest) bool {
 	return leftErr == nil && rightErr == nil && bytes.Equal(left, right)
 }
 
-func (m *Manager) verifyCheckpointBlobs(ctx context.Context, mf *protocol.SnapshotManifest, remote bool) error {
+func forEachCheckpointBlob(ctx context.Context, mf *protocol.SnapshotManifest, visit func(context.Context, checkpointBlob) error) error {
 	blobs := checkpointArtifacts(mf)
 	for _, chunk := range mf.Chunks {
 		if !chunk.ZeroChunk {
-			blobs = append(blobs, checkpointBlob{key: storage.ChunkKey(chunk.Blake3Hash), hash: chunk.Blake3Hash, size: int64(chunk.Length), contentAddressed: true})
+			blobs = append(blobs, checkpointBlob{key: storage.ChunkKey(chunk.Blake3Hash), hash: chunk.Blake3Hash, size: int64(chunk.Length), reused: chunk.ReusedFromParent})
 		}
 	}
 	checks, ctx := errgroup.WithContext(ctx)
@@ -156,35 +157,46 @@ func (m *Manager) verifyCheckpointBlobs(ctx context.Context, mf *protocol.Snapsh
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if blob.hash == "" {
-				return fmt.Errorf("checkpoint does not describe %s", blob.key)
-			}
-			if remote {
-				return m.verifyRemoteCheckpointBlob(ctx, blob)
-			}
-			return verifyLocalCheckpointBlob(filepath.Join(m.cfg.L2CASDir, blob.key), blob)
+			return visit(ctx, blob)
 		})
 	}
 	return checks.Wait()
 }
 
-func (m *Manager) verifyRemoteCheckpointBlob(ctx context.Context, blob checkpointBlob) error {
-	if blob.contentAddressed {
-		exists, err := m.cfg.RemoteStore.HasBlob(ctx, blob.key)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			return fmt.Errorf("checkpoint blob %s is missing from remote storage", blob.key)
+// A content-addressed key can survive a truncated write or a storage fault.
+// Repair only from an independently verified local copy of the same bytes.
+func (m *Manager) ensureRemoteCheckpointBlob(ctx context.Context, blob checkpointBlob) error {
+	source, err := storage.OpenBlob(ctx, m.cfg.RemoteStore, blob.key)
+	if err == nil {
+		stop := context.AfterFunc(ctx, func() { _ = source.Close() })
+		err = storage.CopyVerifiedBlob(io.Discard, source, blob.key, blob.hash, blob.size)
+		stop()
+		_ = source.Close()
+	}
+	if errors.Is(err, storage.ErrObjectNotFound) || errors.Is(err, storage.ErrBlobIntegrity) {
+		if repairErr := m.uploadCheckpointBlob(ctx, blob); repairErr != nil {
+			return errors.Join(err, repairErr)
 		}
 		return nil
 	}
-	source, err := storage.OpenBlob(ctx, m.cfg.RemoteStore, blob.key)
+	return err
+}
+
+func (m *Manager) uploadCheckpointBlob(ctx context.Context, blob checkpointBlob) error {
+	local, err := os.Open(filepath.Join(m.cfg.L2CASDir, blob.key))
 	if err != nil {
 		return err
 	}
-	defer source.Close()
-	return storage.CopyVerifiedBlob(io.Discard, source, blob.key, blob.hash, blob.size)
+	defer local.Close()
+	if err := storage.CopyVerifiedBlob(io.Discard, local, blob.key, blob.hash, blob.size); err != nil {
+		return err
+	}
+	// CAS writers replace files atomically. This descriptor still points at
+	// the verified contents if another snapshot replaces the same key.
+	if blob.size == 0 {
+		return m.cfg.RemoteStore.PutBlob(ctx, blob.key, bytes.NewReader(nil), 0)
+	}
+	return m.cfg.RemoteStore.PutBlob(ctx, blob.key, io.NewSectionReader(local, 0, blob.size), blob.size)
 }
 
 func verifyLocalCheckpointBlob(path string, blob checkpointBlob) error {

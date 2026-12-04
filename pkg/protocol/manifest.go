@@ -143,6 +143,15 @@ func (m *SnapshotManifest) ValidatePageMap() error {
 		if !ValidChunkHash(ch.Blake3Hash) {
 			return fmt.Errorf("invalid digest for chunk %d", i)
 		}
+		if ch.Length < size {
+			// Only the last page may be short. Its digest cannot also name
+			// any of the preceding full-size objects.
+			for _, full := range m.Chunks[:i] {
+				if full.Blake3Hash == ch.Blake3Hash {
+					return fmt.Errorf("conflicting lengths for page object at chunk %d", i)
+				}
+			}
+		}
 		if ch.ReusedFromParent {
 			reused++
 		} else {

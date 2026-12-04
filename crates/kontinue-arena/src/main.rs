@@ -12,7 +12,12 @@ fn main() {
     }
 
     match args[0].as_str() {
-        "chunk-diff" => run_chunk_diff(&args[1..]),
+        "chunk-diff" => {
+            if let Err(e) = run_chunk_diff(&args[1..]) {
+                eprintln!("chunk-diff failed: {}", e);
+                std::process::exit(1);
+            }
+        }
         "materialize" => run_materialize(&args[1..]),
         other => {
             eprintln!("unknown subcommand: {}", other);
@@ -22,17 +27,13 @@ fn main() {
 }
 
 fn get_opt(args: &[String], flag: &str) -> String {
-    let mut i = 0;
-    while i + 1 < args.len() {
-        if args[i] == flag {
-            return args[i + 1].clone();
-        }
-        i += 1;
-    }
-    String::new()
+    args.chunks_exact(2)
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].clone())
+        .unwrap_or_default()
 }
 
-fn run_chunk_diff(args: &[String]) {
+fn run_chunk_diff(args: &[String]) -> Result<(), String> {
     let snapshot_id = get_opt(args, "--snapshot-id");
     let kind = get_opt(args, "--kind");
     let template_id = get_opt(args, "--template-id");
@@ -42,25 +43,25 @@ fn run_chunk_diff(args: &[String]) {
     let bootstrap_token = get_opt(args, "--bootstrap-token");
     let input_dir = PathBuf::from(get_opt(args, "--input-dir"));
     let cas_dir = PathBuf::from(get_opt(args, "--cas-dir"));
+    let parent_snapshot_id = get_opt(args, "--parent-snapshot-id");
     let parent_manifest_path = get_opt(args, "--parent-manifest");
     let output_manifest_path = PathBuf::from(get_opt(args, "--output-manifest"));
     let fp_json = get_opt(args, "--fingerprint-json");
 
     let parent: Option<SnapshotManifest> = if !parent_manifest_path.is_empty() {
-        fs::read(&parent_manifest_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+        let bytes = fs::read(&parent_manifest_path).map_err(|e| format!("read parent manifest: {}", e))?;
+        Some(serde_json::from_slice(&bytes).map_err(|_| "invalid parent manifest")?)
     } else {
         None
     };
 
     let fingerprint: CompatibilityFingerprint = if !fp_json.is_empty() {
-        serde_json::from_str(&fp_json).unwrap_or_default()
+        serde_json::from_str(&fp_json).map_err(|_| "invalid capture fingerprint")?
     } else {
         CompatibilityFingerprint::default()
     };
 
-    match chunk_and_diff_snapshot(ChunkDiffInput {
+    let manifest = chunk_and_diff_snapshot(ChunkDiffInput {
         snapshot_id: &snapshot_id,
         kind: if kind.is_empty() { "GoldenTemplate" } else { &kind },
         template_id: &template_id,
@@ -70,30 +71,15 @@ fn run_chunk_diff(args: &[String]) {
         bootstrap_token: &bootstrap_token,
         raw_ckpt_dir: &input_dir,
         cas_root: &cas_dir,
+        parent_snapshot_id: &parent_snapshot_id,
         parent_manifest: parent.as_ref(),
         fingerprint,
-    }) {
-        Ok(manifest) => {
-            let raw = match serde_json::to_vec_pretty(&manifest) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("encode manifest error: {}", e);
-                    std::process::exit(1);
-                }
-            };
-            if let Some(p) = output_manifest_path.parent() {
-                let _ = fs::create_dir_all(p);
-            }
-            if let Err(e) = fs::write(&output_manifest_path, raw) {
-                eprintln!("write manifest error: {}", e);
-                std::process::exit(1);
-            }
-        }
-        Err(e) => {
-            eprintln!("chunk-diff failed: {}", e);
-            std::process::exit(1);
-        }
+    })?;
+    let raw = serde_json::to_vec_pretty(&manifest).map_err(|e| format!("encode manifest: {}", e))?;
+    if let Some(p) = output_manifest_path.parent() {
+        fs::create_dir_all(p).map_err(|e| format!("create manifest directory: {}", e))?;
     }
+    fs::write(output_manifest_path, raw).map_err(|e| format!("write manifest: {}", e))
 }
 
 fn run_materialize(args: &[String]) {
@@ -118,5 +104,24 @@ fn run_materialize(args: &[String]) {
     if let Err(e) = materialize_local_view(&manifest, &cas_dir, &output_dir) {
         eprintln!("materialize failed: {}", e);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supplied_capture_metadata_must_decode() {
+        let fingerprint = vec!["--fingerprint-json".into(), "invalid".into()];
+        assert_eq!(run_chunk_diff(&fingerprint).unwrap_err(), "invalid capture fingerprint");
+        let dir = std::env::temp_dir().join(format!("kt-parent-{}", kt_protocol::now_unix_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let parent = dir.join("parent.json");
+        let args = vec!["--parent-manifest".into(), parent.to_string_lossy().into_owned()];
+        assert!(run_chunk_diff(&args).unwrap_err().starts_with("read parent manifest"));
+        fs::write(parent, b"invalid").unwrap();
+        assert_eq!(run_chunk_diff(&args).unwrap_err(), "invalid parent manifest");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

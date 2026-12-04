@@ -52,6 +52,7 @@ pub struct ChunkDiffInput<'a> {
     pub bootstrap_token: &'a str,
     pub raw_ckpt_dir: &'a Path,
     pub cas_root: &'a Path,
+    pub parent_snapshot_id: &'a str,
     pub parent_manifest: Option<&'a SnapshotManifest>,
     pub fingerprint: CompatibilityFingerprint,
 }
@@ -59,6 +60,9 @@ pub struct ChunkDiffInput<'a> {
 /// Streams `pages.img` in fixed 2MiB buffers, skips zero blocks, deduplicates unchanged blocks
 /// against `parent_manifest` via BLAKE3, writes only dirty chunks into `cas_root`, and returns `SnapshotManifest`.
 pub fn chunk_and_diff_snapshot(input: ChunkDiffInput<'_>) -> Result<SnapshotManifest, String> {
+    if input.parent_manifest.is_some_and(|p| p.snapshot_id != input.parent_snapshot_id) {
+        return Err("parent manifest does not match the requested parent snapshot".into());
+    }
     let parent_hashes: HashSet<&str> = input
         .parent_manifest
         .map(|pm| {
@@ -126,7 +130,7 @@ pub fn chunk_and_diff_snapshot(input: ChunkDiffInput<'_>) -> Result<SnapshotMani
                 let hash = blake3::hash(slice).to_hex().to_string();
                 let reused = parent_hashes.contains(hash.as_str());
                 let chunk_dest = input.cas_root.join(chunk_cas_rel_path(&hash));
-                if !reused || !chunk_dest.exists() {
+                if !reused || !matches_local_chunk(&chunk_dest, slice) {
                     atomic_write(&chunk_dest, slice)?;
                 }
                 if reused {
@@ -159,10 +163,7 @@ pub fn chunk_and_diff_snapshot(input: ChunkDiffInput<'_>) -> Result<SnapshotMani
         kind: input.kind.to_string(),
         template_id: input.template_id.to_string(),
         base_image: input.base_image.to_string(),
-        parent_snapshot_id: input
-            .parent_manifest
-            .map(|p| p.snapshot_id.clone())
-            .unwrap_or_default(),
+        parent_snapshot_id: input.parent_snapshot_id.into(),
         created_at: format_rfc3339_utc(SystemTime::now()),
         include_memory,
         chunk_size: DEFAULT_CHUNK_SIZE as i32,
@@ -238,6 +239,19 @@ pub fn materialize_local_view(
     Ok(())
 }
 
+// Compare incrementally against the page already in hand. A stale or
+// truncated cache entry is replaced by the current capture's bytes.
+fn matches_local_chunk(path: &Path, expected: &[u8]) -> bool {
+    let Ok(mut file) = File::open(path) else { return false };
+    let mut buf = [0u8; 32 * 1024];
+    for part in expected.chunks(buf.len()) {
+        if file.read_exact(&mut buf[..part.len()]).is_err() || &buf[..part.len()] != part {
+            return false;
+        }
+    }
+    matches!(file.read(&mut buf[..1]), Ok(0))
+}
+
 fn read_full_chunk<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
@@ -307,6 +321,7 @@ mod tests {
             bootstrap_token: "boot",
             raw_ckpt_dir: &tpl_raw,
             cas_root: &cas,
+            parent_snapshot_id: "",
             parent_manifest: None,
             fingerprint: CompatibilityFingerprint::default(),
         })
@@ -333,6 +348,7 @@ mod tests {
             bootstrap_token: "boot",
             raw_ckpt_dir: &sess_raw,
             cas_root: &cas,
+            parent_snapshot_id: &tpl_manifest.snapshot_id,
             parent_manifest: Some(&tpl_manifest),
             fingerprint: CompatibilityFingerprint::default(),
         })

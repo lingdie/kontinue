@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise daemon loss on a dedicated two-worker Kind cluster with Kontinue installed."""
 import argparse
+from collections import Counter
 import base64
 import hashlib
 import json
@@ -16,7 +17,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cluster", required=True, help="dedicated recovery test Kind cluster")
 parser.add_argument("--kubeconfig", required=True)
 parser.add_argument("--base-image", required=True, help="preloaded image with Python and ktd")
-parser.add_argument("--case", choices=["all", "live", "views", "missing", "arenafs", "large", "core", "cordon", "paging", "pager-loss", "pager-offline", "pager-placement", "pager-cancel", "fingerprint", "incomplete-capture"], default="all")
+parser.add_argument("--case", choices=["all", "live", "views", "missing", "arenafs", "large", "core", "cordon", "paging", "pager-loss", "pager-offline", "pager-placement", "pager-cancel", "fingerprint", "incomplete-capture", "reused-page-repair"], default="all")
 args = parser.parse_args()
 
 
@@ -85,10 +86,12 @@ def execute(sb, code, background=False):
     return result.get("stdout", "").strip()
 
 
-def start_marker(sb, memory_mib=8):
+def start_marker(sb, memory_mib=8, pattern=None):
     # Recompute the digest for each request so the destination must fault in the entire buffer.
+    size = memory_mib * 1024 * 1024
+    memory = f"os.urandom({size})" if pattern is None else f"{pattern.encode()!r}*{size // len(pattern)}"
     execute(sb, f"""import hashlib,os,socket
-pages=os.urandom({memory_mib}*1024*1024)
+pages={memory}
 sock=socket.socket()
 sock.bind(('127.0.0.1',23465))
 sock.listen()
@@ -242,8 +245,13 @@ def checkpoint_trace(node, pod, snapshot):
     kubelet = one([r for r in api_rows if r.get("attributes", {}).get("k8s.pod") == pod
                    and datetime.fromisoformat(r["startTime"]) <= datetime.fromisoformat(execute["startTime"])
                    and datetime.fromisoformat(r["endTime"]) >= datetime.fromisoformat(execute["endTime"])], "kubelet.checkpoint_api")
-    assert pod in shim["attributes"]["cri.location"]
-    assert node_exec(node, "test", "-f", shim["attributes"]["cri.location"]) == ""
+    archive = shim["attributes"]["cri.location"]
+    assert pod in archive
+    entries = node_exec(node, "tar", "-tf", archive).splitlines()
+    assert entries == ["kontinue-descriptor.json", "kontinue-manifest.json"], entries
+    for entry in entries:
+        assert node_exec(node, "sh", "-ec", 'tar -xOf "$1" "$2" | jq -er .snapshotId',
+                         "sh", archive, entry) == snapshot
     print("checkpoint " + json.dumps({"snapshot": snapshot, "pod": pod, "apiTrace": kubelet["traceId"],
           "nodeTrace": execute["traceId"], "ms": {r["name"]: r["durationMs"]
           for r in (kubelet, shim, execute, driver, ingest, upload)}}), flush=True)
@@ -676,6 +684,65 @@ def incomplete_capture():
         eventually(lambda: http("/v1/sandboxes/" + sb_id, "DELETE", expect=[204, 404]))
 
 
+def reused_page_repair():
+    sb = create()
+    sb_id = sb["sandboxId"]
+    origin, _ = owner(sb)
+    destination, = nodes - {control, origin}
+    assert kubectl("get", "node", origin, "-o", "jsonpath={.spec.unschedulable}") != "true"
+    minio = kubectl("-n", "kontinue-system", "get", "svc", "kontinue-minio", "-o", "jsonpath={.spec.clusterIP}")
+    bucket = f"http://{minio}:9000/kontinue"
+    def manifest(snap):
+        assert re.fullmatch(r"snap-susp-[a-f0-9]+", snap)
+        return json.loads(node_exec(origin, "curl", "-fsS", f"{bucket}/snapshots/{snap}/kontinue-manifest.json"))
+    try:
+        pattern = secrets.token_hex(32)
+        marker = start_marker(sb, 32, pattern)
+        parent = api(sb, "/suspend", "POST")["snapshotId"]
+        counts = Counter(ch["blake3Hash"] for ch in manifest(parent)["chunks"] if ch.get("blake3Hash"))
+        for digest, count in counts.most_common():
+            if count < 2:
+                raise RuntimeError("could not identify the guest marker in split pages")
+            assert re.fullmatch(r"[a-f0-9]{64}", digest)
+            key = f"cas/chunks/{digest[:4]}/{digest}.bin"
+            uri = f"{bucket}/{key}"
+            prefix = node_exec(origin, "sh", "-ec", 'curl -fsS --range 0-159 "$1" | base64 -w0', "sh", uri)
+            if pattern.encode() in base64.b64decode(prefix):
+                break
+        else:
+            raise RuntimeError("no reusable marker chunk")
+        local = "/var/lib/kontinue-arena/cas/" + key
+        resumed = api(sb, "/resume", "POST")
+        assert resumed["currentNodeId"] == origin and read_marker(sb) == marker
+        backup = local + ".drill-" + secrets.token_hex(8)
+        node_exec(origin, "cp", local, backup)
+        try:
+            node_exec(origin, "sh", "-ec",
+                      'test "$(stat -c %s "$1")" = 2097152; dd if=/dev/zero of="$1" bs=2M count=1 status=none; '
+                      'curl -fsS -T "$1" "$2" >/dev/null', "sh", local, uri)
+            child = api(sb, "/suspend", "POST")["snapshotId"]
+            mf = manifest(child)
+            assert mf["parentSnapshotId"] == parent
+            assert any(ch.get("blake3Hash") == digest and ch.get("reusedFromParent") for ch in mf["chunks"])
+            node_exec(origin, "sh", "-ec", 'cmp "$1" "$2"; curl -fsS "$3" | cmp "$2" -', "sh", local, backup, uri)
+        except BaseException:
+            node_exec(origin, "sh", "-ec", 'cp "$2" "$1" && curl -fsS -T "$2" "$3" >/dev/null',
+                      "sh", local, backup, uri)
+            raise
+        finally:
+            node_exec(origin, "rm", backup)
+        kubectl("cordon", origin)
+        try:
+            assert api(sb, "/resume", "POST")["currentNodeId"] == destination
+            assert read_marker(sb) == marker
+        finally:
+            kubectl("uncordon", origin)
+        print(f"{child} repaired identical-length corruption in a reused 2 MiB page on the source and "
+              "in MinIO; the peer restored the original PID and 32 MiB checksum", flush=True)
+    finally:
+        eventually(lambda: http("/v1/sandboxes/" + sb_id, "DELETE", expect=[204, 404]))
+
+
 def fingerprint():
     workers = nodes - {control}
     for node in workers:
@@ -877,7 +944,7 @@ cases = {"live": live, "views": views, "missing": missing, "arenafs": lambda: cr
          "large": lambda: cross_node(1024, False), "core": lambda: cross_node(8, False, damage_core=True),
          "cordon": cordon, "paging": paging, "pager-loss": lambda: paging(True), "pager-offline": pager_offline,
          "pager-placement": pager_placement, "pager-cancel": pager_cancel, "fingerprint": fingerprint,
-         "incomplete-capture": incomplete_capture}
+         "incomplete-capture": incomplete_capture, "reused-page-repair": reused_page_repair}
 for name, test_case in cases.items():
     if args.case in ("all", name):
         print(f"Testing {name}", flush=True)

@@ -72,10 +72,10 @@ func (m *Manager) storeRegistration(id string, record pageRegistration, initial 
 	if err != nil {
 		return err
 	}
-	return syncRegistrationDir(dir)
+	return syncDirectory(dir)
 }
 
-func syncRegistrationDir(path string) error {
+func syncDirectory(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -343,5 +343,5 @@ func (m *Manager) releaseServedPages(id string, reg pageRegistration) error {
 	if err := os.Remove(regPath); err != nil {
 		return err
 	}
-	return syncRegistrationDir(filepath.Dir(regPath))
+	return syncDirectory(filepath.Dir(regPath))
 }
