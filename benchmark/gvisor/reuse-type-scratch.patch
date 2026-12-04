@@ -1,0 +1,73 @@
+--- a/pkg/state/graph_typeinfo_unsafe.go
++++ b/pkg/state/graph_typeinfo_unsafe.go
+@@ -86,11 +86,12 @@
+ }
+ 
+ var (
+-	typeInfosMu   sync.RWMutex
+-	typeInfos     map[unsafe.Pointer]*typeInfo // +checklocks:typeInfosMu
+-	typeInfoCount int32                        // +checklocks:typeInfosMu
+-	typeInfoSlab  []typeInfo                   // +checklocks:typeInfosMu
+-	slotsSlab     []atomic.Pointer[slotEntry]  // +checklocks:typeInfosMu
++	typeInfosMu    sync.RWMutex
++	typeInfos      map[unsafe.Pointer]*typeInfo // +checklocks:typeInfosMu
++	pendingScratch []*typeInfo                  // +checklocks:typeInfosMu
++	typeInfoCount  int32                        // +checklocks:typeInfosMu
++	typeInfoSlab   []typeInfo                   // +checklocks:typeInfosMu
++	slotsSlab      []atomic.Pointer[slotEntry]  // +checklocks:typeInfosMu
+ )
+ 
+ // typeInfoSlabSize is the number of typeInfos per allocation.
+@@ -162,11 +163,11 @@
+ func buildTypeInfo(t reflect.Type) *typeInfo {
+ 	typeInfosMu.Lock()
+ 	defer typeInfosMu.Unlock()
+-	// Stack-allocate space for the common case (a type and its immediate
+-	// element/key types); deeply nested types or structs with many plain
+-	// composite fields may spill to the heap.
+-	var pending [8]*typeInfo
+-	b := typeInfoBuilder{pending: pending[:0]}
++	// Recursive discovery makes a per-call backing array escape. Reuse a
++	// bounded work list under the existing lock. Detach it until publication
++	// succeeds so a failed build cannot expose partially initialized types.
++	b := typeInfoBuilder{pending: pendingScratch}
++	pendingScratch = nil
+ 	ti := b.get(t)
+ 	if len(b.pending) > 1 {
+ 		for {
+@@ -187,6 +188,10 @@
+ 	}
+ 	for _, p := range b.pending {
+ 		typeInfos[p.rtype] = p
++	}
++	if cap(b.pending) <= typeInfoSlabSize {
++		clear(b.pending)
++		pendingScratch = b.pending[:0]
+ 	}
+ 	return ti
+ }
+--- a/pkg/state/graph_typeinfo_test.go
++++ b/pkg/state/graph_typeinfo_test.go
+@@ -766,3 +766,22 @@
+ 		t.Fatal("late registration did not invalidate compiled cache")
+ 	}
+ }
++
++func TestBuildScratch(t *testing.T) {
++	type nested struct{ N uint64 }
++	typ := reflect.TypeFor[map[uint64][]*nested]()
++	first := typeInfoOf(typ)
++	if first != typeInfoOf(typ) || first.elem.elem.elem.typ != reflect.TypeFor[nested]() {
++		t.Fatal("lost nested type metadata")
++	}
++	typeInfosMu.Lock()
++	defer typeInfosMu.Unlock()
++	if len(pendingScratch) != 0 || cap(pendingScratch) > typeInfoSlabSize {
++		t.Fatal("unbounded type scratch")
++	}
++	for _, ti := range pendingScratch[:cap(pendingScratch)] {
++		if ti != nil {
++			t.Fatal("scratch retained a type")
++		}
++	}
++}

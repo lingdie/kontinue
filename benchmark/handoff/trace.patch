@@ -1,0 +1,234 @@
+--- a/internal/apiserver/server.go
++++ b/internal/apiserver/server.go
+@@ -818,7 +818,9 @@
+ 	// The primary key arbitrates simultaneous creates. A retry can arrive
+ 	// after its template has changed or disappeared, so replay the existing
+ 	// intent even if resolving the new request's inputs failed.
++	_, intentSpan := telemetry.StartSpan(ctx, "kontinue-apiserver", "handoff.intent")
+ 	sbx, snapshot, err := s.createSandboxRecord(ctx, req, createKey, requestHash)
++	intentSpan.End()
+ 	if err != nil {
+ 		if ctx.Err() != nil || (errors.Is(err, store.ErrSandboxExists) && createKey == "") {
+ 			return nil, err
+--- a/internal/apiserver/placement.go
++++ b/internal/apiserver/placement.go
+@@ -104,7 +104,9 @@
+ 	if req.Tier == "" {
+ 		req.Tier = protocol.DefaultCarrierTier
+ 	}
++	_, nodesSpan := telemetry.StartSpan(ctx, "kontinue-apiserver", "handoff.nodes")
+ 	nodes, err := p.catalog.ListHealthyNodes(ctx)
++	nodesSpan.End()
+ 	if err != nil {
+ 		retErr = err
+ 		return nil, err
+@@ -208,7 +210,9 @@
+ 	// Cordon applies to new work. A lifecycle with an assignment or an already
+ 	// submitted cold Pod must finish on its original node, including on replay.
+ 	if req.LifecycleID != "" {
++		_, lookupSpan := telemetry.StartSpan(ctx, "kontinue-apiserver", "handoff.lookup")
+ 		previous, err := p.catalog.LookupReservation(ctx, req.LifecycleID)
++		lookupSpan.End()
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -217,7 +221,9 @@
+ 		}
+ 	}
+ 	if req.LifecycleID != "" && p.coldAllocator != nil {
++		_, coldSpan := telemetry.StartSpan(ctx, "kontinue-apiserver", "handoff.cold")
+ 		pending, err := p.coldAllocator.PendingColdNode(ctx, req.Tier, req.LifecycleID)
++		coldSpan.End()
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -266,7 +272,9 @@
+ 		for _, cand := range group {
+ 			req.unlock()
+ 			if p.coldAllocator != nil {
++				_, previewSpan := telemetry.StartSpan(ctx, "kontinue-apiserver", "handoff.preview")
+ 				available, err := p.previewNode(ctx, cand.hb.NodeID)
++				previewSpan.End()
+ 				if err != nil {
+ 					return nil, err
+ 				}
+--- a/internal/apiserver/activation_pull.go
++++ b/internal/apiserver/activation_pull.go
+@@ -120,7 +120,9 @@
+ 		req.unlock()
+ 		ready := candidates[:0]
+ 		for _, node := range candidates {
++			_, idleSpan := telemetry.StartSpan(ctx, "kontinue-apiserver", "handoff.idle")
+ 			count, err := p.catalog.CountIdleSlots(ctx, node.NodeID, req.Tier)
++			idleSpan.End()
+ 			if err != nil {
+ 				return nil, nil, err
+ 			}
+@@ -138,7 +140,9 @@
+ 		}
+ 		// A node may have been cordoned while its offer was pending.
+ 		if p.coldAllocator != nil {
++			_, eligibilitySpan := telemetry.StartSpan(ctx, "kontinue-apiserver", "handoff.eligibility")
+ 			available, err := p.coldAllocator.NodeAvailable(ctx, selected.node.NodeID)
++			eligibilitySpan.End()
+ 			if err != nil {
+ 				selected.cancel()
+ 				return nil, nil, err
+@@ -149,7 +153,10 @@
+ 				continue
+ 			}
+ 		}
+-		if err := req.fence(ctx); err != nil {
++		_, fence := telemetry.StartSpan(ctx, "kontinue-apiserver", "handoff.fence")
++		err = req.fence(ctx)
++		fence.End()
++		if err != nil {
+ 			selected.cancel()
+ 			return nil, nil, err
+ 		}
+@@ -157,7 +164,9 @@
+ 		if selected.pull != nil && selected.pull.PreferredSlotID != "" {
+ 			res, err = p.catalog.ReservePreferredIdleSlot(ctx, selected.node.NodeID, req.Tier, req.LifecycleID, selected.pull.PreferredSlotID)
+ 		} else {
++			_, reserveSpan := telemetry.StartSpan(ctx, "kontinue-apiserver", "handoff.reserve")
+ 			res, err = p.catalog.ReserveIdleSlot(ctx, selected.node.NodeID, req.Tier, req.LifecycleID, false)
++			reserveSpan.End()
+ 		}
+ 		if err == nil && res.Slot.NodeID == selected.node.NodeID {
+ 			return res, selected, nil
+--- a/internal/apiserver/activation.go
++++ b/internal/apiserver/activation.go
+@@ -230,12 +230,18 @@
+ 			if dec.ColdFallback {
+ 				sb.PoolAllocation = "COLD_FALLBACK"
+ 			}
+-			if err = s.cfg.Meta.SaveSandbox(ctx, sb); err != nil {
++			_, saved := telemetry.StartSpan(ctx, "kontinue-apiserver", "handoff.save")
++			err = s.cfg.Meta.SaveSandbox(ctx, sb)
++			saved.End()
++			if err != nil {
+ 				return nil, err
+ 			}
+ 		}
+ 	}
+-	if err := s.cfg.Catalog.FinishReservation(ctx, sb.LifecycleID, false); err != nil {
++	_, finish := telemetry.StartSpan(ctx, "kontinue-apiserver", "handoff.finish")
++	finishErr := s.cfg.Catalog.FinishReservation(ctx, sb.LifecycleID, false)
++	finish.End()
++	if err := finishErr; err != nil {
+ 		return nil, err
+ 	}
+ 	p := sb.PendingPlacement
+@@ -254,7 +260,9 @@
+ 	}
+ 	// Release the session before the RPC. Retries use the same durable
+ 	// assignment and the worker serializes activation and release on the slot.
++	_, unlock := telemetry.StartSpan(ctx, "kontinue-apiserver", "handoff.unlock")
+ 	lock.close()
++	unlock.End()
+ 	bindActivationOwner(req, sb.TenantID, p.RequireEgressPolicy)
+ 	var result *protocol.ActivateSlotResponse
+ 	var hydrateErr error
+--- a/pkg/protocol/activation_pull.go
++++ b/pkg/protocol/activation_pull.go
+@@ -4,6 +4,8 @@
+ 	"context"
+ 	"fmt"
+ 	"io"
++
++	"go.opentelemetry.io/otel"
+ 
+ 	"google.golang.org/grpc"
+ 	"google.golang.org/grpc/codes"
+@@ -69,7 +71,10 @@
+ }
+ 
+ func (p *ActivationPull) Activate(req *ActivateSlotRequest) (*ActivateSlotResponse, error) {
+-	if err := p.stream.SendMsg(req); err != nil {
++	_, sent := otel.Tracer("kontinue-apiserver").Start(p.stream.Context(), "handoff.send")
++	sendErr := p.stream.SendMsg(req)
++	sent.End()
++	if err := sendErr; err != nil {
+ 		return nil, err
+ 	}
+ 	if err := p.stream.CloseSend(); err != nil {
+--- a/internal/node/hydrator/activation_pull.go
++++ b/internal/node/hydrator/activation_pull.go
+@@ -40,7 +40,12 @@
+ 	}
+ 	var req protocol.ActivateSlotRequest
+ 	received := make(chan error, 1)
+-	go func() { received <- stream.RecvMsg(&req) }()
++	go func() {
++		_, recv := telemetry.StartSpan(ctx, "kontinued", "handoff.receive")
++		err := stream.RecvMsg(&req)
++		recv.End()
++		received <- err
++	}()
+ 	timer := time.NewTimer(10 * time.Second)
+ 	defer timer.Stop()
+ 	select {
+--- a/internal/store/postgres.go
++++ b/internal/store/postgres.go
+@@ -5,7 +5,9 @@
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"go.opentelemetry.io/otel/trace"
+ 	"hash/fnv"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/jackc/pgx/v5"
+@@ -195,7 +197,12 @@
+ }
+ 
+ func NewPostgresMetadataStore(ctx context.Context, connString string) (*PostgresMetadataStore, error) {
+-	pool, err := pgxpool.New(ctx, connString)
++	config, err := pgxpool.ParseConfig(connString)
++	if err != nil {
++		return nil, err
++	}
++	config.ConnConfig.Tracer = handoffTracer{}
++	pool, err := pgxpool.NewWithConfig(ctx, config)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("connect postgres: %w", err)
+ 	}
+@@ -1044,3 +1051,37 @@
+ 	}
+ 	return err
+ }
++
++// Test-only timings. Never record SQL text, arguments, connection strings or errors.
++type handoffTracer struct{}
++
++func (handoffTracer) TraceAcquireStart(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireStartData) context.Context {
++	ctx, _ = telemetry.StartSpan(ctx, "kontinue-apiserver", "db.acquire")
++	return ctx
++}
++func (handoffTracer) TraceAcquireEnd(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireEndData) {
++	trace.SpanFromContext(ctx).End()
++}
++func (handoffTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
++	kind := "other"
++	q := strings.ToLower(strings.TrimSpace(d.SQL))
++	for _, k := range []string{"begin", "commit", "insert", "update", "select", "rollback"} {
++		if strings.HasPrefix(q, k) {
++			kind = k
++			break
++		}
++	}
++	switch {
++	case strings.Contains(q, "advisory"):
++		kind = "advisory"
++	case strings.Contains(q, "from kt_templates"):
++		kind = "template"
++	case strings.Contains(q, "from kt_snapshots"):
++		kind = "snapshot"
++	}
++	ctx, _ = telemetry.StartSpan(ctx, "kontinue-apiserver", "db."+kind)
++	return ctx
++}
++func (handoffTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
++	trace.SpanFromContext(ctx).End()
++}

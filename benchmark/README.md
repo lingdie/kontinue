@@ -4,6 +4,10 @@ Measure what a tenant waits for when creating, suspending, forking or waking a s
 
 Keep new results locally or download the artifacts from [GitHub Actions](https://github.com/lingdie/kontinue/actions/workflows/benchmark.yml). Git ignores `benchmark/reports/`.
 
+For a breakdown of placement, Carrier reservation, worker dispatch and native restore queueing under concurrency, see the [handoff experiment](handoff/README.md).
+
+The [experimental Sentry build](gvisor/README.md) includes the optional schema and object graph patches with their CPU and latency results. It does not change the deployed runtime.
+
 ## Reproduce a run
 
 Use Python 3.10+ and a running Kontinue deployment. For the local two-worker cluster, run `make kind-up` and export `KONTINUE_TENANT_TOKEN` using the command in the [Kind setup](../README.md#local-kind-cluster). The defaults are `http://127.0.0.1:18081` for the API and `http://127.0.0.1:18080` for the Gateway. Set `KONTINUE_API_URL` and `KONTINUE_GATEWAY_URL` for another installation.

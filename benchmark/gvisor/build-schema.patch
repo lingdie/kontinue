@@ -1,0 +1,165 @@
+--- a/pkg/state/graph_typecache_unsafe.go
++++ b/pkg/state/graph_typecache_unsafe.go
+@@ -492,3 +492,21 @@
+ 	}
+ 	return tt.shapeIndex(ti)
+ }
++
++// RegisteredSchema returns the fingerprint and type count for a native build
++// probe. Call after package initialization, before installing any cached value.
++func RegisteredSchema() (uint64, int) {
++	return schemaFingerprint(), len(globalTypeDatabase)
++}
++
++// InstallBuildSchema seeds the normal cache at main entry. The caller must use
++// only the build-generated constants verified against this exact executable,
++// never snapshot data or other external input. Registration after main entry
++// still invalidates the cache in registerName. If the registry size changed
++// during initialization, retain the ordinary dynamic path.
++func InstallBuildSchema(sum uint64, count int) bool {
++	if sum&1 == 0 || count != len(globalTypeDatabase) {
++		return false
++	}
++	return fingerprint.CompareAndSwap(0, sum)
++}
+--- a/pkg/state/graph_typeinfo_test.go
++++ b/pkg/state/graph_typeinfo_test.go
+@@ -742,3 +742,27 @@
+ 		t.Errorf("loaded.zeroArrPtrPtr = %v, want non-nil", loaded.zeroArrPtrPtr)
+ 	}
+ }
++
++func TestBuildSchemaCache(t *testing.T) {
++	const name = "state.countedBuildSchema"
++	defer func() {
++		delete(globalTypeDatabase, name)
++		fingerprint.Store(0)
++	}()
++	registerName(reflect.TypeFor[countedSchema](), name)
++	sum, count := RegisteredSchema()
++	fingerprint.Store(0)
++	schemaVisits.Store(0)
++	if InstallBuildSchema(0, count) || InstallBuildSchema(sum, count+1) {
++		t.Fatal("accepted missing or wrong-sized build metadata")
++	}
++	if !InstallBuildSchema(sum, count) || schemaFingerprint() != sum || schemaVisits.Load() != 0 {
++		t.Fatal("compiled cache did not avoid traversal")
++	}
++	const extra = "state.extraBuildSchema"
++	defer delete(globalTypeDatabase, extra)
++	registerName(reflect.TypeFor[fpManual](), extra)
++	if schemaFingerprint() == sum || schemaVisits.Load() != 1 {
++		t.Fatal("late registration did not invalidate compiled cache")
++	}
++}
+--- a/runsc/cmd/sentry/BUILD
++++ b/runsc/cmd/sentry/BUILD
+@@ -159,3 +159,53 @@
+         ":gvisor_sentry_plugin_stack",
+     ],
+ )
++
++# Native-only experiment. Both actions run target binaries, so the execution
++# platform must be able to run the target. Only publish the verified output.
++_SCHEMA_DEPS = [
++    "//pkg/state",
++    "//runsc/cgoextras",
++    "//runsc/cli/sentrycli",
++    "//runsc/gvisorbinaries",
++]
++
++go_binary(
++    name = "schema_probe",
++    srcs = ["precomputed/main.go"],
++    noasan = True,
++    pure = True,
++    tags = ["manual"],
++    x_defs = {"gvisor.dev/gvisor/runsc/version.version": "{STABLE_VERSION}"},
++    deps = _SCHEMA_DEPS,
++)
++
++genrule(
++    name = "generate_schema",
++    srcs = [":schema_probe"],
++    outs = ["compiled_schema.go"],
++    cmd = "$(location :schema_probe) --emit-build-schema > $@",
++    tags = ["manual"],
++)
++
++go_binary(
++    name = "schema_candidate",
++    srcs = [
++        "precomputed/main.go",
++        ":generate_schema",
++    ],
++    noasan = True,
++    pure = True,
++    tags = ["manual"],
++    x_defs = {"gvisor.dev/gvisor/runsc/version.version": "{STABLE_VERSION}"},
++    deps = _SCHEMA_DEPS,
++)
++
++genrule(
++    name = "verified_sentry",
++    srcs = [":schema_candidate"],
++    outs = ["gvisor_sentry_precomputed"],
++    cmd = "$(location :schema_candidate) --verify-build-schema && cp $(location :schema_candidate) $@",
++    executable = True,
++    tags = ["manual"],
++    visibility = ["//visibility:public"],
++)
+--- /dev/null
++++ b/runsc/cmd/sentry/precomputed/main.go
+@@ -0,0 +1,52 @@
++// Copyright 2026 The gVisor Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// Package main builds the native Sentry with a verified schema cache.
++package main
++
++import (
++	"fmt"
++	"os"
++
++	"gvisor.dev/gvisor/pkg/state"
++	_ "gvisor.dev/gvisor/runsc/cgoextras"
++	"gvisor.dev/gvisor/runsc/cli/sentrycli"
++	"gvisor.dev/gvisor/runsc/gvisorbinaries"
++)
++
++// The probe has zero values. A generated init sets these in the final link.
++var builtSum uint64
++var builtCount int
++
++func main() {
++	if len(os.Args) == 2 {
++		switch os.Args[1] {
++		case "--emit-build-schema":
++			sum, count := state.RegisteredSchema()
++			fmt.Printf("package main\nfunc init() { builtSum = %#x; builtCount = %d }\n", sum, count)
++			return
++		case "--verify-build-schema":
++			// Do not seed the cache on this path. Recompute with the final
++			// executable's actual type registry, including all package inits.
++			sum, count := state.RegisteredSchema()
++			if builtSum == 0 || sum != builtSum || count != builtCount {
++				fmt.Fprintln(os.Stderr, "compiled schema does not match this Sentry")
++				os.Exit(1)
++			}
++			return
++		}
++	}
++	state.InstallBuildSchema(builtSum, builtCount)
++	sentrycli.Main(&gvisorbinaries.GvisorSentry)
++}

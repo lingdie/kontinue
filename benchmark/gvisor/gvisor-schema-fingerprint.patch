@@ -1,0 +1,98 @@
+--- a/pkg/state/graph_typecache_unsafe.go
++++ b/pkg/state/graph_typecache_unsafe.go
+@@ -18,6 +18,7 @@
+ 	"fmt"
+ 	"reflect"
+ 	"slices"
++	"sync"
+ 	"sync/atomic"
+ 	"unsafe"
+ )
+@@ -132,6 +133,7 @@
+ 
+ // fingerprint is the cached schemaFingerprint, or zero.
+ var fingerprint atomic.Uint64
++var fingerprintMu sync.Mutex
+ 
+ // Inline 64-bit FNV-1a constants. Inline helpers hash length-prefixed strings
+ // and uint64s directly in registers without hash.Hash64 interface dispatch,
+@@ -160,6 +162,13 @@
+ 	if f := fingerprint.Load(); f != 0 {
+ 		return f
+ 	}
++	// Independent restore streams can miss the cache concurrently. Only
++	// serialize the cold path, and allow registration to invalidate the cache.
++	fingerprintMu.Lock()
++	defer fingerprintMu.Unlock()
++	if f := fingerprint.Load(); f != 0 {
++		return f
++	}
+ 	var (
+ 		f    uint64
+ 		seen [16]reflect.Type
+--- a/pkg/state/graph_typeinfo_test.go
++++ b/pkg/state/graph_typeinfo_test.go
+@@ -19,9 +19,11 @@
+ 	"context"
+ 	"fmt"
+ 	"reflect"
++	"runtime"
+ 	"strings"
+ 	"structs"
+ 	"sync"
++	"sync/atomic"
+ 	"testing"
+ 	"time"
+ 	"unsafe"
+@@ -468,6 +470,51 @@
+ 	}
+ }
+ 
++// Embed the existing test implementation so this type also implements StructType.
++type countedSchema struct{ fpManual }
++
++var schemaVisits atomic.Int32
++
++func (*countedSchema) StateFields() []string {
++	schemaVisits.Add(1)
++	runtime.Gosched()
++	return []string{"fpManual"}
++}
++
++func TestConcurrentSchemaFingerprint(t *testing.T) {
++	const name = "state.countedSchema"
++	globalTypeDatabase[name] = reflect.TypeFor[countedSchema]()
++	defer func() {
++		delete(globalTypeDatabase, name)
++		fingerprint.Store(0)
++	}()
++	schemaVisits.Store(0)
++	fingerprint.Store(0)
++	const readers = 16
++	start := make(chan struct{})
++	results := make(chan uint64, readers)
++	for range readers {
++		go func() {
++			<-start
++			results <- schemaFingerprint()
++		}()
++	}
++	close(start)
++	first := <-results
++	for i := 1; i < readers; i++ {
++		if got := <-results; got != first || got == 0 {
++			t.Errorf("fingerprint = %#x, want nonzero %#x", got, first)
++		}
++	}
++	if got := schemaVisits.Load(); got != 1 {
++		t.Errorf("cold schema visits = %d, want 1", got)
++	}
++	fingerprint.Store(0)
++	if got := schemaFingerprint(); got != first || schemaVisits.Load() != 2 {
++		t.Errorf("invalidated fingerprint = %#x, visits = %d, want %#x and 2", got, schemaVisits.Load(), first)
++	}
++}
++
+ func TestSchemaFingerprintCompleteness(t *testing.T) {
+ 	withTempReg := func(name string, typ reflect.Type, noHooks bool, fn func()) {
+ 		prev, hadPrev := globalTypeDatabase[name]
