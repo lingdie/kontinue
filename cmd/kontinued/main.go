@@ -44,6 +44,8 @@ func main() {
 		httpKey       = config.EnvString(flag.CommandLine, "http-key-file", "PEM private key for HTTPS", "KONTINUE_HTTP_KEY_FILE")
 		criSock       = flag.String("containerd-sock", "/run/containerd/containerd.sock", "Upstream containerd socket")
 		shimAdminSock = flag.String("shim-admin-sock", "/run/kontinue/cri-shim-admin.sock", "kontinue-cri-shim admin socket")
+		pageServer    = flag.Bool("serve-arenafs", false, "Serve cold memory pages on the private node socket")
+		pageSocket    = flag.String("arenafs-socket", "", "Unix socket of the independent ArenaFS service")
 		hooksSock     = flag.String("arena-hooks-sock", "/run/kontinue/arena-hooks.sock", "Unix socket for kontinue-runsc callbacks")
 		l1Dir         = flag.String("l1-tmpfs-dir", "/run/kontinue-arena/l1-tmpfs", "L1 tmpfs directory for pinned golden templates")
 		l2Dir         = flag.String("l2-cas-dir", "/var/lib/kontinue-arena/cas", "L2 NVMe CAS chunk directory")
@@ -59,16 +61,6 @@ func main() {
 		localCASRoot  = flag.String("local-cas-fallback", "/var/lib/kontinue-arena/remote-cas", "Fallback shared CAS directory")
 	)
 	flag.Parse()
-	serverTLS, err := config.HTTPServerTLS(*httpCert, *httpKey)
-	if err != nil {
-		log.Fatalf("configure HTTPS listener: %v", err)
-	}
-	catalog, err := store.OpenRuntimeCatalog(*redisAddr, *allowMemory)
-	if err != nil {
-		log.Fatalf("configure runtime catalog: %v", err)
-	}
-	defer catalog.Close()
-
 	if *nodeID == "" {
 		h, _ := os.Hostname()
 		*nodeID = h
@@ -84,8 +76,12 @@ func main() {
 	if err != nil {
 		log.Fatalf("configure node RPC: %v", err)
 	}
+	serviceName := "kontinued"
+	if *pageServer {
+		serviceName = "kontinue-arenafs"
+	}
 	prov, err := telemetry.Setup(ctx, telemetry.Config{
-		ServiceName: "kontinued",
+		ServiceName: serviceName,
 		NodeID:      *nodeID,
 	})
 	if err != nil {
@@ -97,6 +93,22 @@ func main() {
 	if err != nil {
 		log.Fatalf("configure snapshot storage: %v", err)
 	}
+
+	if *pageServer {
+		if err := serveArenaFS(ctx, *pageSocket, arena.ManagerConfig{NodeID: *nodeID, NodeRPC: nodeRPC, RemoteStore: casBackend, L2CASDir: *l2Dir, ViewsDir: *viewsDir, Recorder: prov.Recorder()}); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	serverTLS, err := config.HTTPServerTLS(*httpCert, *httpKey)
+	if err != nil {
+		log.Fatalf("configure HTTPS listener: %v", err)
+	}
+	catalog, err := store.OpenRuntimeCatalog(*redisAddr, *allowMemory)
+	if err != nil {
+		log.Fatalf("configure runtime catalog: %v", err)
+	}
+	defer catalog.Close()
 
 	// Bind both endpoints before reconciling guests or advertising capacity.
 	grpcLis, err := net.Listen("tcp", *grpcListen)
@@ -120,17 +132,18 @@ func main() {
 	}
 	defer lock.Close()
 	arenaMgr, err := arena.NewManager(arena.ManagerConfig{
-		LookupPeer:      catalog.GetNodeHeartbeat,
-		NodeRPC:         nodeRPC,
-		NodeID:          *nodeID,
-		P2PAddr:         advertiseGRPC,
-		L1TmpfsDir:      *l1Dir,
-		L2CASDir:        *l2Dir,
-		ViewsDir:        *viewsDir,
-		HooksSockPath:   *hooksSock,
-		RustArenaHelper: *arenaHelper,
-		RemoteStore:     casBackend,
-		Recorder:        prov.Recorder(),
+		PageServerSocket: *pageSocket,
+		LookupPeer:       catalog.GetNodeHeartbeat,
+		NodeRPC:          nodeRPC,
+		NodeID:           *nodeID,
+		P2PAddr:          advertiseGRPC,
+		L1TmpfsDir:       *l1Dir,
+		L2CASDir:         *l2Dir,
+		ViewsDir:         *viewsDir,
+		HooksSockPath:    *hooksSock,
+		RustArenaHelper:  *arenaHelper,
+		RemoteStore:      casBackend,
+		Recorder:         prov.Recorder(),
 	})
 	if err != nil {
 		log.Fatalf("arena manager: %v", err)
@@ -193,9 +206,11 @@ func main() {
 		NodeGRPCAddr: advertiseGRPC,
 	})
 	svc.SetCarrierWatcher(watcher)
-	if err := svc.Recover(ctx); err != nil {
+	recovered, err := svc.Recover(ctx)
+	if err != nil {
 		log.Fatalf("recover sandbox ownership: %v", err)
 	}
+	defer func() { <-recovered }()
 	watcher.Start(ctx)
 
 	rpcOptions := append(nodeRPC.ServerOptions(),
@@ -207,7 +222,7 @@ func main() {
 	protocol.RegisterNodeArenaP2PServer(grpcSrv, p2p.NewServer(arenaMgr))
 
 	mux := http.NewServeMux()
-	checks := []func(context.Context) error{catalog.Ping}
+	checks := []func(context.Context) error{catalog.Ping, arenaMgr.CheckPageServer}
 	if volumeStore != nil {
 		checks = append(checks, func(context.Context) error {
 			if !storageProbe.ready() {
@@ -231,7 +246,7 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	mux.HandleFunc(protocol.PathDebugTraces, telemetry.OperatorCredentialsFromEnv().Handler(prov.Recorder()))
+	mux.HandleFunc(protocol.PathDebugTraces, telemetry.OperatorCredentialsFromEnv().Handler(prov.Recorder(), arenaMgr.PageServerTraces))
 	httpSrv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 
 	// Periodic node heartbeat reporting L1/L2 cache inventory and CPU compatibility fingerprint.

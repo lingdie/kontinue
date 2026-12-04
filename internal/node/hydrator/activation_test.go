@@ -116,7 +116,7 @@ func TestReplayActivationAfterLostReplyAndDaemonReplacement(t *testing.T) {
 		t.Fatalf("uncommitted route: %v", err)
 	}
 	s = NewService(cfg)
-	if err := s.Recover(ctx); err != nil {
+	if err := recoverAndWait(ctx, s); err != nil {
 		t.Fatal(err)
 	}
 	second, err := s.ActivateSlot(ctx, req)
@@ -198,7 +198,7 @@ func TestRecoverInterruptedActivation(t *testing.T) {
 				if err := s.reconcile(ctx, st); err != nil {
 					t.Fatalf("failed to record expired activation: %v", err)
 				}
-			} else if err := s.Recover(ctx); err != nil {
+			} else if err := recoverAndWait(ctx, s); err != nil {
 				t.Fatal(err)
 			}
 			result, err := s.ActivateSlot(ctx, req)

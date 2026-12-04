@@ -24,6 +24,7 @@ import (
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
 	"go.opentelemetry.io/otel/attribute"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
@@ -64,6 +65,7 @@ type RoutePublisher interface {
 }
 
 type activeSlotState struct {
+	pagesLoaded      bool // gVisor confirmed this execution no longer needs its ArenaFS connection.
 	restored         bool
 	releaseMu        sync.Mutex
 	recoveryDeadline time.Time
@@ -89,8 +91,9 @@ type ServiceConfig struct {
 
 // Service implements protocol.NodeControlServer on each worker node (kontinued).
 type Service struct {
-	cfg     ServiceConfig
-	journal ownershipJournal
+	cfg           ServiceConfig
+	journal       ownershipJournal
+	recoveryLimit *semaphore.Weighted
 
 	mu          sync.Mutex
 	pendingCkpt map[string]*protocol.PrepareCheckpointRequest // keyed by verified runtime container ID
@@ -111,12 +114,13 @@ func NewService(cfg ServiceConfig) *Service {
 	}
 	_ = os.MkdirAll(cfg.ScratchDir, 0o700)
 	return &Service{
-		cfg:         cfg,
-		journal:     ownershipJournal(filepath.Join(cfg.ScratchDir, "ownership")),
-		pendingCkpt: make(map[string]*protocol.PrepareCheckpointRequest),
-		activeSlots: make(map[string]*activeSlotState),
-		byContainer: make(map[string]*activeSlotState),
-		results:     make(map[string]*checkpointReceipt),
+		cfg:           cfg,
+		recoveryLimit: semaphore.NewWeighted(4),
+		journal:       ownershipJournal(filepath.Join(cfg.ScratchDir, "ownership")),
+		pendingCkpt:   make(map[string]*protocol.PrepareCheckpointRequest),
+		activeSlots:   make(map[string]*activeSlotState),
+		byContainer:   make(map[string]*activeSlotState),
+		results:       make(map[string]*checkpointReceipt),
 	}
 }
 
@@ -521,14 +525,20 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 		var mf *protocol.SnapshotManifest
 		var err error
 		viewDir, arenaTier, mf, copiedBytes, err = s.cfg.Arena.PrepareRestoreView(ctx, req.SnapshotID, viewID)
+		if err == nil {
+			st.ViewPath = viewDir
+			st.View, err = s.cfg.Arena.DescribeView(viewDir)
+		}
+		if errors.Is(err, arena.ErrPageServerUnavailable) {
+			st.Phase = retryingPageMount
+			if cleanupErr := s.retryUnstartedMount(ctx, st); cleanupErr != nil {
+				return nil, status.Errorf(codes.Unavailable, "retry ArenaFS preparation cleanup: %v", cleanupErr)
+			}
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
 		if err != nil {
 			retErr = fmt.Errorf("prepare restore view: %w", err)
 			return nil, retErr
-		}
-		st.ViewPath = viewDir
-		st.View, err = s.cfg.Arena.DescribeView(viewDir)
-		if err != nil {
-			return nil, err
 		}
 		if bootstrapToken == "" && mf.BootstrapToken != "" {
 			bootstrapToken = mf.BootstrapToken
@@ -578,7 +588,7 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 	if err != nil {
 		if errors.Is(err, errVolumeMountUnavailable) {
 			st.Phase = retryingVolumeMount
-			if cleanupErr := s.retryVolumeMount(ctx, st); cleanupErr != nil {
+			if cleanupErr := s.retryUnstartedMount(ctx, st); cleanupErr != nil {
 				return nil, fmt.Errorf("release failed volume activation: %w", cleanupErr)
 			}
 			return nil, status.Error(codes.Unavailable, err.Error())
@@ -669,11 +679,11 @@ func (s *Service) replayHydration(ctx context.Context, st *activeSlotState, requ
 	if st.RequestHash != requestHash || st.Phase == releasing {
 		return nil, status.Error(codes.FailedPrecondition, "slot ownership conflicts with activation")
 	}
-	if st.Phase == retryingVolumeMount {
-		if err := s.retryVolumeMount(ctx, st); err != nil {
-			return nil, err
+	if st.Phase == retryingVolumeMount || st.Phase == retryingPageMount {
+		if err := s.retryUnstartedMount(ctx, st); err != nil {
+			return nil, status.Errorf(codes.Unavailable, "retry sandbox mount cleanup: %v", err)
 		}
-		return nil, status.Error(codes.Unavailable, "retry verified volume activation")
+		return nil, status.Error(codes.Unavailable, "retry sandbox mount preparation")
 	}
 	if st.Phase == lost {
 		return nil, status.Errorf(codes.FailedPrecondition, "activation failed: %s", st.FailureReason)

@@ -38,6 +38,7 @@ spec:
           resources: {{- toYaml .Values.worker.resources | nindent 12 }}
           args:
             - {{ printf "--volume-store-id=%s" .Values.worker.volumeStoreID | quote }}
+            - --arenafs-socket=/run/kontinue/arenafs/pages.sock
             - --egress-policy-file=/etc/kontinue/egress/policy.json
             - {{ printf "--volume-root-dir=%s" .Values.worker.sharedVolumeRoot | quote }}
           env:

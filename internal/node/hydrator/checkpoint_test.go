@@ -43,7 +43,7 @@ func TestCompletedCheckpointReplaysAfterDaemonReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := NewService(cfg)
-	if err := s.Recover(ctx); err != nil {
+	if err := recoverAndWait(ctx, s); err != nil {
 		t.Fatal(err)
 	}
 	query := protocol.GetLatestSnapshotResultRequest{SnapshotID: "snap", Expected: &prep}
@@ -174,7 +174,7 @@ func TestPublishedCheckpointRecoversBeforeReceiptCommit(t *testing.T) {
 			if err := s.journal.write(claim, true); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.Recover(ctx); err != nil {
+			if err := recoverAndWait(ctx, s); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := s.PrepareCheckpoint(ctx, &prep); err != nil {
@@ -214,7 +214,7 @@ func TestPublishedCheckpointRecoversBeforeReceiptCommit(t *testing.T) {
 			}
 			defer cfg.Arena.Close()
 			s = NewService(cfg)
-			if err := s.Recover(ctx); err != nil {
+			if err := recoverAndWait(ctx, s); err != nil {
 				t.Fatal(err)
 			}
 			query := protocol.GetLatestSnapshotResultRequest{SnapshotID: prep.TargetSnapshotID, Expected: &prep}

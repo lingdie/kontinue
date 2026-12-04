@@ -8,8 +8,11 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/kontinue-sh/kontinue/internal/node/arena"
@@ -22,6 +25,7 @@ import (
 
 const lost ownershipPhase = "lost"
 const retryingVolumeMount ownershipPhase = "retrying-volume-mount"
+const retryingPageMount ownershipPhase = "retrying-page-mount"
 const interruptedActivationRecoveryTimeout = 30 * time.Second
 
 var errInstanceLost = errors.New("runsc instance is unavailable")
@@ -34,6 +38,29 @@ func validInstanceID(id string) bool {
 
 type runtimeInspector interface {
 	inspectInstance(context.Context, ownership) error
+	waitRestore(context.Context, string) error
+}
+
+func (d *GVisorSandboxDriver) runtimeQuery(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := d.hostCommand(ctx, d.cfg.RunscWrapperBin, append([]string{"--root=" + d.cfg.RunscStateRoot}, args...)...)
+	// The wrapper starts runsc as a child. Cancel the entire query on timeout.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != syscall.ESRCH {
+			return err
+		}
+		return os.ErrProcessDone
+	}
+	return cmd
+}
+
+// runsc reports success after its background MemoryFile loader finishes. A
+// restored sandbox can then continue without its original FUSE pages file.
+func (d *GVisorSandboxDriver) waitRestore(ctx context.Context, containerID string) error {
+	if err := d.runtimeQuery(ctx, "wait", "--restore", containerID).Run(); err != nil {
+		return fmt.Errorf("confirm runsc memory restore: %w", err)
+	}
+	return nil
 }
 
 type bundleIdentity struct {
@@ -42,10 +69,9 @@ type bundleIdentity struct {
 }
 
 func (d *GVisorSandboxDriver) inspectInstance(ctx context.Context, o ownership) error {
-	root := "--root=" + d.cfg.RunscStateRoot
 	bundle := filepath.Join(d.cfg.BundlesDir, o.ContainerID)
 	// A successful list distinguishes a missing ID from a failed runtime query.
-	out, err := d.hostCommand(ctx, d.cfg.RunscWrapperBin, root, "list", "--quiet").Output()
+	out, err := d.runtimeQuery(ctx, "list", "--quiet").Output()
 	if err != nil {
 		return fmt.Errorf("list runsc instances: %w", err)
 	}
@@ -77,7 +103,7 @@ func (d *GVisorSandboxDriver) inspectInstance(ctx context.Context, o ownership) 
 	if !found {
 		return errInstanceLost
 	}
-	out, err = d.hostCommand(ctx, d.cfg.RunscWrapperBin, root, "state", o.ContainerID).Output()
+	out, err = d.runtimeQuery(ctx, "state", o.ContainerID).Output()
 	if err != nil {
 		return fmt.Errorf("inspect runsc state: %w", err)
 	}
@@ -102,22 +128,20 @@ func (d *GVisorSandboxDriver) inspectInstance(ctx context.Context, o ownership) 
 
 // Recover reserves every durable claim before discovery or RPCs start. Temporary
 // inspection failures stay reserved and are retried without mutating the guest.
-func (s *Service) Recover(ctx context.Context) error {
+// The returned channel closes once all claims settle or the worker shuts down.
+func (s *Service) Recover(ctx context.Context) (<-chan struct{}, error) {
 	if s.cfg.Routes != nil {
 		if err := s.cfg.Routes.BeginNodeRecovery(ctx, s.cfg.NodeID); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	claims, err := s.journal.load(s.cfg.NodeID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var pending []*activeSlotState
 	for _, o := range claims {
 		st := &activeSlotState{ownership: o, restored: true}
-		if o.Phase == preparing {
-			st.recoveryDeadline = time.Now().Add(interruptedActivationRecoveryTimeout)
-		}
 		s.activeSlots[o.Slot.SlotID] = st
 		if r := o.LastCheckpoint; r != nil {
 			s.results[r.Result.Manifest.SnapshotID] = r
@@ -127,38 +151,39 @@ func (s *Service) Recover(ctx context.Context) error {
 	// Withdraw all old routes before the first potentially slow runsc or guest probe.
 	for _, st := range pending {
 		if err := s.report(ctx, st, store.OwnerChecking); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	retry := func() {
-		var remaining []*activeSlotState
-		for _, st := range pending {
-			attempt, cancel := context.WithTimeout(ctx, 4*time.Second)
-			err := s.reconcile(attempt, st)
-			cancel()
-			if err != nil {
-				log.Printf("reconcile slot %s: %v", st.Slot.SlotID, err)
-				remaining = append(remaining, st)
-			}
+	// Run independent claims concurrently so a blocked runtime query cannot
+	// delay serving other sandboxes. Each claimed Carrier remains reserved.
+	var wg sync.WaitGroup
+	for _, st := range pending {
+		wg.Go(func() { s.reconcileUntilSettled(ctx, st) })
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	return done, nil
+}
+
+func (s *Service) reconcileUntilSettled(ctx context.Context, st *activeSlotState) {
+	for s.recoveryLimit.Acquire(ctx, 1) == nil {
+		attempt, cancel := context.WithTimeout(ctx, 4*time.Second)
+		err := s.reconcile(attempt, st)
+		cancel()
+		s.recoveryLimit.Release(1)
+		if err == nil || ctx.Err() != nil {
+			return
 		}
-		pending = remaining
+		log.Printf("reconcile slot %s: %v", st.Slot.SlotID, err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
 	}
-	retry()
-	if len(pending) > 0 {
-		go func() {
-			t := time.NewTicker(5 * time.Second)
-			defer t.Stop()
-			for len(pending) > 0 {
-				select {
-				case <-ctx.Done():
-					return
-				case <-t.C:
-					retry()
-				}
-			}
-		}()
-	}
-	return nil
 }
 
 func (s *Service) reconcile(ctx context.Context, st *activeSlotState) error {
@@ -170,8 +195,8 @@ func (s *Service) reconcile(ctx context.Context, st *activeSlotState) error {
 	if !current {
 		return nil
 	}
-	if st.Phase == retryingVolumeMount {
-		return s.retryVolumeMount(ctx, st)
+	if st.Phase == retryingVolumeMount || st.Phase == retryingPageMount {
+		return s.retryUnstartedMount(ctx, st)
 	}
 	if st.Phase == lost {
 		return s.report(ctx, st, store.OwnerFailed)
@@ -182,9 +207,15 @@ func (s *Service) reconcile(ctx context.Context, st *activeSlotState) error {
 		}
 		return s.finishInterruptedRelease(ctx, st)
 	}
+	if st.Phase == preparing && st.recoveryDeadline.IsZero() {
+		st.recoveryDeadline = time.Now().Add(interruptedActivationRecoveryTimeout)
+	}
 	err := s.checkRecoveredGuest(ctx, st)
 	if err == nil {
 		err = s.mapSlot(ctx, st)
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return ctx.Err()
 	}
 	if errors.Is(err, errInstanceLost) || errors.Is(err, errWrongOwner) || errors.Is(err, arena.ErrViewLost) || errors.Is(err, errInitUnconfirmed) ||
 		(err != nil && st.Phase == preparing && !time.Now().Before(st.recoveryDeadline)) {
@@ -220,9 +251,9 @@ func (s *Service) reconcile(ctx context.Context, st *activeSlotState) error {
 	return nil
 }
 
-// The runtime refused the bind before HeldInit. Persist the cleanup intent and
+// Mount preparation failed before HeldInit. Persist the cleanup intent and
 // release only this attempt. The API still owns the Carrier reservation.
-func (s *Service) retryVolumeMount(ctx context.Context, st *activeSlotState) error {
+func (s *Service) retryUnstartedMount(ctx context.Context, st *activeSlotState) error {
 	s.mu.Lock()
 	current := s.activeSlots[st.Slot.SlotID] == st
 	s.mu.Unlock()
@@ -235,7 +266,7 @@ func (s *Service) retryVolumeMount(ctx context.Context, st *activeSlotState) err
 	if st.restored {
 		inspector, ok := s.cfg.Driver.(runtimeInspector)
 		if !ok {
-			return errors.New("cannot verify volume activation ownership")
+			return errors.New("cannot verify mount activation ownership")
 		}
 		if err := inspector.inspectInstance(ctx, st.ownership); err != nil && !errors.Is(err, errInstanceLost) {
 			return err
@@ -276,7 +307,25 @@ func (s *Service) checkRecoveredGuest(ctx context.Context, st *activeSlotState) 
 		}
 	}
 	if st.ViewID != "" {
-		if err := s.cfg.Arena.AdoptView(st.ViewID, st.ViewPath, st.View); err != nil {
+		var err error
+		if st.View != nil && st.View.PageServerID != "" {
+			// A stopped pager can leave a mounted FUSE directory with blocked
+			// lookups. Query runsc under the recovery deadline in that case.
+			if _, probeErr := s.cfg.Arena.PageServerInstance(ctx); probeErr != nil {
+				err = arena.ErrArenaFSServerExited
+			}
+		}
+		if err == nil {
+			err = s.cfg.Arena.AdoptView(st.ViewID, st.ViewPath, st.View)
+		}
+		if errors.Is(err, arena.ErrArenaFSServerExited) {
+			// Keep the original mount identity for explicit, fenced cleanup.
+			// A failed or timed-out probe keeps the route withdrawn. The next
+			// inspection detects a dead runtime if loading its pages failed.
+			err = inspector.waitRestore(ctx, st.ContainerID)
+			st.pagesLoaded = err == nil
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -288,6 +337,9 @@ func (s *Service) checkRecoveredGuest(ctx context.Context, st *activeSlotState) 
 		return errors.New("guest is not healthy")
 	}
 	sameExecution := h.SandboxID == st.SandboxID && h.ExecutionID == st.ExecutionID && (h.LifecycleID == "" || h.LifecycleID == st.LifecycleID)
+	if st.View != nil && st.View.ArenaFS && (h.LifecycleID == "" || h.LifecycleID != st.LifecycleID) {
+		return errWrongOwner
+	}
 	if st.Phase == preparing && (!sameExecution || !h.Initialized || h.LifecycleID == "") {
 		return fmt.Errorf("%w: guest does not report the initialized execution", errInitUnconfirmed)
 	}
@@ -347,6 +399,10 @@ func (s *Service) report(ctx context.Context, st *activeSlotState, state string)
 }
 
 func (s *Service) RefreshOwnership(ctx context.Context) {
+	var pager string
+	if s.cfg.Arena != nil {
+		pager, _ = s.cfg.Arena.PageServerInstance(ctx)
+	}
 	s.mu.Lock()
 	slots := make([]*activeSlotState, 0, len(s.activeSlots))
 	for _, st := range s.activeSlots {
@@ -363,6 +419,18 @@ func (s *Service) RefreshOwnership(ctx context.Context) {
 		current := s.activeSlots[st.Slot.SlotID] == st
 		verified := s.byContainer[st.ContainerID] == st
 		s.mu.Unlock()
+		// A paging process can exit while this controller keeps running.
+		// Withdraw only its dependent routes and revalidate outside the
+		// heartbeat so a slow sandbox cannot hold up unrelated leases.
+		recheck := current && verified && st.Phase == activeExecution && !st.pagesLoaded &&
+			st.View != nil && st.View.PageServerID != "" && st.View.PageServerID != pager
+		if recheck {
+			s.mu.Lock()
+			delete(s.byContainer, st.ContainerID)
+			s.mu.Unlock()
+			verified = false
+			st.restored = true
+		}
 		if current {
 			state := store.OwnerChecking
 			if st.Phase == lost {
@@ -373,6 +441,9 @@ func (s *Service) RefreshOwnership(ctx context.Context) {
 			if err := s.report(ctx, st, state); err != nil {
 				log.Printf("refresh ownership for %s: %v", st.Slot.SlotID, err)
 			}
+		}
+		if recheck {
+			go s.reconcileUntilSettled(ctx, st)
 		}
 		st.releaseMu.Unlock()
 	}

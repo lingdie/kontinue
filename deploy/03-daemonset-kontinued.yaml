@@ -35,6 +35,7 @@ spec:
           image: kontinue/kontinued:dev
           imagePullPolicy: IfNotPresent
           args:
+            - "--arenafs-socket=/run/kontinue/arenafs/pages.sock"
             - "--egress-policy-file=/etc/kontinue/egress/policy.json"
             - "--grpc-listen=:9090"
             - "--node-rpc-insecure=true"
@@ -135,3 +136,52 @@ spec:
           hostPath:
             path: /dev/fuse
             type: CharDevice
+
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kontinue-arenafs
+  namespace: kontinue-system
+spec:
+  updateStrategy: {type: OnDelete}
+  selector:
+    matchLabels: {app: kontinue-arenafs}
+  template:
+    metadata:
+      labels: {app: kontinue-arenafs}
+    spec:
+      automountServiceAccountToken: false
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      nodeSelector: {kontinue.sh/memory-ckpt-ready: "true"}
+      tolerations:
+        - {key: dedicated, operator: Equal, value: kontinue-sandbox, effect: NoSchedule}
+      containers:
+        - name: arenafs
+          image: kontinue/kontinued:dev
+          imagePullPolicy: IfNotPresent
+          securityContext: {privileged: true}
+          args: ["--serve-arenafs", "--arenafs-socket=/run/kontinue/arenafs/pages.sock", "--node-rpc-insecure=true"]
+          env:
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            - name: CAS_HTTP_URL
+              value: "http://kontinue-minio.kontinue-system.svc.cluster.local:9000/kontinue"
+          readinessProbe:
+            exec: {command: ["curl", "--fail", "--silent", "--max-time", "1", "--unix-socket", "/run/kontinue/arenafs/pages.sock", "http://localhost/readyz"]}
+            timeoutSeconds: 2
+          volumeMounts:
+            - {name: socket, mountPath: /run/kontinue/arenafs}
+            - {name: cas, mountPath: /var/lib/kontinue-arena/cas}
+            - {name: views, mountPath: /var/lib/kontinue-arena/views, mountPropagation: Bidirectional}
+            - {name: fuse, mountPath: /dev/fuse}
+      volumes:
+        - name: socket
+          hostPath: {path: /run/kontinue/arenafs, type: DirectoryOrCreate}
+        - name: cas
+          hostPath: {path: /var/lib/kontinue-arena/cas, type: DirectoryOrCreate}
+        - name: views
+          hostPath: {path: /var/lib/kontinue-arena/views, type: DirectoryOrCreate}
+        - name: fuse
+          hostPath: {path: /dev/fuse, type: CharDevice}

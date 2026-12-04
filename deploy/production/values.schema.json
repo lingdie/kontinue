@@ -217,6 +217,7 @@
         "egressPolicy": {
           "type": "object"
         },
+        "pageServerResources": {"type": "object"},
         "resources": {
           "type": "object"
         }

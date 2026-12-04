@@ -40,6 +40,8 @@ gateway:
 worker:
   serviceAccountName: default
   rpcIdentityDirectory: /etc/kontinue/worker-rpc
+  pageServerResources:
+    requests: {cpu: 100m, memory: 128Mi}
   volumeStoreID: ""
   sharedVolumeRoot: /var/lib/kontinue-volumes
   egressPolicy:

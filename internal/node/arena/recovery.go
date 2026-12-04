@@ -1,23 +1,26 @@
 package arena
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 )
 
-// A materialized view can outlive its daemon. An ArenaFS mount depends on the
-// original daemon's FUSE server even if its mountpoint still exists.
+// ViewIdentity records the artifacts visible to runsc and their owning mount.
+// PageServerID identifies the process holding the FUSE connection.
 type ViewIdentity struct {
-	Staging    FileIdentity    `json:"staging"`
-	ArenaFS    bool            `json:"arenaFs"`
-	Directory  FileIdentity    `json:"directory"`
-	Mountpoint FileIdentity    `json:"mountpoint,omitzero"`
-	Artifacts  [3]FileIdentity `json:"artifacts"`
+	PageServerID string          `json:"pageServerId,omitempty"`
+	Staging      FileIdentity    `json:"staging"`
+	ArenaFS      bool            `json:"arenaFs"`
+	Directory    FileIdentity    `json:"directory"`
+	Mountpoint   FileIdentity    `json:"mountpoint,omitzero"`
+	Artifacts    [3]FileIdentity `json:"artifacts"`
 }
 
 type FileIdentity struct {
@@ -28,6 +31,7 @@ type FileIdentity struct {
 }
 
 var ErrViewLost = errors.New("restore view is unavailable")
+var ErrArenaFSServerExited = fmt.Errorf("%w: ArenaFS serving process exited", ErrViewLost)
 
 func inspectView(path string) (ViewIdentity, error) {
 	var identity ViewIdentity
@@ -69,6 +73,13 @@ func (m *Manager) DescribeView(path string) (*ViewIdentity, error) {
 	if h == nil {
 		return nil, fmt.Errorf("unregistered view %s", path)
 	}
+	if v, ok := h.(*servedView); ok {
+		if err := verifyServedView(path, v.identity); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrPageServerUnavailable, err)
+		}
+		identity := v.identity
+		return &identity, nil
+	}
 	id, err := inspectView(path)
 	if err != nil {
 		return nil, err
@@ -85,6 +96,27 @@ func (m *Manager) DescribeView(path string) (*ViewIdentity, error) {
 	return &id, nil
 }
 
+// Check the view in this process's mount namespace, including the inode of
+// each read-only artifact. Opening pages.img does not fault in its contents.
+func verifyServedView(path string, expected ViewIdentity) error {
+	current, err := inspectView(path)
+	if err != nil {
+		if errors.Is(err, ErrViewLost) {
+			if _, statErr := os.Lstat(path); errors.Is(statErr, syscall.ENOTCONN) || errors.Is(statErr, os.ErrNotExist) {
+				return ErrArenaFSServerExited
+			}
+			if st, e := directoryIdentity(path); e == nil && st == expected.Mountpoint {
+				return ErrArenaFSServerExited
+			}
+		}
+		return err
+	}
+	if !expected.ArenaFS || expected.PageServerID == "" || current.Directory != expected.Directory || current.Artifacts != expected.Artifacts {
+		return fmt.Errorf("%w: ArenaFS artifacts changed", ErrViewLost)
+	}
+	return nil
+}
+
 func (m *Manager) validViewPath(id, path string) bool {
 	if !filepath.IsLocal(id) || filepath.Base(id) != id || id == "." {
 		return false
@@ -96,8 +128,11 @@ func (m *Manager) AdoptView(viewID, path string, expected *ViewIdentity) error {
 	if expected == nil || !m.validViewPath(viewID, path) {
 		return fmt.Errorf("unconfirmed restore view %q", path)
 	}
+	if expected.PageServerID != "" {
+		return verifyServedView(path, *expected)
+	}
 	if expected.ArenaFS {
-		return fmt.Errorf("%w: ArenaFS serving process exited", ErrViewLost)
+		return ErrArenaFSServerExited
 	}
 	current, err := inspectView(path)
 	if err != nil {
@@ -133,6 +168,23 @@ func (m *Manager) ConfirmReleaseView(viewID, path string, expected *ViewIdentity
 	} else if m.cfg.L1TmpfsDir != "" {
 		if _, err := os.Lstat(filepath.Join(m.cfg.L1TmpfsDir, ".views", viewID)); !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("unconfirmed tmpfs view %s", viewID)
+		}
+	}
+	if m.pages != nil {
+		_, err := os.Lstat(m.registrationPath(viewID))
+		if err == nil || (expected != nil && expected.PageServerID != "") {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := m.pages.release(ctx, viewID, expected); err != nil {
+				return err
+			}
+			m.mu.Lock()
+			delete(m.activeViews, claimed)
+			m.mu.Unlock()
+			return nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
 	actual, err := m.stagingIdentity(viewID)

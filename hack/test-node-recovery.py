@@ -4,6 +4,7 @@ import argparse
 import base64
 import hashlib
 import json
+import re
 import secrets
 import subprocess
 import time
@@ -13,7 +14,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cluster", required=True, help="dedicated recovery test Kind cluster")
 parser.add_argument("--kubeconfig", required=True)
 parser.add_argument("--base-image", required=True, help="preloaded image with Python and ktd")
-parser.add_argument("--case", choices=["all", "live", "views", "missing", "arenafs", "large", "core", "cordon"], default="all")
+parser.add_argument("--case", choices=["all", "live", "views", "missing", "arenafs", "large", "core", "cordon", "paging", "pager-loss", "pager-offline"], default="all")
 args = parser.parse_args()
 
 
@@ -139,7 +140,7 @@ def redis(*command):
     return kubectl("-n", "kontinue-system", "exec", "deploy/kontinue-redis", "--", "redis-cli", "--raw", *command)
 
 
-def prove_adoption(sb, marker, node, initial):
+def prove_adoption(sb, marker, node, initial, memory_mib=8):
     def check():
         assert read_marker(sb) == marker, "guest RAM marker changed"
         route = json.loads(redis("GET", "kt:route:" + sb["sandboxId"]) or "{}")
@@ -147,12 +148,49 @@ def prove_adoption(sb, marker, node, initial):
         assert redis("HGET", route["ownerKey"], "state") == "ready"
         logs = kubectl("-n", "kontinue-system", "get", "pods", "-l", "app=kontinued",
                        "--field-selector", "spec.nodeName=" + node, "-o", "name")
-        assert "adopted slot " + initial["slot"] in kubectl("-n", "kontinue-system", "logs", logs)
+        assert f"adopted slot {initial['slot']} sandbox {sb['sandboxId']} generation {initial['executionId']}" in kubectl("-n", "kontinue-system", "logs", logs)
     eventually(check)
     assert owner(sb)[1]["containerId"] == initial["containerId"]
     pid, value = marker.split()
     print(f"{sb['sandboxId']} generation {initial['executionId']} runsc {initial['containerId']} "
-          f"guest PID {pid} before/after 8MiB guest memory SHA256 {value}", flush=True)
+          f"guest PID {pid} before/after {memory_mib}MiB guest memory SHA256 {value}", flush=True)
+
+
+def recover_with_delayed_runtime(sb, node, rec, marker):
+    peer = create()
+    try:
+        peer_node, peer_rec = owner(peer)
+        assert peer_node == node
+        peer_marker = start_marker(peer)
+        cid = rec["containerId"]
+        state = json.loads(node_exec(node, "kontinue-runsc", "--root=/run/kontinue/runsc", "state", cid))
+        assert state["id"] == cid and state["status"] == "running" and state["pid"] > 1
+        pid = str(state["pid"])
+        assert state["bundle"] == "/var/lib/kontinue-arena/bundles/" + cid
+        stamp = node_exec(node, "awk", "{print $22}", "/proc/" + pid + "/stat")
+
+        def signal_runtime(sig):
+            script = """test "$(awk '{print $22}' "/proc/$1/stat")" = "$2" && kill "-$3" "$1" """
+            node_exec(node, "sh", "-ec", script, "sh", pid, stamp, sig)
+
+        signal_runtime("STOP")
+        try:
+            restart(node)
+            prove_adoption(peer, peer_marker, node, peer_rec)
+
+            def withheld():
+                pod = kubectl("-n", "kontinue-system", "get", "pod", "-l", "app=kontinued",
+                              "--field-selector", "spec.nodeName=" + node, "-o", "name")
+                assert "reconcile slot " + rec["slot"] + ":" in kubectl("-n", "kontinue-system", "logs", pod)
+                assert not redis("GET", "kt:route:" + sb["sandboxId"])
+                assert api(sb)["state"] == "RUNNING"
+            eventually(withheld)
+            assert read_marker(peer) == peer_marker
+        finally:
+            signal_runtime("CONT")
+        prove_adoption(sb, marker, node, rec)
+    finally:
+        api(peer, method="DELETE")
 
 
 def assert_failed(sb, reason):
@@ -205,6 +243,13 @@ def checkpoint_trace(node, pod, snapshot):
 
 def views():
     _, tpl = http("/v1/templates", "POST", {"name": "restart-l1", "baseImage": args.base_image, "pinInL1Tmpfs": True})
+    try:
+        verify_pinned_clone(tpl)
+    finally:
+        http("/v1/templates/" + tpl["templateId"], "DELETE")
+
+
+def verify_pinned_clone(tpl):
     _, sb = http("/v1/sandboxes", "POST", {"templateId": tpl["templateId"], "idleTimeoutSeconds": 86400})
     try:
         assert sb["arenaTier"] == "L1_TMPFS" and sb["restoreViewCopiedBytes"] == 0
@@ -306,6 +351,165 @@ def cordon():
         api(sb, method="DELETE")
 
 
+def pod_on(node, app):
+    raw = kubectl("-n", "kontinue-system", "get", "pod", "-l", "app=" + app,
+                  "--field-selector", "spec.nodeName=" + node, "-o", "json")
+    pods = [p for p in json.loads(raw)["items"] if not p["metadata"].get("deletionTimestamp")]
+    assert len(pods) == 1
+    pod = pods[0]
+    states = pod["status"].get("containerStatuses", [])
+    assert len(states) == 1
+    state = states[0]
+    assert state["ready"]
+    return pod["metadata"]["name"], pod["metadata"]["uid"], state["containerID"]
+
+
+def paging(lose_pager=False):
+    sb = create()
+    cordoned = False
+    fifo = gate = opened = None
+    try:
+        marker = start_marker(sb, 96)
+        origin, _ = owner(sb)
+        destination, = nodes - {control, origin}
+        assert kubectl("get", "node", origin, "-o", "jsonpath={.spec.unschedulable}") != "true"
+        kubectl("cordon", origin)
+        cordoned = True
+        snapshot = api(sb, "/suspend", "POST")["snapshotId"]
+        assert re.fullmatch(r"[a-zA-Z0-9_-]+", snapshot)
+        cas = "/var/lib/kontinue-arena/cas"
+        mf = json.loads(node_exec(origin, "cat", f"{cas}/snapshots/{snapshot}/kontinue-manifest.json"))
+        chunks = [c["blake3Hash"] for c in mf["chunks"] if not c.get("zeroChunk")]
+        digest = chunks[len(chunks) // 2]
+        assert re.fullmatch(r"[a-f0-9]{64}", digest)
+        path = f"{cas}/cas/chunks/{digest[:4]}/{digest}.bin"
+        gate = "/tmp/kontinue-page-" + secrets.token_hex(12)
+        opened = gate + ".opened"
+        # A FIFO holds one local cache read. Closing the writer returns an
+        # empty chunk, which the real reader validates and refetches from CAS.
+        node_exec(destination, "mkdir", "-p", path.rsplit("/", 1)[0])
+        node_exec(destination, "mkfifo", "-m", "0600", path)
+        fifo = path
+        node_exec(destination, "touch", gate)
+        run("docker", "exec", "-d", destination, "timeout", "300", "sh", "-ec",
+            'exec 3>"$1"; touch "$2"; while test -e "$3"; do sleep .1; done', "sh", fifo, opened, gate)
+        resumed = api(sb, "/resume", "POST")
+        assert resumed["currentNodeId"] == destination and resumed["arenaTier"] == "L3_ARENAFS"
+        node, rec = owner(sb)
+        eventually(lambda: node_exec(node, "test", "-e", opened))
+        page_pod = pod_on(node, "kontinue-arenafs")
+        probe = "cat /tmp/paging-restart-proof"
+        proof = secrets.token_hex(16)
+
+        def shell(cmd):
+            _, out = http("/v1/process/exec", "POST", {"command": ["/bin/sh", "-ec", cmd]}, sb)
+            assert out["exitCode"] == 0
+            return out.get("stdout", "").strip()
+
+        def loading():
+            p = subprocess.run(["docker", "exec", node, "timeout", "0.5", "kontinue-runsc",
+                                "--root=/run/kontinue/runsc", "wait", "--restore", rec["containerId"]],
+                               capture_output=True, timeout=5)
+            assert p.returncode == 124, f"expected unfinished background restore, got {p.returncode}"
+
+        def adopted():
+            route = json.loads(redis("GET", "kt:route:" + sb["sandboxId"]) or "{}")
+            assert route.get("executionId") == rec["executionId"]
+            assert redis("HGET", route["ownerKey"], "state") == "ready"
+            assert owner(sb)[1]["containerId"] == rec["containerId"]
+            assert shell(probe) == proof
+            assert pod_on(node, "kontinue-arenafs") == page_pod
+            loading()
+
+        loading()
+        shell("echo " + proof + " > /tmp/paging-restart-proof")
+        if lose_pager:
+            controller = pod_on(node, "kontinued")
+            kubectl("-n", "kontinue-system", "delete", "pod", page_pod[0], "--timeout=90s")
+            assert_failed(sb, "runsc instance is unavailable")
+            assert pod_on(node, "kontinued") == controller
+        else:
+            restart(node)
+            eventually(adopted)
+            pod, uid, _ = pod_on(node, "kontinued")
+            kubectl("-n", "kontinue-system", "delete", "pod", pod, "--wait=true", "--timeout=90s")
+
+            def replaced():
+                assert pod_on(node, "kontinued")[1] != uid
+            eventually(replaced)
+            eventually(adopted)
+            node_exec(node, "rm", gate)
+            node_exec(node, "kontinue-runsc", "--root=/run/kontinue/runsc", "wait", "--restore", rec["containerId"])
+            prove_adoption(sb, marker, node, rec, 96)
+            assert shell(probe) == proof
+            print("one pending page survived controller SIGKILL and Pod replacement; original guest and pager verified", flush=True)
+    finally:
+        if gate:
+            node_exec(destination, "rm", "-f", gate)
+        if fifo:
+            node_exec(destination, "sh", "-ec", 'if test -p "$1"; then rm "$1"; fi; rm -f "$2"', "sh", fifo, opened)
+        if cordoned:
+            kubectl("uncordon", origin)
+        api(sb, method="DELETE")
+    view_id = rec["viewPath"].rsplit("/", 1)[1]
+    for path in (rec["viewPath"], f"{cas}/staging/{view_id}", f"{cas}/page-views/{view_id}.json"):
+        node_exec(node, "test", "!", "-e", path)
+
+
+def pager_offline():
+    sb = create()
+    origin, _ = owner(sb)
+    destination, = nodes - {control, origin}
+    scope = ["-n", "kontinue-system"]
+    selector = "/spec/template/spec/nodeSelector/kubernetes.io~1hostname"
+    limited = cordoned = False
+    try:
+        marker = start_marker(sb)
+        assert kubectl("get", "node", origin, "-o", "jsonpath={.spec.unschedulable}") != "true"
+        kubectl("cordon", origin)
+        cordoned = True
+        api(sb, "/suspend", "POST")
+        ds = json.loads(kubectl(*scope, "get", "ds/kontinue-arenafs", "-o", "json"))
+        selected = ds["spec"]["template"]["spec"]["nodeSelector"]
+        assert "kubernetes.io/hostname" not in selected
+        kubectl(*scope, "patch", "ds/kontinue-arenafs", "--type=json", "-p", json.dumps([
+            {"op": "test", "path": "/spec/template/spec/nodeSelector", "value": selected},
+            {"op": "add", "path": selector, "value": origin}]))
+        limited = True
+
+        def offline():
+            assert not kubectl(*scope, "get", "pod", "-l", "app=kontinue-arenafs", "--field-selector",
+                               "spec.nodeName=" + destination, "-o", "name")
+        eventually(offline)
+        status, _ = http("/v1/sandboxes/" + sb["sandboxId"] + "/resume", "POST", expect=[503])
+        pending = api(sb)
+        assert pending["state"] == "RESUMING" and pending["currentNodeId"] == destination
+        _, rec = owner(sb)
+        assert rec["phase"] == "retrying-page-mount"
+        assert not redis("GET", "kt:route:" + sb["sandboxId"])
+        restart(destination)
+        kubectl(*scope, "patch", "ds/kontinue-arenafs", "--type=json", "-p", json.dumps([
+            {"op": "test", "path": selector, "value": origin}, {"op": "remove", "path": selector}]))
+        limited = False
+
+        def resumed():
+            row = api(sb)
+            assert row["state"] == "RUNNING"
+            assert row["arenaTier"] == "L3_ARENAFS" and row["executionId"] == pending["executionId"]
+            assert row["carrierPodName"] == pending["carrierPodName"] and row["currentNodeId"] == destination
+            assert owner(sb)[1]["slot"] == rec["slot"]
+        eventually(resumed)
+        assert read_marker(sb) == marker
+        print(f"offline pager returned HTTP {status}; the original reservation resumed after controller and pager replacement", flush=True)
+    finally:
+        if limited:
+            kubectl(*scope, "patch", "ds/kontinue-arenafs", "--type=json", "-p", json.dumps([
+                {"op": "test", "path": selector, "value": origin}, {"op": "remove", "path": selector}]))
+        if cordoned:
+            kubectl("uncordon", origin)
+        eventually(lambda: http("/v1/sandboxes/" + sb["sandboxId"], "DELETE", expect=[204, 404]))
+
+
 def seed_damaged_core(origin, destination, snapshot):
     assert snapshot and "/" not in snapshot
     directory = "/var/lib/kontinue-arena/cas/snapshots/" + snapshot
@@ -371,9 +575,21 @@ def cross_node(memory_mib, lose_daemon, damage_core=False):
               f"through {memory_mib}MiB SHA256 {digest} {verified_ms:.2f} ms; "
               f"view preparation copied {restored['restoreViewCopiedBytes']} bytes", flush=True)
         if lose_daemon:
-            restart(node)
-            assert_failed(sb, "ArenaFS")
-            node_exec(node, "test", "-d", "/var/lib/kontinue-arena/bundles/" + rec["containerId"])
+            node_exec(node, "kontinue-runsc", "--root=/run/kontinue/runsc", "wait", "--restore", rec["containerId"])
+            # Once all memory is resident the guest can also survive loss
+            # of the FUSE owner. Require recovery from its disconnected view.
+            pager, uid, _ = pod_on(node, "kontinue-arenafs")
+            kubectl("-n", "kontinue-system", "delete", "pod", pager, "--timeout=90s")
+
+            def new_pager():
+                assert pod_on(node, "kontinue-arenafs")[1] != uid
+            eventually(new_pager)
+            prove_adoption(sb, marker, node, rec)
+            recover_with_delayed_runtime(sb, node, rec, marker)
+            assert api(sb, "/suspend", "POST")["snapshotId"]
+            assert not node_exec(node, "awk", "-v", "p=" + rec["viewPath"], "$5 == p {print $5}", "/proc/self/mountinfo")
+            assert read_marker(sb) == marker, "checkpoint after ArenaFS server exit changed guest memory"
+            assert api(sb)["executionId"] == rec["executionId"] + 1
         api(sb, method="DELETE")
         http("/v1/sandboxes/" + sb["sandboxId"], expect=[404])
         assert not node_exec(node, "awk", "-v", "p=" + rec["viewPath"], "$5 == p {print $5}", "/proc/self/mountinfo")
@@ -398,7 +614,7 @@ trace_token = base64.b64decode(kubectl("-n", "kontinue-system", "get", "secret",
                                      "-o", "jsonpath={.data.trace-token}")).decode()
 cases = {"live": live, "views": views, "missing": missing, "arenafs": lambda: cross_node(8, True),
          "large": lambda: cross_node(1024, False), "core": lambda: cross_node(8, False, damage_core=True),
-         "cordon": cordon}
+         "cordon": cordon, "paging": paging, "pager-loss": lambda: paging(True), "pager-offline": pager_offline}
 for name, test_case in cases.items():
     if args.case in ("all", name):
         print(f"Testing {name}", flush=True)

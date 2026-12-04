@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -43,6 +44,7 @@ type RecordedSpan struct {
 type DebugTraceResponse struct {
 	Service string         `json:"service"`
 	Count   int            `json:"count"`
+	Partial bool           `json:"partial,omitempty"`
 	Spans   []RecordedSpan `json:"spans"`
 }
 
@@ -196,11 +198,13 @@ func OperatorCredentialsFromEnv() OperatorCredentials {
 	return OperatorCredentials{}
 }
 
-func (c OperatorCredentials) Handler(f *FlightRecorder) http.HandlerFunc {
+type TraceSource func(context.Context, url.Values) ([]RecordedSpan, error)
+
+func (c OperatorCredentials) Handler(f *FlightRecorder, sources ...TraceSource) http.HandlerFunc {
 	if f == nil || (len(c.tokens) == 0 && c.file == nil) {
 		return http.NotFound
 	}
-	handler := f.Handler()
+	handler := f.Handler(sources...)
 	return func(w http.ResponseWriter, r *http.Request) {
 		tokens := c.tokens
 		if c.file != nil {
@@ -236,7 +240,7 @@ func (f *FlightRecorder) OperatorHandler(credential string) http.HandlerFunc {
 	return (OperatorCredentials{tokens: config.SecretList{[]byte(credential)}}).Handler(f)
 }
 
-func (f *FlightRecorder) Handler() http.HandlerFunc {
+func (f *FlightRecorder) Handler(sources ...TraceSource) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
@@ -250,10 +254,28 @@ func (f *FlightRecorder) Handler() http.HandlerFunc {
 				errorsOnly,
 				limit,
 			)
+			partial := false
+			for _, source := range sources {
+				extra, err := source(r.Context(), q)
+				if err != nil {
+					partial = true
+				}
+				if len(extra) != 0 {
+					spans = append(spans, extra...)
+					slices.SortFunc(spans, func(a, b RecordedSpan) int { return a.StartTime.Compare(b.StartTime) })
+					if limit <= 0 {
+						limit = 200
+					}
+					if len(spans) > limit {
+						spans = spans[len(spans)-limit:]
+					}
+				}
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(DebugTraceResponse{
 				Service: f.serviceName,
+				Partial: partial,
 				Count:   len(spans),
 				Spans:   spans,
 			})

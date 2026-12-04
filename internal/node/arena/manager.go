@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -97,22 +98,25 @@ func fallbackMaterializeDir(ctx context.Context, dir string, ckptBytes, metaByte
 }
 
 type ManagerConfig struct {
-	LookupPeer      func(context.Context, string) (*protocol.NodeHeartbeat, error)
-	NodeRPC         *noderpc.Identity
-	NodeID          string
-	P2PAddr         string
-	L1TmpfsDir      string
-	L2CASDir        string
-	ViewsDir        string
-	HooksSockPath   string
-	RustArenaHelper string
-	RemoteStore     storage.Backend
-	Recorder        *telemetry.FlightRecorder
+	PageServerSocket string
+	LookupPeer       func(context.Context, string) (*protocol.NodeHeartbeat, error)
+	NodeRPC          *noderpc.Identity
+	NodeID           string
+	P2PAddr          string
+	L1TmpfsDir       string
+	L2CASDir         string
+	ViewsDir         string
+	HooksSockPath    string
+	RustArenaHelper  string
+	RemoteStore      storage.Backend
+	Recorder         *telemetry.FlightRecorder
 }
 
 // Manager orchestrates the 3-Tier Kontinue Memory Arena (L1 tmpfs, L2 NVMe 2MiB Blake3 CAS, and L3 ArenaFS FUSE + P2P).
 type Manager struct {
-	cfg ManagerConfig
+	cfg          ManagerConfig
+	pages        *pageClient
+	pageServerID string
 
 	releases    singleflight.Group
 	pins        singleflight.Group
@@ -134,10 +138,14 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		}
 	}
 	m := &Manager{
-		cfg:         cfg,
-		l1Pinned:    make(map[string]string),
-		l2Manifests: make(map[string]*protocol.SnapshotManifest),
-		activeViews: make(map[string]ViewCloser),
+		cfg:          cfg,
+		pageServerID: rand.Text(),
+		l1Pinned:     make(map[string]string),
+		l2Manifests:  make(map[string]*protocol.SnapshotManifest),
+		activeViews:  make(map[string]ViewCloser),
+	}
+	if cfg.PageServerSocket != "" {
+		m.pages = newPageClient(cfg.PageServerSocket)
 	}
 	if cfg.HooksSockPath != "" {
 		if err := m.startHooksUnixServer(cfg.HooksSockPath); err != nil {
@@ -648,48 +656,73 @@ func (m *Manager) PrepareRestoreView(ctx context.Context, snapshotID, viewID str
 		}
 	}
 
-	ckptBytes, metaBytes, loadErr := m.loadCoreArtifacts(ctx, mf)
-	if loadErr != nil {
-		return "", "", nil, 0, loadErr
+	peer := m.originPeer(ctx, mf)
+	if !allLocal && m.pages != nil {
+		// The page server serializes mount and release, including a prepare
+		// whose caller disappeared. Its request record fences late RPCs.
+		identity, err := m.registerPageRequest(viewID, viewDir, snapshotID)
+		if err != nil {
+			return "", "", nil, 0, err
+		}
+		retainedView = true
+		result, err := m.pages.prepare(ctx, viewID, pageRequest{Manifest: mf, Peer: peer, Mountpoint: identity})
+		if err != nil {
+			return "", "", nil, 0, fmt.Errorf("%w: %v", ErrPageServerUnavailable, err)
+		}
+		h := &servedView{client: m.pages, id: viewID, identity: result.Identity}
+		m.trackView(viewDir, h)
+		return viewDir, TierL3ArenaFS, mf, result.Copied, nil
 	}
 
-	stagingPages := filepath.Join(m.cfg.L2CASDir, "staging", viewID, "backing.pages")
+	tier, copiedBytes, err = m.preparePages(ctx, mf, viewDir, peer, allLocal, false)
+	if err != nil {
+		return "", "", nil, 0, err
+	}
+	retainedView = true
+	return viewDir, tier, mf, copiedBytes, nil
+}
+
+func (m *Manager) preparePages(ctx context.Context, mf *protocol.SnapshotManifest, viewDir, peer string, allLocal, requireFUSE bool) (string, int64, error) {
+	ckptBytes, metaBytes, loadErr := m.loadCoreArtifacts(ctx, mf)
+	if loadErr != nil {
+		return "", 0, loadErr
+	}
+
+	stagingPages := filepath.Join(m.cfg.L2CASDir, "staging", filepath.Base(viewDir), "backing.pages")
 	reader, rErr := NewLazyPageReader(LazyReaderOptions{
 		Manifest:       mf,
 		LocalCASDir:    m.cfg.L2CASDir,
 		BackingFile:    stagingPages,
 		RemoteStore:    m.cfg.RemoteStore,
-		OriginPeerAddr: m.originPeer(ctx, mf),
+		OriginPeerAddr: peer,
 		NodeRPC:        m.cfg.NodeRPC,
 		TraceAccess:    true,
 	})
 	if rErr != nil {
-		return "", "", nil, 0, rErr
+		return "", 0, rErr
 	}
 
 	if allLocal {
-		if err = fallbackMaterializeDir(ctx, viewDir, ckptBytes, metaBytes, reader); err != nil {
+		if err := fallbackMaterializeDir(ctx, viewDir, ckptBytes, metaBytes, reader); err != nil {
 			_ = reader.Close()
-			return "", "", nil, 0, err
+			return "", 0, err
 		}
 		_ = reader.Close()
 		m.trackView(viewDir, &plainDirHandle{dir: viewDir})
-		retainedView = true
-		return viewDir, TierL2NVMe, mf, reader.copiedBytes.Load(), nil
+		return TierL2NVMe, reader.copiedBytes.Load(), nil
 	}
 
 	// Tier 3: Cross-node / cold-cache L3 ArenaFS FUSE lazy mount + Hot-Page Prefetcher!
-	closer, mErr := mountArenaFSView(ctx, viewDir, ckptBytes, metaBytes, reader)
+	closer, mErr := mountArenaFSView(ctx, viewDir, ckptBytes, metaBytes, reader, requireFUSE)
 	if mErr != nil {
 		_ = reader.Close()
-		return "", "", nil, 0, mErr
+		return "", 0, mErr
 	}
 	m.trackView(viewDir, closer)
-	retainedView = true
 	if _, plain := closer.(*plainDirHandle); plain {
-		return viewDir, TierL3Materialized, mf, reader.copiedBytes.Load(), nil
+		return TierL3Materialized, reader.copiedBytes.Load(), nil
 	}
-	return viewDir, TierL3ArenaFS, mf, reader.copiedBytes.Load(), nil
+	return TierL3ArenaFS, reader.copiedBytes.Load(), nil
 }
 
 type faultSource interface {

@@ -99,7 +99,14 @@ func (h *fuseViewHandle) Close() error {
 		}
 	}
 	if h.mountDir != "" {
-		return os.RemoveAll(h.mountDir)
+		actual, err := directoryIdentity(h.mountDir)
+		if err != nil || actual == (FileIdentity{}) {
+			return err
+		}
+		if actual != h.mountpoint {
+			return fmt.Errorf("ArenaFS mountpoint changed at %s", h.mountDir)
+		}
+		return os.Remove(h.mountDir)
 	}
 	return nil
 }
@@ -159,10 +166,7 @@ func (n *lazyPagesInode) Read(ctx context.Context, _ fs.FileHandle, dest []byte,
 	return fuse.ReadResultData(dest[:readN]), 0
 }
 
-func mountArenaFSView(ctx context.Context, mountDir string, ckptBytes, metaBytes []byte, reader *LazyPageReader) (ViewCloser, error) {
-	if err := os.MkdirAll(mountDir, 0o700); err != nil {
-		return nil, err
-	}
+func mountArenaFSView(ctx context.Context, mountDir string, ckptBytes, metaBytes []byte, reader *LazyPageReader, requireFUSE bool) (ViewCloser, error) {
 	mountpoint, err := directoryIdentity(mountDir)
 	if err != nil {
 		return nil, err
@@ -180,9 +184,12 @@ func mountArenaFSView(ctx context.Context, mountDir string, ckptBytes, metaBytes
 		},
 	})
 	if err != nil {
+		if requireFUSE {
+			return nil, err
+		}
 		// Graceful fallback inside unprivileged containers lacking /dev/fuse: materialize directly.
 		if wErr := fallbackMaterializeDir(ctx, mountDir, ckptBytes, metaBytes, reader); wErr != nil {
-			return nil, err
+			return nil, wErr
 		}
 		return &plainDirHandle{dir: mountDir, reader: reader}, nil
 	}

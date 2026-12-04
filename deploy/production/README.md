@@ -1,6 +1,6 @@
 # Install Kontinue on Kubernetes
 
-This Helm chart runs the API and gateway behind HTTPS ClusterIP Services and runs one privileged node daemon on each prepared worker. Use one release in `kontinue-system`. Carrier Pods run in `kontinue-sandboxes`. The platform owns the namespaces, runtime, databases, bucket, shared filesystem and credentials independently of the release.
+This Helm chart runs the API and gateway behind HTTPS ClusterIP Services and runs separate privileged controller and ArenaFS paging Pods on each prepared worker. Use one release in `kontinue-system`. Carrier Pods run in `kontinue-sandboxes`. The platform owns the namespaces, runtime, databases, bucket, shared filesystem and credentials independently of the release.
 
 ## Prepare the cluster
 
@@ -69,32 +69,39 @@ helm upgrade --install kontinue deploy/production -n kontinue-system -f site.yam
 kubectl -n kontinue-system get deploy,daemonset,poddisruptionbudget,pods
 ```
 
-Compare the daemon's desired and ready counts with the number of prepared nodes. Check `/readyz` on the API at port 8081 and on the gateway at port 8080 using HTTPS and the corresponding serving CA. The default is two replicas of each. Pods prefer different hostnames and each disruption budget permits one unavailable replica. Configure external routing with HTTPS upstreams and certificate name verification. Size replica counts, resource requests, worker storage and placement for the actual workload.
+Compare each DaemonSet's desired and ready counts with the number of prepared nodes. Check `/readyz` on the API at port 8081 and on the gateway at port 8080 using HTTPS and the corresponding serving CA. The default is two replicas of each. Pods prefer different hostnames and each disruption budget permits one unavailable replica. Configure external routing with HTTPS upstreams and certificate name verification. Size replica counts, resource requests, worker storage and placement for the actual workload.
 
 ### Upgrade workers with active guests
 
-The worker DaemonSet uses `OnDelete`. A Helm upgrade stages the new worker template. Existing worker Pods keep serving their guests until each Pod is replaced. An active ArenaFS mount depends on the daemon serving that mount. Abruptly replacing that daemon can fail the guest. [Node recovery behavior](../../docs/NODE_RECOVERY.md)
+The `kontinued` and `kontinue-arenafs` DaemonSets use `OnDelete`. A Helm upgrade stages both templates. The pager holds the FUSE connections for all cold-restored guests on its node. A controller restart preserves ongoing page reads. A pager restart during background loading can cost a guest its execution. [Node recovery behavior](../../docs/NODE_RECOVERY.md)
 
-Cordon one worker to stop new placements. Allow in-flight creates, template builds, forks and restores to finish. Suspend its running sandboxes and, when continued service is needed, resume them on another compatible worker with the shared store mounted. Confirm tenant commands and volume access on the destination. Check that the source has no remaining active or pending executions before deleting its daemon Pod.
+Cordon one worker and allow pending creates, forks, restores and template builds to settle. Suspend its running sandboxes. Resume them on another compatible worker when continued service is needed and confirm guest commands and shared volume access there. Check the source for execution claims, pager registrations and live mounts before replacing its Pods. Resolve any remaining owners before continuing the upgrade.
 
 ```sh
 set -eu
 kubectl cordon "$NODE"
-# Complete the guest migrations above before replacing the source daemon.
-POD=$(kubectl -n kontinue-system get pod -l app=kontinued --field-selector "spec.nodeName=$NODE" -o jsonpath='{.items[0].metadata.name}')
-kubectl -n kontinue-system exec "$POD" -- sh -ec '
-  cd /var/lib/kontinue-arena/cas/scratch
-  if [ -e ownership ]; then
-    claim=$(find ownership -maxdepth 1 -type f -name "*.json" -print -quit)
-    test -z "$claim"
-  fi'
-kubectl -n kontinue-system delete pod "$POD"
-kubectl -n kontinue-system wait pod -l app=kontinued --field-selector "spec.nodeName=$NODE" --for=create --timeout=2m
-kubectl -n kontinue-system wait pod -l app=kontinued --field-selector "spec.nodeName=$NODE" --for=condition=Ready --timeout=5m
-kubectl -n kontinue-system get pod -l app=kontinued --field-selector "spec.nodeName=$NODE" -o custom-columns='POD:.metadata.name,IMAGE:.spec.containers[0].image,READY:.status.containerStatuses[0].ready'
+# Complete the guest migrations above before advancing.
+worker_pod() {
+  kubectl -n kontinue-system get pod -l "app=$1" --field-selector "spec.nodeName=$NODE" -o jsonpath='{.items[0].metadata.name}'
+}
+kubectl -n kontinue-system exec "$(worker_pod kontinued)" -- sh -ec '
+  cd /var/lib/kontinue-arena/cas
+  for dir in scratch/ownership page-views; do
+    if test -d "$dir"; then
+      claim=$(find "$dir" -maxdepth 1 -type f -name "*.json" -print -quit)
+      test -z "$claim"
+    fi
+  done
+  awk "/ - fuse[.]arenafs / {exit 1}" /proc/self/mountinfo'
+for daemon in kontinue-arenafs kontinued; do
+  kubectl -n kontinue-system delete pod "$(worker_pod "$daemon")"
+  kubectl -n kontinue-system wait pod -l "app=$daemon" --field-selector "spec.nodeName=$NODE" --for=create --timeout=2m
+  kubectl -n kontinue-system wait pod -l "app=$daemon" --field-selector "spec.nodeName=$NODE" --for=condition=Ready --timeout=5m
+  kubectl -n kontinue-system get pod "$(worker_pod "$daemon")" -o custom-columns='POD:.metadata.name,IMAGE:.spec.containers[0].image,READY:.status.containerStatuses[0].ready'
+done
 ```
 
-Check that the replacement Pod uses the expected image digest and reports the configured volume store. Uncordon the healthy worker, then repeat for the next node. After all replacements, the DaemonSet's `status.updatedNumberScheduled` and `status.numberReady` must both equal `status.desiredNumberScheduled`. Allow spare capacity for guests during the upgrade.
+Check that both replacements use the expected digest and that the controller reports the configured volume store. Uncordon the healthy worker, then repeat for the next node. After all replacements, each DaemonSet's `status.updatedNumberScheduled` and `status.numberReady` must equal `status.desiredNumberScheduled`. Allow spare capacity for guests during the upgrade.
 
 ### Route application previews
 

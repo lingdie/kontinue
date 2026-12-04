@@ -2,7 +2,7 @@ FROM alpine:3.20
 
 ARG BINARY_PATH
 RUN apk add --no-cache ca-certificates util-linux fuse3 iproute2
-RUN if [ "${BINARY_PATH##*/}" = "kontinued" ]; then apk add --no-cache nftables; fi
+RUN if [ "${BINARY_PATH##*/}" = "kontinued" ]; then apk add --no-cache nftables curl; fi
 
 COPY ${BINARY_PATH} /usr/local/bin/service
 RUN chmod +x /usr/local/bin/service

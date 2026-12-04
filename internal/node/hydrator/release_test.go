@@ -167,7 +167,7 @@ func TestReleaseRetryFinishesClaimAfterReceiptWasPersisted(t *testing.T) {
 	}
 
 	restarted := NewService(cfg)
-	if err := restarted.Recover(ctx); err != nil {
+	if err := recoverAndWait(ctx, restarted); err != nil {
 		t.Fatal(err)
 	}
 	req.ReuseSlot = true // Replay the original response even if the retry changes this flag.
@@ -214,7 +214,7 @@ func TestRecoverFinishesReleaseClaimWithoutReceipt(t *testing.T) {
 	}
 
 	restarted := NewService(cfg)
-	if err := restarted.Recover(ctx); err != nil {
+	if err := recoverAndWait(ctx, restarted); err != nil {
 		t.Fatal(err)
 	}
 	if len(driver.stopped) != 1 || driver.stopped[0] != claim.ContainerID {
