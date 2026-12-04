@@ -169,8 +169,14 @@ func main() {
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
+		memoryProbeFailed := false
 		publish := func() {
 			svc.RefreshOwnership(ctx)
+			memory, err := probe.ReadMemoryStats("/proc/meminfo")
+			if err != nil && !memoryProbeFailed {
+				log.Printf("node memory sample unavailable: %v", err)
+			}
+			memoryProbeFailed = err != nil
 			l1, l2 := arenaMgr.Inventory()
 			_ = catalog.UpsertNodeHeartbeat(ctx, protocol.NodeHeartbeat{
 				NodeID:            *nodeID,
@@ -179,8 +185,8 @@ func main() {
 				P2PAddr:           advertiseGRPC,
 				KubeletPort:       10250,
 				FilesystemRestore: true, // This daemon uses the standalone gVisor driver.
-				TotalMemBytes:     16 << 30,
-				FreeMemBytes:      12 << 30,
+				TotalMemBytes:     memory.TotalBytes,
+				FreeMemBytes:      memory.AvailableBytes,
 				ActiveSandboxes:   svc.ActiveCount(),
 				L1Snapshots:       l1,
 				L2Snapshots:       l2,

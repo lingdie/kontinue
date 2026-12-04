@@ -245,8 +245,8 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 }
 
 func memoryHeadroomScore(n protocol.NodeHeartbeat) float64 {
-	if n.TotalMemBytes <= 0 {
-		return 50.0
+	if n.TotalMemBytes <= 0 || n.FreeMemBytes < 0 || n.FreeMemBytes > n.TotalMemBytes {
+		return -1 // Keep unknown capacity behind measured nodes at the same snapshot locality.
 	}
 	return (float64(n.FreeMemBytes) / float64(n.TotalMemBytes)) * 100.0
 }

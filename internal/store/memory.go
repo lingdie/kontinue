@@ -422,16 +422,34 @@ func (m *MemoryMetadataStore) ListSandboxesToSweep(_ context.Context) ([]Sandbox
 func (m *MemoryMetadataStore) DeleteSandbox(_ context.Context, sandboxID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if sb, ok := m.sandboxes[sandboxID]; ok {
-		m.deleteReceipts[[2]string{sandboxID, ownerID(sb.TenantID)}] = time.Now().Add(SandboxDeleteReceiptTTL)
+	m.deleteSandboxLocked(sandboxID)
+	return nil
+}
+
+func (m *MemoryMetadataStore) DeleteSandboxWithEvent(_ context.Context, id string, event WebhookEvent) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tenant, ok := m.deleteSandboxLocked(id)
+	if !ok {
+		return false, nil
 	}
+	return m.enqueueWebhookLocked(tenant, event.ID, event.Type, event.Payload), nil
+}
+
+func (m *MemoryMetadataStore) deleteSandboxLocked(sandboxID string) (string, bool) {
+	sb, ok := m.sandboxes[sandboxID]
+	if !ok {
+		return "", false
+	}
+	tenant := ownerID(sb.TenantID)
+	m.deleteReceipts[[2]string{sandboxID, tenant}] = time.Now().Add(SandboxDeleteReceiptTTL)
 	delete(m.sandboxes, sandboxID)
 	for key := range m.forkReceipts {
 		if key[0] == sandboxID {
 			delete(m.forkReceipts, key)
 		}
 	}
-	return nil
+	return tenant, true
 }
 
 func (m *MemoryMetadataStore) HasSandboxDeleteReceipt(_ context.Context, id, tenant string) (bool, error) {

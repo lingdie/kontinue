@@ -189,6 +189,10 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 		return nil, fmt.Errorf("unexpected activation result for slot %s", p.Slot.SlotID)
 	}
 	sb.PodIP = result.PodIP
+	sb.RestoreMode = result.RestoreMode
+	if sb.RestoreMode == "" {
+		sb.RestoreMode = p.RestoreMode // Older workers may omit the result field.
+	}
 	sb.ArenaTier = result.ArenaTier
 	sb.RestoreViewCopiedBytes = result.RestoreViewCopiedBytes
 	sb.OriginNodeID = sb.CurrentNodeID

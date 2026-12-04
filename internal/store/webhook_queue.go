@@ -21,12 +21,14 @@ func webhookSelectors(eventType string) []string {
 	return selectors
 }
 
-func (s *PostgresMetadataStore) EnqueueWebhookEvent(ctx context.Context, tenant, eventID, eventType string, payload []byte) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `
+const enqueueWebhookSQL = `
 		INSERT INTO kt_webhook_deliveries (webhook_id, event_id, payload)
 		SELECT webhook_id, $2, $3 FROM kt_webhooks
 		WHERE tenant_id = $1 AND events_json ?| $4::text[] FOR KEY SHARE
-		ON CONFLICT DO NOTHING`, tenant, eventID, payload, webhookSelectors(eventType))
+		ON CONFLICT DO NOTHING`
+
+func (s *PostgresMetadataStore) EnqueueWebhookEvent(ctx context.Context, tenant, eventID, eventType string, payload []byte) (bool, error) {
+	tag, err := s.pool.Exec(ctx, enqueueWebhookSQL, tenant, eventID, payload, webhookSelectors(eventType))
 	return tag.RowsAffected() > 0, err
 }
 
@@ -73,6 +75,10 @@ type queuedWebhook struct {
 func (m *MemoryMetadataStore) EnqueueWebhookEvent(_ context.Context, tenant, eventID, eventType string, payload []byte) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.enqueueWebhookLocked(tenant, eventID, eventType, payload), nil
+}
+
+func (m *MemoryMetadataStore) enqueueWebhookLocked(tenant, eventID, eventType string, payload []byte) bool {
 	added := false
 	selectors := webhookSelectors(eventType)
 	now := time.Now()
@@ -88,7 +94,7 @@ func (m *MemoryMetadataStore) EnqueueWebhookEvent(_ context.Context, tenant, eve
 			added = true
 		}
 	}
-	return added, nil
+	return added
 }
 
 func (m *MemoryMetadataStore) ClaimWebhookDelivery(_ context.Context, lease time.Duration) (*WebhookDelivery, error) {

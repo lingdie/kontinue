@@ -149,9 +149,14 @@ type webhookEvent struct {
 	Data      any       `json:"data"`
 }
 
-func (s *Server) emitWebhookEvent(ctx context.Context, tenant, eventType string, data any) {
+func encodeWebhookEvent(eventType string, data any) (store.WebhookEvent, error) {
 	event := webhookEvent{ID: "evt-" + randHex(12), Type: eventType, CreatedAt: time.Now().UTC(), Data: data}
 	payload, err := json.Marshal(event)
+	return store.WebhookEvent{ID: event.ID, Type: event.Type, Payload: payload}, err
+}
+
+func (s *Server) emitWebhookEvent(ctx context.Context, tenant, eventType string, data any) {
+	event, err := encodeWebhookEvent(eventType, data)
 	if err != nil {
 		log.Printf("encode webhook event %s: %v", event.ID, err)
 		return
@@ -159,16 +164,20 @@ func (s *Server) emitWebhookEvent(ctx context.Context, tenant, eventType string,
 	// A client disconnect after the lifecycle write must not cancel enqueue.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	added, err := s.cfg.Meta.EnqueueWebhookEvent(ctx, tenant, event.ID, event.Type, payload)
+	added, err := s.cfg.Meta.EnqueueWebhookEvent(ctx, tenant, event.ID, event.Type, event.Payload)
 	if err != nil {
 		log.Printf("enqueue webhook event %s: %v", event.ID, err)
 		return
 	}
 	if added {
-		select {
-		case s.webhookWake <- struct{}{}:
-		default:
-		}
+		s.wakeWebhookWorker()
+	}
+}
+
+func (s *Server) wakeWebhookWorker() {
+	select {
+	case s.webhookWake <- struct{}{}:
+	default:
 	}
 }
 

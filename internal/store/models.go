@@ -158,6 +158,7 @@ type SandboxRecord struct {
 	CarrierPodName              string                 `json:"carrierPodName,omitempty"`
 	PodIP                       string                 `json:"podIp,omitempty"`
 	PoolAllocation              string                 `json:"poolAllocation,omitempty"`
+	RestoreMode                 string                 `json:"restoreMode,omitempty"`
 	AccessToken                 string                 `json:"accessToken,omitempty"`
 	BootstrapToken              string                 `json:"bootstrapToken,omitempty"`
 	EnvVars                     map[string]string      `json:"envVars,omitempty"`
@@ -189,6 +190,12 @@ type WebhookRecord struct {
 	Secret    string    `json:"-"`
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+// WebhookEvent contains the immutable bytes shared by all matching subscriptions.
+type WebhookEvent struct {
+	ID, Type string
+	Payload  []byte
 }
 
 // WebhookDelivery is a leased attempt. Generation fences acknowledgements from
@@ -233,6 +240,7 @@ type MetadataStore interface {
 	SaveSandbox(ctx context.Context, sbx *SandboxRecord) error
 	ListSandboxesToSweep(ctx context.Context) ([]SandboxRecord, error)
 	DeleteSandbox(ctx context.Context, sandboxID string) error
+	DeleteSandboxWithEvent(ctx context.Context, sandboxID string, event WebhookEvent) (queued bool, err error)
 	HasSandboxDeleteReceipt(ctx context.Context, sandboxID, tenant string) (bool, error)
 	PruneSandboxDeleteReceipts(ctx context.Context) error
 

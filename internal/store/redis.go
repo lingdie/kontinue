@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"time"
 
@@ -383,24 +384,45 @@ func (c *RedisRuntimeCatalog) UpsertNodeHeartbeat(ctx context.Context, hb protoc
 	return err
 }
 
+// Read and prune each batch atomically with UpsertNodeHeartbeat's transaction.
+// A fresh heartbeat cannot arrive between checking expiry and removing membership.
+var luaListNodeBatch = redis.NewScript(`
+local values = redis.call("MGET", unpack(KEYS, 2))
+local live, expired = {}, {}
+for i, value in ipairs(values) do
+    if value then
+        live[#live+1] = value
+    else
+        expired[#expired+1] = ARGV[i]
+    end
+end
+if #expired > 0 then redis.call("SREM", KEYS[1], unpack(expired)) end
+return live
+`)
+
 func (c *RedisRuntimeCatalog) ListHealthyNodes(ctx context.Context) ([]protocol.NodeHeartbeat, error) {
 	ids, err := c.rdb.SMembers(ctx, protocol.RedisPrefixNodeSet).Result()
 	if err != nil {
 		return nil, err
 	}
 	var out []protocol.NodeHeartbeat
-	for _, id := range ids {
-		raw, gErr := c.rdb.Get(ctx, protocol.NodeStatusKey(id)).Bytes()
-		if errors.Is(gErr, redis.Nil) {
-			_ = c.rdb.SRem(ctx, protocol.RedisPrefixNodeSet, id).Err()
-			continue
+	for batch := range slices.Chunk(ids, 256) {
+		keys := make([]string, 1, len(batch)+1)
+		keys[0] = protocol.RedisPrefixNodeSet
+		args := make([]any, 0, len(batch))
+		for _, id := range batch {
+			keys = append(keys, protocol.NodeStatusKey(id))
+			args = append(args, id)
 		}
-		if gErr != nil {
-			continue
+		raw, err := luaListNodeBatch.Run(ctx, c.rdb, keys, args...).StringSlice()
+		if err != nil {
+			return nil, err
 		}
-		var hb protocol.NodeHeartbeat
-		if json.Unmarshal(raw, &hb) == nil {
-			out = append(out, hb)
+		for _, value := range raw {
+			var hb protocol.NodeHeartbeat
+			if json.Unmarshal([]byte(value), &hb) == nil {
+				out = append(out, hb)
+			}
 		}
 	}
 	return out, nil

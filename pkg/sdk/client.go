@@ -34,6 +34,7 @@ func (e *APIError) Error() string {
 }
 
 type Sandbox struct {
+	RestoreMode        string                 `json:"restoreMode,omitempty"`
 	SandboxID          string                 `json:"sandboxId"`
 	TemplateID         string                 `json:"templateId,omitempty"`
 	SnapshotID         string                 `json:"activeSnapshotId,omitempty"`

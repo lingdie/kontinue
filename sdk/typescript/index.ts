@@ -26,6 +26,7 @@ export type SandboxInfo = {
   sandboxId: string
   templateId?: string
   activeSnapshotId?: string
+  restoreMode?: "memory" | "filesystem-only" | "cold"
   baseImage?: string
   tier?: string
   state: string

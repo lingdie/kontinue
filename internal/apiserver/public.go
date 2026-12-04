@@ -30,6 +30,7 @@ type sandboxResponse struct {
 	CarrierPodName              string                 `json:"carrierPodName,omitempty"`
 	PodIP                       string                 `json:"podIp,omitempty"`
 	PoolAllocation              string                 `json:"poolAllocation,omitempty"`
+	RestoreMode                 string                 `json:"restoreMode,omitempty"`
 	IdleTimeoutSeconds          int64                  `json:"idleTimeoutSeconds"`
 	CPUMillis                   int64                  `json:"cpuMillis,omitempty"`
 	MemoryBytes                 int64                  `json:"memoryBytes,omitempty"`
@@ -59,6 +60,7 @@ func publicSandbox(r *store.SandboxRecord) sandboxResponse {
 		CarrierPodName:              r.CarrierPodName,
 		PodIP:                       r.PodIP,
 		PoolAllocation:              r.PoolAllocation,
+		RestoreMode:                 r.RestoreMode,
 		IdleTimeoutSeconds:          r.IdleTimeoutSeconds,
 		CPUMillis:                   r.CPUMillis,
 		MemoryBytes:                 r.MemoryBytes,

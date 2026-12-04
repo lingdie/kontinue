@@ -679,13 +679,33 @@ func (s *PostgresMetadataStore) ListSandboxesToSweep(ctx context.Context) ([]San
 	return out, rows.Err()
 }
 
-func (s *PostgresMetadataStore) DeleteSandbox(ctx context.Context, sandboxID string) error {
-	_, err := s.pool.Exec(ctx, `WITH deleted AS (
+const deleteSandboxSQL = `WITH deleted AS (
 		DELETE FROM kt_sandboxes WHERE sandbox_id=$1 RETURNING sandbox_id, payload_json->>'tenantId' AS owner
 	) INSERT INTO kt_sandbox_delete_receipts (sandbox_id, tenant_id, expires_at)
 	SELECT sandbox_id, COALESCE(NULLIF(owner,''),'local'), now() + $2 * interval '1 second' FROM deleted
-	ON CONFLICT (sandbox_id, tenant_id) DO UPDATE SET expires_at = EXCLUDED.expires_at`, sandboxID, int64(SandboxDeleteReceiptTTL/time.Second))
+	ON CONFLICT (sandbox_id, tenant_id) DO UPDATE SET expires_at = EXCLUDED.expires_at`
+
+func (s *PostgresMetadataStore) DeleteSandbox(ctx context.Context, sandboxID string) error {
+	_, err := s.pool.Exec(ctx, deleteSandboxSQL, sandboxID, int64(SandboxDeleteReceiptTTL/time.Second))
 	return err
+}
+
+func (s *PostgresMetadataStore) DeleteSandboxWithEvent(ctx context.Context, id string, event WebhookEvent) (bool, error) {
+	var queued bool
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var tenant string
+		err := tx.QueryRow(ctx, deleteSandboxSQL+" RETURNING tenant_id", id, int64(SandboxDeleteReceiptTTL/time.Second)).Scan(&tenant)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, enqueueWebhookSQL, tenant, event.ID, event.Payload, webhookSelectors(event.Type))
+		queued = tag.RowsAffected() > 0
+		return err
+	})
+	return queued && err == nil, err
 }
 
 func (s *PostgresMetadataStore) HasSandboxDeleteReceipt(ctx context.Context, id, tenant string) (bool, error) {

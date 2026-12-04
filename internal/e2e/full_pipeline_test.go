@@ -500,6 +500,9 @@ func TestFullPolyglotPipeline_GoldenTemplate_Clone_Fork_Suspend_CrossNodeP2PResu
 	_ = json.NewDecoder(cResp.Body).Decode(&sbx)
 	_ = cResp.Body.Close()
 
+	if sbx.RestoreMode != protocol.RestoreModeMemory {
+		t.Fatalf("template clone restore mode = %q", sbx.RestoreMode)
+	}
 	if sbx.AccessToken == "" || sbx.BootstrapToken != "" || len(sbx.EnvVars) > 0 {
 		t.Fatal("unexpected credentials in create response")
 	}
@@ -698,6 +701,9 @@ func TestFullPolyglotPipeline_GoldenTemplate_Clone_Fork_Suspend_CrossNodeP2PResu
 	resumedSbx, err := meta.GetSandbox(ctx, sbx.SandboxID)
 	if err != nil {
 		t.Fatalf("GetSandbox: %v", err)
+	}
+	if resumedSbx.RestoreMode != protocol.RestoreModeMemory {
+		t.Fatalf("stored resume mode = %q", resumedSbx.RestoreMode)
 	}
 	if resumedSbx.ExecutionID != 2 || resumedSbx.CurrentNodeID != "worker-node-b" {
 		t.Fatalf("expected singleflight resume to executionId=2 on worker-node-b, got exec=%d node=%s",

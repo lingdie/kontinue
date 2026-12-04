@@ -615,8 +615,8 @@ func (s *Server) handleSandboxActions(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, http.StatusOK, publicSandbox(sbx))
 		case http.MethodDelete:
-			sbx, err := s.deleteSandbox(r.Context(), sandboxID)
-			if (sbx == nil && err == nil) || errors.Is(err, errOtherTenant) {
+			deleted, err := s.deleteSandbox(r.Context(), sandboxID)
+			if (!deleted && err == nil) || errors.Is(err, errOtherTenant) {
 				// A retry after the sweeper commits deletion succeeds for its owner.
 				// A same-name sandbox owned by someone else stays undisclosed.
 				found, lookupErr := s.cfg.Meta.HasSandboxDeleteReceipt(r.Context(), sandboxID, tenantID(r.Context()))
@@ -631,9 +631,6 @@ func (s *Server) handleSandboxActions(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				writeLifecycleError(w, r, err)
 				return
-			}
-			if sbx != nil {
-				s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "sandbox.deleted", publicSandbox(sbx))
 			}
 			w.WriteHeader(http.StatusNoContent)
 		default:
@@ -1273,60 +1270,69 @@ func (s *Server) DeleteSandbox(ctx context.Context, sandboxID string) error {
 	return err
 }
 
-func (s *Server) deleteSandbox(ctx context.Context, sandboxID string) (*store.SandboxRecord, error) {
+func (s *Server) deleteSandbox(ctx context.Context, sandboxID string) (bool, error) {
 	unlock, err := s.lockExecution(ctx, sandboxID)
 	if errors.Is(err, store.ErrTransitionLocked) {
 		// Only a tenant that can see this sandbox may observe a busy lifecycle.
 		if _, lookupErr := s.sandbox(ctx, sandboxID); lookupErr != nil {
 			if errors.Is(lookupErr, store.ErrNotFound) {
-				return nil, nil
+				return false, nil
 			}
-			return nil, lookupErr
+			return false, lookupErr
 		}
 	}
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	defer unlock()
 	sbx, err := s.sandbox(ctx, sandboxID)
 	if errors.Is(err, store.ErrNotFound) {
-		return nil, nil
+		return false, nil
 	}
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	if sbx.PendingFork != nil && sbx.State != store.SandboxStateFailed {
-		return nil, store.ErrTransitionLocked
+		return false, store.ErrTransitionLocked
 	}
 	observed := *sbx
 	if sbx.State != store.SandboxStateDeleting {
 		sbx.State = store.SandboxStateDeleting
 		if err := s.cfg.Meta.SaveSandbox(ctx, sbx); err != nil {
-			return nil, err
+			return false, err
 		}
 	}
-	if err := s.finishDelete(ctx, sbx); err != nil {
-		return nil, err
+	if err := s.finishDelete(ctx, sbx, &observed); err != nil {
+		return false, err
 	}
-	return &observed, nil
+	return true, nil
 }
 
 // finishDelete runs with the lifecycle lock and can replay a node release receipt.
-func (s *Server) finishDelete(ctx context.Context, sbx *store.SandboxRecord) error {
+func (s *Server) finishDelete(ctx context.Context, sbx, observed *store.SandboxRecord) error {
+	if err := s.releaseForDeletion(ctx, sbx); err != nil {
+		return err
+	}
+	event, err := encodeWebhookEvent("sandbox.deleted", publicSandbox(observed))
+	if err != nil {
+		return err
+	}
+	added, err := s.cfg.Meta.DeleteSandboxWithEvent(ctx, sbx.SandboxID, event)
+	if added {
+		s.wakeWebhookWorker()
+	}
+	return err
+}
+
+func (s *Server) releaseForDeletion(ctx context.Context, sbx *store.SandboxRecord) error {
 	if sbx.PendingPlacement != nil {
 		if sbx.PendingPlacement.HydrationStarted {
 			if err := s.cfg.Catalog.FinishReservation(ctx, sbx.LifecycleID, false); err != nil {
 				return err
 			}
-			if err := s.releasePendingPlacement(ctx, sbx); err != nil {
-				return err
-			}
-			return s.cfg.Meta.DeleteSandbox(ctx, sbx.SandboxID)
+			return s.releasePendingPlacement(ctx, sbx)
 		}
-		if err := s.cfg.Catalog.FinishReservation(ctx, sbx.LifecycleID, true); err != nil {
-			return err
-		}
-		return s.cfg.Meta.DeleteSandbox(ctx, sbx.SandboxID)
+		return s.cfg.Catalog.FinishReservation(ctx, sbx.LifecycleID, true)
 	}
 	if err := s.cfg.Catalog.FinishReservation(ctx, sbx.LifecycleID, sbx.CurrentSlotID == ""); err != nil {
 		return err
@@ -1339,10 +1345,7 @@ func (s *Server) finishDelete(ctx context.Context, sbx *store.SandboxRecord) err
 			return err
 		}
 	}
-	if err := s.supersedeDeleteSnapshots(ctx, sbx); err != nil {
-		return err
-	}
-	return s.cfg.Meta.DeleteSandbox(ctx, sbx.SandboxID)
+	return s.supersedeDeleteSnapshots(ctx, sbx)
 }
 
 func (s *Server) supersedeDeleteSnapshots(ctx context.Context, sbx *store.SandboxRecord) error {
@@ -1500,7 +1503,7 @@ func (s *Server) reconcileDelete(ctx context.Context, observed *store.SandboxRec
 	defer unlock()
 	current, err := s.cfg.Meta.GetSandbox(ctx, observed.SandboxID)
 	if err == nil && current.State == store.SandboxStateDeleting && current.LifecycleID == observed.LifecycleID && current.ExecutionID == observed.ExecutionID {
-		if err := s.finishDelete(ctx, current); err != nil {
+		if err := s.finishDelete(ctx, current, current); err != nil {
 			log.Printf("reconcile delete %s: %v", current.SandboxID, err)
 		}
 	}
