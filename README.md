@@ -74,8 +74,12 @@ The separate `kontinue-landing` repository hosts the English and Chinese landing
 | `crates/kontinue-arena` | Rust snapshot chunk helper |
 | `sdk/python` | Python SDK and PTY tests |
 | `sdk/typescript` | TypeScript SDK entry point and PTY e2e test |
-| `deploy` | Kind development manifests |
+| `deploy` | Kubernetes platform permissions, Helm chart and Kind development manifests |
 | `hack` | Kind setup, deployment, e2e, benchmark, and recovery scripts |
+
+## Kubernetes installation
+
+For an installation using external PostgreSQL, Redis and S3-compatible storage, prepare the workers, trust bundles and credentials, then install the Helm chart. [Kubernetes installation guide](deploy/production/README.md)
 
 ## Local Kind cluster
 

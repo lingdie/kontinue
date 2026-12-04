@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"log"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -38,6 +40,8 @@ func main() {
 		nodeIP        = flag.String("node-ip", os.Getenv("NODE_IP"), "Node routable IP")
 		grpcListen    = flag.String("grpc-listen", ":9090", "NodeControl & P2P gRPC listen address")
 		httpListen    = flag.String("http-listen", ":8082", "Health & /debug/traces HTTP listen address")
+		httpCert      = config.EnvString(flag.CommandLine, "http-cert-file", "PEM certificate chain for HTTPS", "KONTINUE_HTTP_CERT_FILE")
+		httpKey       = config.EnvString(flag.CommandLine, "http-key-file", "PEM private key for HTTPS", "KONTINUE_HTTP_KEY_FILE")
 		criSock       = flag.String("containerd-sock", "/run/containerd/containerd.sock", "Upstream containerd socket")
 		shimAdminSock = flag.String("shim-admin-sock", "/run/kontinue/cri-shim-admin.sock", "kontinue-cri-shim admin socket")
 		hooksSock     = flag.String("arena-hooks-sock", "/run/kontinue/arena-hooks.sock", "Unix socket for kontinue-runsc callbacks")
@@ -54,6 +58,10 @@ func main() {
 		localCASRoot  = flag.String("local-cas-fallback", "/var/lib/kontinue-arena/remote-cas", "Fallback shared CAS directory")
 	)
 	flag.Parse()
+	serverTLS, err := config.HTTPServerTLS(*httpCert, *httpKey)
+	if err != nil {
+		log.Fatalf("configure HTTPS listener: %v", err)
+	}
 	catalog, err := store.OpenRuntimeCatalog(*redisAddr, *allowMemory)
 	if err != nil {
 		log.Fatalf("configure runtime catalog: %v", err)
@@ -89,11 +97,21 @@ func main() {
 		log.Fatalf("configure snapshot storage: %v", err)
 	}
 
-	_, port, err := net.SplitHostPort(*grpcListen)
+	// Bind both endpoints before reconciling guests or advertising capacity.
+	grpcLis, err := net.Listen("tcp", *grpcListen)
 	if err != nil {
-		log.Fatalf("parse node RPC listen address: %v", err)
+		log.Fatalf("listen gRPC %s: %v", *grpcListen, err)
 	}
-	advertiseGRPC := net.JoinHostPort(*nodeIP, port)
+	defer grpcLis.Close()
+	httpLis, err := net.Listen("tcp", *httpListen)
+	if err != nil {
+		log.Fatalf("listen HTTP %s: %v", *httpListen, err)
+	}
+	defer httpLis.Close()
+	if serverTLS != nil {
+		httpLis = tls.NewListener(httpLis, serverTLS)
+	}
+	advertiseGRPC := net.JoinHostPort(*nodeIP, strconv.Itoa(grpcLis.Addr().(*net.TCPAddr).Port))
 	scratch := filepath.Join(*l2Dir, "scratch")
 	lock, err := hydrator.LockNodeState(scratch)
 	if err != nil {
@@ -169,10 +187,6 @@ func main() {
 	}
 	watcher.Start(ctx)
 
-	grpcLis, err := net.Listen("tcp", *grpcListen)
-	if err != nil {
-		log.Fatalf("listen gRPC %s: %v", *grpcListen, err)
-	}
 	rpcOptions := append(nodeRPC.ServerOptions(),
 		grpc.UnaryInterceptor(telemetry.UnaryServerInterceptor("kontinued")),
 		grpc.StreamInterceptor(telemetry.StreamServerInterceptor("kontinued")),
@@ -199,7 +213,7 @@ func main() {
 		_, _ = w.Write([]byte("ok"))
 	})
 	mux.HandleFunc(protocol.PathDebugTraces, telemetry.OperatorCredentialsFromEnv().Handler(prov.Recorder()))
-	httpSrv := &http.Server{Addr: *httpListen, Handler: mux}
+	httpSrv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 
 	// Periodic node heartbeat reporting L1/L2 cache inventory and CPU compatibility fingerprint.
 	go func() {
@@ -246,9 +260,13 @@ func main() {
 		}
 	}()
 
-	go func() { _ = httpSrv.ListenAndServe() }()
 	go func() {
-		log.Printf("kontinued started on gRPC %s, HTTP %s (arch=%s cpuProfile=%s)", *grpcListen, *httpListen, fp.Architecture, fp.CPUProfileHash)
+		if err := httpSrv.Serve(httpLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("HTTP serve: %v", err)
+		}
+	}()
+	go func() {
+		log.Printf("kontinued started on gRPC %s, HTTP %s (arch=%s cpuProfile=%s)", grpcLis.Addr(), httpLis.Addr(), fp.Architecture, fp.CPUProfileHash)
 		if err := grpcSrv.Serve(grpcLis); err != nil {
 			log.Fatalf("grpc serve: %v", err)
 		}

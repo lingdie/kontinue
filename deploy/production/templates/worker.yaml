@@ -1,0 +1,97 @@
+{{- $labels := dict "name" "kontinued" "release" .Release.Name }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kontinue-carrier-egress
+data:
+  policy.json: {{ .Values.worker.egressPolicy | mustToJson | quote }}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kontinued
+spec:
+  selector:
+    matchLabels: {{- include "kontinue.labels" $labels | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "kontinue.labels" $labels | nindent 8 }}
+    spec:
+      serviceAccountName: {{ .Values.worker.serviceAccountName | quote }}
+      automountServiceAccountToken: false
+      hostPID: true
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      nodeSelector:
+        kontinue.sh/memory-ckpt-ready: "true"
+      tolerations:
+        - {key: dedicated, operator: Equal, value: kontinue-sandbox, effect: NoSchedule}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: kontinued
+          image: {{ .Values.images.worker | quote }}
+          securityContext: {privileged: true}
+          resources: {{- toYaml .Values.worker.resources | nindent 12 }}
+          args:
+            - --egress-policy-file=/etc/kontinue/egress/policy.json
+            - {{ printf "--volume-root-dir=%s" .Values.worker.sharedVolumeRoot | quote }}
+          env:
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            - name: NODE_IP
+              valueFrom: {fieldRef: {fieldPath: status.hostIP}}
+            - name: KONTINUE_HOST_NSENTER
+              value: "true"
+            - name: KONTINUE_HTTP_CERT_FILE
+              value: /etc/kontinue/rpc/tls.crt
+            - name: KONTINUE_HTTP_KEY_FILE
+              value: /etc/kontinue/rpc/tls.key
+            {{- include "kontinue.redisEnv" . | nindent 12 }}
+            {{- include "kontinue.storageEnv" . | nindent 12 }}
+          ports:
+            - {name: rpc, containerPort: 9090}
+            - {name: health, containerPort: 8082}
+          readinessProbe:
+            httpGet: {scheme: HTTPS, path: /readyz, port: health}
+            timeoutSeconds: 2
+            periodSeconds: 2
+          volumeMounts:
+            {{- include "kontinue.commonMounts" . | nindent 12 }}
+            {{- include "kontinue.storageMounts" . | nindent 12 }}
+            - {name: egress, mountPath: /etc/kontinue/egress, readOnly: true}
+            - {name: cri, mountPath: /run/containerd/containerd.sock}
+            - {name: run, mountPath: /run/kontinue}
+            - {name: l1, mountPath: /run/kontinue-arena/l1-tmpfs}
+            - {name: arena, mountPath: /var/lib/kontinue-arena, mountPropagation: Bidirectional}
+            - {name: volumes, mountPath: {{ .Values.worker.sharedVolumeRoot | quote }}}
+            - {name: checkpoints, mountPath: /var/lib/kubelet/checkpoints}
+            - {name: helper, mountPath: /usr/local/bin/kontinue-arena-helper, readOnly: true}
+            - {name: runsc, mountPath: /usr/local/bin/kontinue-runsc, readOnly: true}
+            - {name: fuse, mountPath: /dev/fuse}
+      volumes:
+        {{- include "kontinue.commonVolumes" . | nindent 8 }}
+        {{- include "kontinue.s3Volume" . | nindent 8 }}
+        - name: rpc-identity
+          hostPath: {path: {{ .Values.worker.rpcIdentityDirectory | quote }}, type: Directory}
+        - name: egress
+          configMap: {name: kontinue-carrier-egress}
+        - name: cri
+          hostPath: {path: /run/containerd/containerd.sock, type: Socket}
+        - name: run
+          hostPath: {path: /run/kontinue, type: Directory}
+        - name: l1
+          hostPath: {path: /run/kontinue-arena/l1-tmpfs, type: Directory}
+        - name: arena
+          hostPath: {path: /var/lib/kontinue-arena, type: Directory}
+        - name: volumes
+          hostPath: {path: {{ .Values.worker.sharedVolumeRoot | quote }}, type: Directory}
+        - name: checkpoints
+          hostPath: {path: /var/lib/kubelet/checkpoints, type: DirectoryOrCreate}
+        - name: helper
+          hostPath: {path: /usr/local/bin/kontinue-arena-helper, type: File}
+        - name: runsc
+          hostPath: {path: /usr/local/bin/kontinue-runsc, type: File}
+        - name: fuse
+          hostPath: {path: /dev/fuse, type: CharDevice}

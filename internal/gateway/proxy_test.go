@@ -15,6 +15,39 @@ import (
 	"golang.org/x/net/websocket"
 )
 
+func TestSandboxPreviewDomain(t *testing.T) {
+	g := NewGateway(Config{BaseDomain: "preview.example"})
+	for _, tc := range []struct {
+		host     string
+		wantID   string
+		wantPort int
+	}{
+		{"8000-build-17.preview.example", "build-17", 8000},
+		{"443-build-17.PREVIEW.EXAMPLE.:8443", "build-17", 443},
+		{"8000-build-17.another.example", "", protocol.DefaultKtdPort},
+		{"8000-build-17.region.preview.example", "", protocol.DefaultKtdPort},
+		{"8000-build-17", "", protocol.DefaultKtdPort},
+		{"65536-build-17.preview.example", "", protocol.DefaultKtdPort},
+		{"0-build-17.preview.example", "", protocol.DefaultKtdPort},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Host = tc.host
+		if id, port := g.resolveTarget(r); id != tc.wantID || port != tc.wantPort {
+			t.Errorf("resolve %q = (%q, %d), want (%q, %d)", tc.host, id, port, tc.wantID, tc.wantPort)
+		}
+	}
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Host = "8000-build-17.preview.example"
+	headersOnly := NewGateway(Config{})
+	if id, _ := headersOnly.resolveTarget(r); id != "" {
+		t.Fatal("preview resolved without a configured domain")
+	}
+	r.Header.Set(protocol.HeaderKontinueSandboxID, "sdk-guest")
+	if id, port := headersOnly.resolveTarget(r); id != "sdk-guest" || port != protocol.DefaultKtdPort {
+		t.Fatalf("explicit sandbox target = (%q, %d)", id, port)
+	}
+}
+
 type failedAdmissionCatalog struct {
 	store.RuntimeCatalog
 	err error

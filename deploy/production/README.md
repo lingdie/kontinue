@@ -1,0 +1,74 @@
+# Install Kontinue on Kubernetes
+
+This Helm chart runs the API and gateway behind HTTPS ClusterIP Services and runs one privileged node daemon on each prepared worker. Use one release in `kontinue-system`. Carrier Pods run in `kontinue-sandboxes`. The platform owns the namespaces, runtime, databases, bucket, shared filesystem and credentials independently of the release.
+
+## Prepare the cluster
+
+From the repository root, select the intended kubectl context and apply the runtime class and service account permissions.
+
+```sh
+kubectl apply -f deploy/00-namespace-rbac.yaml -f deploy/01-runtimeclass.yaml
+```
+
+Prepare each Linux sandbox worker before setting its `kontinue.sh/memory-ckpt-ready=true` label.
+
+- Install compatible versions of gVisor, the containerd runsc shim, `kontinue-cri-shim`, `/usr/local/bin/kontinue-runsc` and `/usr/local/bin/kontinue-arena-helper`. Configure containerd's `kontinue-gvisor` handler and point kubelet's CRI endpoint at `unix:///run/kontinue/cri.sock`. The shim forwards to `/run/containerd/containerd.sock` and connects to the local daemon at `127.0.0.1:9090`. Enable kubelet checkpoint support with webhook authorization. Its serving certificate needs an IP SAN for the worker address.
+- Issue a separate certificate and private key for each worker and for its CRI shim. Put the worker's `tls.crt` and `tls.key` under `worker.rpcIdentityDirectory`. Configure the host shim with its own `NODE_RPC_CA_FILE`, `NODE_RPC_CERT_FILE`, `NODE_RPC_KEY_FILE` and the Kubernetes `NODE_NAME`. The worker certificate needs both the advertised address and the loopback IP in its SANs in addition to its workload URI. [RPC identities and usages](../../README.md#worker-rpc-identities-on-kubernetes)
+- Provide `/dev/fuse`, nf_tables, conntrack, `/run/kontinue`, tmpfs at `/run/kontinue-arena/l1-tmpfs` and local storage with shared mount propagation for `/var/lib/kontinue-arena`. The daemon requires host PID and network namespaces. Restrict access to these nodes and their management ports. The node serves HTTPS health checks and operator traces on port 8082 using its worker serving certificate. Trust the node RPC CA and use an address in that certificate when collecting traces. The mutual-TLS node RPC port is 9090.
+- Mount the same read/write filesystem at `worker.sharedVolumeRoot` on every eligible node and make this mount persistent across reboots. The chart expects an existing directory at that path. Use the cross-node workload to verify guest writes, atomic rename, ownership and permissions on the chosen filesystem. [Shared volume qualification](../../docs/SHARED_VOLUMES.md)
+- Publish the four release images by digest for the architectures in the cluster. The API also needs a guest base image containing `ktd` available to the worker runtime. Configure private pull credentials for chart workloads through `imagePullSecrets`. Configure Carrier image pulls on the default ServiceAccount in `kontinue-sandboxes` or through the node's registry integration. [Guest and Carrier setup](../../README.md#local-kind-cluster)
+
+Provide a writable PostgreSQL database and Redis primary with TLS. Ensure the database user can create and migrate the Kontinue schema. Set Redis ACLs for Kontinue's catalog and its writer/readiness checks. Give the API and workers access to a private S3-compatible bucket or prefix. The worker writes and reads checkpoint objects, and the API reads and collects them. [Database failover drills](../../docs/DISASTER_RECOVERY.md) · [Snapshot storage permissions](../../README.md#private-snapshot-storage-on-kubernetes)
+
+## Configure credentials
+
+Create these objects in `kontinue-system` using the site's secret and certificate provisioning system. Values files contain object names and public endpoints. The names below are the defaults.
+
+| Object | Required contents |
+| --- | --- |
+| ConfigMap `kontinue-trust` | PEM CA bundles named `postgres.crt`, `redis.crt`, `s3.crt`, `api.crt`, `node-rpc.crt` and `kubelet.crt`. |
+| Secrets `kontinue-postgres-client`, `kontinue-redis-client` | Each has `username` and `password`. The Redis URL identifies the host, port and database. |
+| Secret named by `redis.clientTLSSecret` | `tls.crt` and `tls.key` when Redis requires a client certificate. |
+| Secret `kontinue-api-tls` | `tls.crt` with its serving chain and matching `tls.key`. Include DNS SAN `kontinue-apiserver` for gateway calls and any names used by API clients. |
+| Secret `kontinue-gateway-tls` | `tls.crt` with its serving chain and matching `tls.key`. Include the names used by gateway clients or an upstream proxy. |
+| Secret `kontinue-api-rpc` | `tls.crt` and `tls.key` with client usage and URI SAN `spiffe://kontinue.internal/apiserver`. |
+| Secret `kontinue-tenants` | `tenants.json` maps tenant names to bearer tokens or lists of accepted tokens. |
+| Secret `kontinue-signing` | `keys.json` contains a JSON array of signing secrets. The first signs new file URLs and all entries verify them. |
+| Secret `kontinue-traces` | `tokens.json` contains a JSON array of operator trace tokens. |
+| Secret `kontinue-object-store` | `credentials.json` contains `AccessKeyId`, `SecretAccessKey` and optionally `SessionToken` and `Expiration`. An empty `s3.credentialsSecret` uses the AWS SDK credential chain. Configure and test that identity on both the API and worker if using this option. |
+
+Serving certificate replacements take effect on new TLS handshakes after kubelet projects the Secret. Mounts include the whole Secret directory. Roll out new trust bundles with overlapping CAs before switching issuers. Restart affected workloads to pick up changed trust roots and database login environment variables. [Tenant rotation](../../README.md#tenant-authentication-and-rotation) · [Signing key rotation](../../README.md#signed-file-url-key-rotation)
+
+## Install and verify
+
+Set the following in a site values file. Substitute the actual 64-character hexadecimal OCI digest for each placeholder. Set `s3.region` to the bucket's signing region.
+
+```yaml
+images:
+  apiserver: registry.example/kontinue/apiserver@sha256:<digest>
+  gateway: registry.example/kontinue/gateway@sha256:<digest>
+  worker: registry.example/kontinue/worker@sha256:<digest>
+  carrier: registry.example/kontinue/carrier@sha256:<digest>
+postgres:
+  host: postgres-writer.example.internal
+  database: kontinue
+redis:
+  url: rediss://redis-writer.example.internal:6379/0
+s3:
+  url: https://storage.example.internal/kontinue-snapshots
+  region: us-east-1
+```
+
+```sh
+helm lint --strict deploy/production -f site.yaml
+helm template kontinue deploy/production -n kontinue-system -f site.yaml |
+  kubectl -n kontinue-system apply --dry-run=server -f -
+helm upgrade --install kontinue deploy/production -n kontinue-system -f site.yaml --wait --timeout 10m
+kubectl -n kontinue-system get deploy,daemonset,poddisruptionbudget,pods
+```
+
+Compare the daemon's desired and ready counts with the number of prepared nodes. Check `/readyz` on the API at port 8081 and on the gateway at port 8080 using HTTPS and the corresponding serving CA. The default is two replicas of each. Pods prefer different hostnames and each disruption budget permits one unavailable replica. Configure external routing with HTTPS upstreams and certificate name verification. Size replica counts, resource requests, worker storage and placement for the actual workload.
+
+For application previews, set `sandboxDomain` to the gateway’s public DNS name, for example `sandbox.example.com`. Point both the name and its wildcard at the gateway, provision TLS coverage for the names used at each hop, and preserve the original Host header when forwarding requests. A preview address such as `https://8000-build-17.sandbox.example.com` routes to port 8000 of sandbox `build-17` with its access token. With an empty domain, clients route by sandbox ID header or authenticated WebSocket subprotocol.
+
+Use a tenant credential to create, suspend and wake a guest through the deployed Services. The recovery drill checks its PID, memory, file ownership and permissions, and an existing signed link. By default the worker egress policy blocks new outbound connections. Set `worker.egressPolicy` to the site's allowed destinations as needed. [Guest verification](../../docs/DISASTER_RECOVERY.md) · [Carrier egress policy](../../README.md#carrier-egress-on-kubernetes)

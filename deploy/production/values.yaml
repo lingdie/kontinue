@@ -1,0 +1,47 @@
+images:
+  apiserver: ""
+  gateway: ""
+  worker: ""
+  carrier: ""
+imagePullSecrets: []
+sandboxDomain: ""
+
+postgres:
+  host: ""
+  port: 5432
+  database: kontinue
+redis:
+  url: ""
+  clientTLSSecret: ""
+s3:
+  url: ""
+  region: ""
+  credentialsSecret: kontinue-object-store
+trustConfigMap: kontinue-trust
+
+secrets:
+  postgres: kontinue-postgres-client
+  redis: kontinue-redis-client
+  tenants: kontinue-tenants
+  signing: kontinue-signing
+  traces: kontinue-traces
+  apiRPC: kontinue-api-rpc
+  apiTLS: kontinue-api-tls
+  gatewayTLS: kontinue-gateway-tls
+
+apiserver:
+  replicas: 2
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+gateway:
+  replicas: 2
+  resources:
+    requests: {cpu: 100m, memory: 64Mi}
+worker:
+  serviceAccountName: default
+  rpcIdentityDirectory: /etc/kontinue/worker-rpc
+  sharedVolumeRoot: /var/lib/kontinue-volumes
+  egressPolicy:
+    allow: []
+  resources:
+    requests: {cpu: 250m, memory: 256Mi}

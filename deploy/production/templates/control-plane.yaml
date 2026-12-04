@@ -1,0 +1,137 @@
+{{- range $component := list "apiserver" "gateway" }}
+{{- $api := eq $component "apiserver" }}
+{{- $name := printf "kontinue-%s" $component }}
+{{- $settings := index $.Values $component }}
+{{- $labels := dict "name" $name "release" $.Release.Name }}
+{{- $port := ternary 8081 8080 $api }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+spec:
+  replicas: {{ $settings.replicas }}
+  selector:
+    matchLabels: {{- include "kontinue.labels" $labels | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "kontinue.labels" $labels | nindent 8 }}
+    spec:
+      {{- if $api }}
+      serviceAccountName: kontinue-apiserver
+      {{- end }}
+      automountServiceAccountToken: {{ $api }}
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {{- include "kontinue.labels" $labels | nindent 14 }}
+      containers:
+        - name: {{ $component }}
+          image: {{ index $.Values.images $component | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources: {{- toYaml $settings.resources | nindent 12 }}
+          {{- if $api }}
+          args:
+            - --carrier-namespace=kontinue-sandboxes
+            - {{ printf "--carrier-image=%s" $.Values.images.carrier | quote }}
+            - --require-egress-policy=true
+          {{- else }}
+          args:
+            - {{ printf "--base-domain=%s" $.Values.sandboxDomain | quote }}
+          {{- end }}
+          env:
+            - name: KONTINUE_HTTP_CERT_FILE
+              value: /etc/kontinue/https/tls.crt
+            - name: KONTINUE_HTTP_KEY_FILE
+              value: /etc/kontinue/https/tls.key
+            {{- include "kontinue.redisEnv" $ | nindent 12 }}
+            {{- if $api }}
+            {{- include "kontinue.storageEnv" $ | nindent 12 }}
+            - name: KONTINUE_TENANT_KEYS_FILE
+              value: /etc/kontinue/tenants/tenants.json
+            - name: KONTINUE_FILE_URL_KEYS_FILE
+              value: /etc/kontinue/signing/keys.json
+            - name: KUBELET_CA_FILE
+              value: /etc/kontinue/trust/kubelet.crt
+            - name: POSTGRES_DSN
+              value: "sslmode=verify-full sslrootcert=/etc/kontinue/trust/postgres.crt target_session_attrs=read-write"
+            - name: PGHOST
+              value: {{ $.Values.postgres.host | quote }}
+            - name: PGPORT
+              value: {{ $.Values.postgres.port | quote }}
+            - name: PGDATABASE
+              value: {{ $.Values.postgres.database | quote }}
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef: {name: {{ $.Values.secrets.postgres | quote }}, key: username}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{ $.Values.secrets.postgres | quote }}, key: password}
+            {{- else }}
+            - name: KONTINUE_APISERVER_URL
+              value: https://kontinue-apiserver:8081
+            - name: KONTINUE_APISERVER_CA_FILE
+              value: /etc/kontinue/trust/api.crt
+            {{- end }}
+          ports:
+            - {name: https, containerPort: {{ $port }}}
+          readinessProbe:
+            httpGet: {scheme: HTTPS, path: /readyz, port: https}
+            timeoutSeconds: 2
+            periodSeconds: 3
+          volumeMounts:
+            - {name: https, mountPath: /etc/kontinue/https, readOnly: true}
+            {{- include "kontinue.commonMounts" $ | nindent 12 }}
+            {{- if $api }}
+            {{- include "kontinue.storageMounts" $ | nindent 12 }}
+            - {name: tenants, mountPath: /etc/kontinue/tenants, readOnly: true}
+            - {name: signing, mountPath: /etc/kontinue/signing, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: https
+          secret: {secretName: {{ ternary $.Values.secrets.apiTLS $.Values.secrets.gatewayTLS $api | quote }}}
+        {{- include "kontinue.commonVolumes" $ | nindent 8 }}
+        {{- if $api }}
+        - name: rpc-identity
+          secret: {secretName: {{ $.Values.secrets.apiRPC | quote }}}
+        - name: tenants
+          secret: {secretName: {{ $.Values.secrets.tenants | quote }}}
+        - name: signing
+          secret: {secretName: {{ $.Values.secrets.signing | quote }}}
+        {{- include "kontinue.s3Volume" $ | nindent 8 }}
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+spec:
+  type: ClusterIP
+  selector: {{- include "kontinue.labels" $labels | nindent 4 }}
+  ports:
+    - {name: https, port: {{ $port }}, targetPort: https}
+{{- if gt (int $settings.replicas) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {{- include "kontinue.labels" $labels | nindent 6 }}
+{{- end }}
+{{- end }}

@@ -23,6 +23,8 @@ import (
 
 func main() {
 	var (
+		httpCert        = config.EnvString(flag.CommandLine, "http-cert-file", "PEM certificate chain for HTTPS", "KONTINUE_HTTP_CERT_FILE")
+		httpKey         = config.EnvString(flag.CommandLine, "http-key-file", "PEM private key for HTTPS", "KONTINUE_HTTP_KEY_FILE")
 		rpcInsecure     = flag.Bool("node-rpc-insecure", false, "Use plaintext node RPC for local development")
 		requireEgress   = flag.Bool("require-egress-policy", true, "Require a worker enforcing Carrier egress on every new execution")
 		allowAnonymous  = flag.Bool("allow-unauthenticated-tenants", false, "Serve a single unauthenticated tenant for local development")
@@ -44,6 +46,10 @@ func main() {
 		localCASRoot    = flag.String("local-cas-fallback", os.Getenv("LOCAL_CAS_ROOT"), "Local/shared CAS root for physical GC")
 	)
 	flag.Parse()
+	serverTLS, err := config.HTTPServerTLS(*httpCert, *httpKey)
+	if err != nil {
+		log.Fatalf("configure HTTPS listener: %v", err)
+	}
 	if *maxForkChildren < 1 || *forkParallelism < 1 {
 		log.Fatal("fork limits must be positive")
 	}
@@ -161,13 +167,14 @@ func main() {
 
 	httpSrv := &http.Server{
 		Addr:              *listenAddr,
+		TLSConfig:         serverTLS,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	go func() {
 		log.Printf("kontinue-apiserver listening on %s", *listenAddr)
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := config.ListenHTTP(httpSrv); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("apiserver error: %v", err)
 		}
 	}()

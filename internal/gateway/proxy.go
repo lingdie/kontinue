@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -31,6 +32,7 @@ type Config struct {
 	TraceCredentials telemetry.OperatorCredentials
 	Catalog          store.RuntimeCatalog
 	APIServerURL     string
+	APIServerTLS     *tls.Config
 	BaseDomain       string
 	Recorder         *telemetry.FlightRecorder
 }
@@ -56,14 +58,16 @@ func NewGateway(cfg Config) *Gateway {
 		MaxIdleConnsPerHost: 64,
 		IdleConnTimeout:     60 * time.Second,
 	}
-	tracedTr := telemetry.NewTracingTransport("kontinue-gateway", baseTr)
+	apiTransport := baseTr.Clone()
+	apiTransport.TLSClientConfig = cfg.APIServerTLS
 	return &Gateway{
 		cfg: cfg,
 		httpClient: &http.Client{
-			Timeout:   45 * time.Second,
-			Transport: tracedTr,
+			Timeout:       45 * time.Second,
+			Transport:     telemetry.NewTracingTransport("kontinue-gateway", apiTransport),
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		transport: tracedTr,
+		transport: telemetry.NewTracingTransport("kontinue-gateway", baseTr),
 		inFlight:  make(map[string]*atomic.Int64),
 	}
 }
@@ -234,11 +238,14 @@ func (g *Gateway) resolveTarget(r *http.Request) (sandboxID string, port int) {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	// Subdomain convention: <port>-<sandboxId>.<baseDomain>
-	firstLabel := strings.Split(host, ".")[0]
-	if dash := strings.IndexByte(firstLabel, '-'); dash > 0 {
-		if p, err := strconv.Atoi(firstLabel[:dash]); err == nil && p > 0 && p <= 65535 {
-			return firstLabel[dash+1:], p
+	label, domain, found := strings.Cut(strings.TrimSuffix(host, "."), ".")
+	if !found || domain == "" || !strings.EqualFold(domain, strings.TrimSuffix(g.cfg.BaseDomain, ".")) {
+		return "", port
+	}
+	portLabel, id, found := strings.Cut(label, "-")
+	if found && id != "" {
+		if p, err := strconv.ParseUint(portLabel, 10, 16); err == nil && p > 0 {
+			return id, int(p)
 		}
 	}
 	return "", port

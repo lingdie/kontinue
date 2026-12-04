@@ -1,0 +1,251 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "images",
+    "imagePullSecrets",
+    "postgres",
+    "redis",
+    "s3",
+    "trustConfigMap",
+    "secrets",
+    "apiserver",
+    "gateway",
+    "worker"
+  ],
+  "properties": {
+    "sandboxDomain": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^(|[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*)$"
+    },
+    "images": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "apiserver",
+        "gateway",
+        "worker",
+        "carrier"
+      ],
+      "properties": {
+        "apiserver": {
+          "$ref": "#/definitions/image"
+        },
+        "gateway": {
+          "$ref": "#/definitions/image"
+        },
+        "worker": {
+          "$ref": "#/definitions/image"
+        },
+        "carrier": {
+          "$ref": "#/definitions/image"
+        }
+      }
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "$ref": "#/definitions/name"
+          }
+        }
+      }
+    },
+    "postgres": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "host",
+        "port",
+        "database"
+      ],
+      "properties": {
+        "host": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9.:_-]+$"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "database": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "redis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "url",
+        "clientTLSSecret"
+      ],
+      "properties": {
+        "url": {
+          "type": "string",
+          "pattern": "^rediss://(\\[[0-9A-Fa-f:]+\\]|[A-Za-z0-9.-]+)(:[0-9]+)?(/[0-9]*)?$"
+        },
+        "clientTLSSecret": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/name"
+            },
+            {
+              "enum": [
+                ""
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "s3": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "url",
+        "region",
+        "credentialsSecret"
+      ],
+      "properties": {
+        "url": {
+          "type": "string",
+          "pattern": "^https://(\\[[0-9A-Fa-f:]+\\]|[A-Za-z0-9.-]+)(:[0-9]+)?/[^?#@\\s]+$"
+        },
+        "region": {
+          "type": "string",
+          "minLength": 1
+        },
+        "credentialsSecret": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/name"
+            },
+            {
+              "enum": [
+                ""
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "trustConfigMap": {
+      "$ref": "#/definitions/name"
+    },
+    "secrets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "postgres",
+        "redis",
+        "tenants",
+        "signing",
+        "traces",
+        "apiRPC",
+        "apiTLS",
+        "gatewayTLS"
+      ],
+      "properties": {
+        "postgres": {
+          "$ref": "#/definitions/name"
+        },
+        "redis": {
+          "$ref": "#/definitions/name"
+        },
+        "tenants": {
+          "$ref": "#/definitions/name"
+        },
+        "signing": {
+          "$ref": "#/definitions/name"
+        },
+        "traces": {
+          "$ref": "#/definitions/name"
+        },
+        "apiRPC": {
+          "$ref": "#/definitions/name"
+        },
+        "apiTLS": {
+          "$ref": "#/definitions/name"
+        },
+        "gatewayTLS": {
+          "$ref": "#/definitions/name"
+        }
+      }
+    },
+    "apiserver": {
+      "$ref": "#/definitions/deployment"
+    },
+    "gateway": {
+      "$ref": "#/definitions/deployment"
+    },
+    "worker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "serviceAccountName",
+        "rpcIdentityDirectory",
+        "sharedVolumeRoot",
+        "egressPolicy",
+        "resources"
+      ],
+      "properties": {
+        "serviceAccountName": {
+          "$ref": "#/definitions/name"
+        },
+        "rpcIdentityDirectory": {
+          "$ref": "#/definitions/path"
+        },
+        "sharedVolumeRoot": {
+          "$ref": "#/definitions/path"
+        },
+        "egressPolicy": {
+          "type": "object"
+        },
+        "resources": {
+          "type": "object"
+        }
+      }
+    }
+  },
+  "definitions": {
+    "image": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9.:_/-]*@sha256:[a-f0-9]{64}$"
+    },
+    "path": {
+      "type": "string",
+      "pattern": "^/[^/].*"
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+    },
+    "deployment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "replicas",
+        "resources"
+      ],
+      "properties": {
+        "replicas": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "resources": {
+          "type": "object"
+        }
+      }
+    }
+  }
+}
