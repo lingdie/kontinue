@@ -584,6 +584,36 @@ func pinPath(root string, mf *protocol.SnapshotManifest) string {
 	return filepath.Join(root, fmt.Sprintf("%s-%d", mf.SnapshotID, mf.CreatedAt.UnixNano()))
 }
 
+// CanRestoreLocally checks whether this node can prepare the requested memory
+// view while its independent pager is unavailable. Reserving a Carrier and
+// starting a runtime are separate operations. Preparation rechecks the files.
+func (m *Manager) CanRestoreLocally(ctx context.Context, snapshotID string) (bool, error) {
+	mf, err := m.ResolveManifest(ctx, snapshotID)
+	if err != nil {
+		return false, err
+	}
+	if m.cfg.L1TmpfsDir != "" && verifyPinnedCore(pinPath(m.cfg.L1TmpfsDir, mf), mf) == nil {
+		return true, nil
+	}
+	return m.hasLocalPages(ctx, mf)
+}
+
+func (m *Manager) hasLocalPages(ctx context.Context, mf *protocol.SnapshotManifest) (bool, error) {
+	for _, ch := range mf.Chunks {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if ch.ZeroChunk {
+			continue
+		}
+		info, err := os.Stat(filepath.Join(m.cfg.L2CASDir, storage.ChunkKey(ch.Blake3Hash)))
+		if err != nil || !info.Mode().IsRegular() || info.Size() != int64(ch.Length) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // PrepareRestoreView selects the fastest Arena Tier available for restoring `snapshotID`:
 // 1. L1_TMPFS: zero-copy hardlink view into host RAM tmpfs;
 // 2. L2_NVME: local CAS materialization when all chunks exist on local NVMe;
@@ -644,16 +674,9 @@ func (m *Manager) PrepareRestoreView(ctx context.Context, snapshotID, viewID str
 	}
 	createdViewPath = viewDir
 
-	// Check Tier 2: Are all non-zero chunks already cached in Local L2 CAS?
-	allLocal := true
-	for _, ch := range mf.Chunks {
-		if ch.ZeroChunk {
-			continue
-		}
-		if _, statErr := os.Stat(filepath.Join(m.cfg.L2CASDir, storage.ChunkKey(ch.Blake3Hash))); statErr != nil {
-			allLocal = false
-			break
-		}
+	allLocal, err := m.hasLocalPages(ctx, mf)
+	if err != nil {
+		return "", "", nil, 0, err
 	}
 
 	peer := m.originPeer(ctx, mf)

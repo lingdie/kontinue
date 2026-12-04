@@ -100,6 +100,9 @@ type fixtureRPC struct {
 	protocol.NodeArenaP2PServer
 }
 
+func (fixtureRPC) CheckLocalRestore(context.Context, *protocol.CheckLocalRestoreRequest) (*protocol.CheckLocalRestoreResponse, error) {
+	return &protocol.CheckLocalRestoreResponse{}, nil
+}
 func (fixtureRPC) ResyncIdleCarriers(context.Context, *protocol.ResyncIdleCarriersRequest) (*protocol.ResyncIdleCarriersResponse, error) {
 	return &protocol.ResyncIdleCarriersResponse{Synced: true}, nil
 }
@@ -161,6 +164,9 @@ func TestMutualTLSAndNodeRPCRoles(t *testing.T) {
 			peerRPC := protocol.NewNodeArenaP2PClient(conn)
 			if _, err := control.ResyncIdleCarriers(ctx, &protocol.ResyncIdleCarriersRequest{}); status.Code(err) != tc.control {
 				t.Fatalf("control: %v", err)
+			}
+			if _, err := control.CheckLocalRestore(ctx, &protocol.CheckLocalRestoreRequest{SnapshotID: "snapshot"}); status.Code(err) != tc.control {
+				t.Fatalf("local restore probe: %v", err)
 			}
 			if _, err := control.ActivateSlot(ctx, &protocol.ActivateSlotRequest{EgressTenant: "tenant"}); status.Code(err) != tc.control {
 				t.Fatalf("protected activation: %v", err)

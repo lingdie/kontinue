@@ -255,7 +255,8 @@ func main() {
 		defer ticker.Stop()
 		memoryProbeFailed := false
 		publish := func() {
-			svc.RefreshOwnership(ctx)
+			pager, pagerErr := arenaMgr.PageServerInstance(ctx)
+			svc.RefreshOwnership(ctx, pager)
 			memory, err := probe.ReadMemoryStats("/proc/meminfo")
 			if err != nil && !memoryProbeFailed {
 				log.Printf("node memory sample unavailable: %v", err)
@@ -272,20 +273,21 @@ func main() {
 				availableVolumeStore = *volumeStoreID
 			}
 			_ = catalog.UpsertNodeHeartbeat(ctx, protocol.NodeHeartbeat{
-				VolumeStoreID:     availableVolumeStore,
-				CarrierEgress:     carrierEgress,
-				NodeID:            *nodeID,
-				NodeIP:            *nodeIP,
-				GRPCAddr:          advertiseGRPC,
-				P2PAddr:           advertiseGRPC,
-				KubeletPort:       10250,
-				FilesystemRestore: true, // This daemon uses the standalone gVisor driver.
-				TotalMemBytes:     memory.TotalBytes,
-				FreeMemBytes:      memory.AvailableBytes,
-				ActiveSandboxes:   svc.ActiveCount(),
-				L1Snapshots:       l1,
-				L2Snapshots:       l2,
-				Fingerprint:       fp,
+				RemoteMemoryRestore: pagerErr == nil,
+				VolumeStoreID:       availableVolumeStore,
+				CarrierEgress:       carrierEgress,
+				NodeID:              *nodeID,
+				NodeIP:              *nodeIP,
+				GRPCAddr:            advertiseGRPC,
+				P2PAddr:             advertiseGRPC,
+				KubeletPort:         10250,
+				FilesystemRestore:   true, // This daemon uses the standalone gVisor driver.
+				TotalMemBytes:       memory.TotalBytes,
+				FreeMemBytes:        memory.AvailableBytes,
+				ActiveSandboxes:     svc.ActiveCount(),
+				L1Snapshots:         l1,
+				L2Snapshots:         l2,
+				Fingerprint:         fp,
 			}, 20*time.Second)
 		}
 		publish()

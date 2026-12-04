@@ -922,6 +922,17 @@ func (s *Service) SetCarrierWatcher(w *CarrierPodWatcher) {
 	s.cfg.CarrierWatcher = w
 }
 
+func (s *Service) CheckLocalRestore(ctx context.Context, req *protocol.CheckLocalRestoreRequest) (*protocol.CheckLocalRestoreResponse, error) {
+	if !protocol.ValidSnapshotID(req.SnapshotID) {
+		return nil, status.Error(codes.InvalidArgument, "invalid snapshot ID")
+	}
+	available, err := s.cfg.Arena.CanRestoreLocally(ctx, req.SnapshotID)
+	if err != nil {
+		return nil, err
+	}
+	return &protocol.CheckLocalRestoreResponse{Available: available}, nil
+}
+
 func (s *Service) ResyncIdleCarriers(ctx context.Context, _ *protocol.ResyncIdleCarriersRequest) (*protocol.ResyncIdleCarriersResponse, error) {
 	if s.cfg.CarrierWatcher != nil {
 		s.cfg.CarrierWatcher.ForceSync(ctx)

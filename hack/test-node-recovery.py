@@ -8,13 +8,15 @@ import re
 import secrets
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cluster", required=True, help="dedicated recovery test Kind cluster")
 parser.add_argument("--kubeconfig", required=True)
 parser.add_argument("--base-image", required=True, help="preloaded image with Python and ktd")
-parser.add_argument("--case", choices=["all", "live", "views", "missing", "arenafs", "large", "core", "cordon", "paging", "pager-loss", "pager-offline"], default="all")
+parser.add_argument("--case", choices=["all", "live", "views", "missing", "arenafs", "large", "core", "cordon", "paging", "pager-loss", "pager-offline", "pager-placement", "pager-cancel"], default="all")
 args = parser.parse_args()
 
 
@@ -156,6 +158,22 @@ def prove_adoption(sb, marker, node, initial, memory_mib=8):
           f"guest PID {pid} before/after {memory_mib}MiB guest memory SHA256 {value}", flush=True)
 
 
+@contextmanager
+def stopped_process(node, pid):
+    pid = str(pid)
+    stamp = node_exec(node, "awk", "{print $22}", f"/proc/{pid}/stat")
+
+    def signal(sig):
+        script = """test "$(awk '{print $22}' "/proc/$1/stat")" = "$2" && kill "-$3" "$1" """
+        node_exec(node, "sh", "-ec", script, "sh", pid, stamp, sig)
+
+    signal("STOP")
+    try:
+        yield
+    finally:
+        signal("CONT")
+
+
 def recover_with_delayed_runtime(sb, node, rec, marker):
     peer = create()
     try:
@@ -165,16 +183,8 @@ def recover_with_delayed_runtime(sb, node, rec, marker):
         cid = rec["containerId"]
         state = json.loads(node_exec(node, "kontinue-runsc", "--root=/run/kontinue/runsc", "state", cid))
         assert state["id"] == cid and state["status"] == "running" and state["pid"] > 1
-        pid = str(state["pid"])
         assert state["bundle"] == "/var/lib/kontinue-arena/bundles/" + cid
-        stamp = node_exec(node, "awk", "{print $22}", "/proc/" + pid + "/stat")
-
-        def signal_runtime(sig):
-            script = """test "$(awk '{print $22}' "/proc/$1/stat")" = "$2" && kill "-$3" "$1" """
-            node_exec(node, "sh", "-ec", script, "sh", pid, stamp, sig)
-
-        signal_runtime("STOP")
-        try:
+        with stopped_process(node, state["pid"]):
             restart(node)
             prove_adoption(peer, peer_marker, node, peer_rec)
 
@@ -186,8 +196,6 @@ def recover_with_delayed_runtime(sb, node, rec, marker):
                 assert api(sb)["state"] == "RUNNING"
             eventually(withheld)
             assert read_marker(peer) == peer_marker
-        finally:
-            signal_runtime("CONT")
         prove_adoption(sb, marker, node, rec)
     finally:
         api(peer, method="DELETE")
@@ -456,41 +464,80 @@ def paging(lose_pager=False):
         node_exec(node, "test", "!", "-e", path)
 
 
+def sql(query):
+    return kubectl("-n", "kontinue-system", "exec", "deploy/kontinue-postgres", "--",
+                   "psql", "-U", "kontinue", "-d", "kontinue", "-v", "ON_ERROR_STOP=1", "-Atc", query)
+
+
+@contextmanager
+def pagers_on(hostname):
+    scope = ["-n", "kontinue-system"]
+    ds = json.loads(kubectl(*scope, "get", "ds/kontinue-arenafs", "-o", "json"))
+    selector = ds["spec"]["template"]["spec"]["nodeSelector"]
+    path = "/spec/template/spec/nodeSelector"
+    limited = {**selector, "kubernetes.io/hostname": hostname}
+
+    def replace(old, new):
+        kubectl(*scope, "patch", "ds/kontinue-arenafs", "--type=json", "-p", json.dumps([
+            {"op": "test", "path": path, "value": old}, {"op": "replace", "path": path, "value": new}]))
+
+    def reported(expected):
+        for node in nodes - {control}:
+            want = expected.get("kubernetes.io/hostname", node) == node
+            count = kubectl(*scope, "get", "pod", "-l", "app=kontinue-arenafs",
+                            "--field-selector", "spec.nodeName=" + node, "-o", "name")
+            assert bool(count) == want
+            hb = json.loads(redis("GET", "kt:node:status:" + node) or "{}")
+            assert hb.get("remoteMemoryRestore") is want
+
+    replace(selector, limited)
+    try:
+        eventually(lambda: reported(limited))
+        yield
+    finally:
+        replace(limited, selector)
+        eventually(lambda: reported(selector))
+
+
+@contextmanager
+def hold_assigned_restore(sandbox_id):
+    # Stop the durable transition immediately before the worker activation RPC.
+    assert re.fullmatch(r"restart-[a-f0-9]+", sandbox_id)
+    trigger = "hold_restore_" + secrets.token_hex(6)
+    sql(f"""CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'held for pager outage'; END $$;
+        CREATE TRIGGER {trigger} BEFORE UPDATE ON kt_sandboxes FOR EACH ROW
+        WHEN (NEW.sandbox_id='{sandbox_id}' AND NEW.payload_json->'pendingPlacement'->>'hydrationStarted'='true')
+        EXECUTE FUNCTION {trigger}();""")
+    try:
+        yield
+    finally:
+        sql(f"DROP TRIGGER {trigger} ON kt_sandboxes; DROP FUNCTION {trigger}()")
+
+
 def pager_offline():
     sb = create()
     origin, _ = owner(sb)
     destination, = nodes - {control, origin}
-    scope = ["-n", "kontinue-system"]
-    selector = "/spec/template/spec/nodeSelector/kubernetes.io~1hostname"
-    limited = cordoned = False
+    cordoned = False
     try:
         marker = start_marker(sb)
         assert kubectl("get", "node", origin, "-o", "jsonpath={.spec.unschedulable}") != "true"
         kubectl("cordon", origin)
         cordoned = True
         api(sb, "/suspend", "POST")
-        ds = json.loads(kubectl(*scope, "get", "ds/kontinue-arenafs", "-o", "json"))
-        selected = ds["spec"]["template"]["spec"]["nodeSelector"]
-        assert "kubernetes.io/hostname" not in selected
-        kubectl(*scope, "patch", "ds/kontinue-arenafs", "--type=json", "-p", json.dumps([
-            {"op": "test", "path": "/spec/template/spec/nodeSelector", "value": selected},
-            {"op": "add", "path": selector, "value": origin}]))
-        limited = True
-
-        def offline():
-            assert not kubectl(*scope, "get", "pod", "-l", "app=kontinue-arenafs", "--field-selector",
-                               "spec.nodeName=" + destination, "-o", "name")
-        eventually(offline)
-        status, _ = http("/v1/sandboxes/" + sb["sandboxId"] + "/resume", "POST", expect=[503])
-        pending = api(sb)
-        assert pending["state"] == "RESUMING" and pending["currentNodeId"] == destination
-        _, rec = owner(sb)
-        assert rec["phase"] == "retrying-page-mount"
-        assert not redis("GET", "kt:route:" + sb["sandboxId"])
-        restart(destination)
-        kubectl(*scope, "patch", "ds/kontinue-arenafs", "--type=json", "-p", json.dumps([
-            {"op": "test", "path": selector, "value": origin}, {"op": "remove", "path": selector}]))
-        limited = False
+        # Keep the paging outage in effect after unblocking activation.
+        with ExitStack() as outage:
+            with hold_assigned_restore(sb["sandboxId"]):
+                http("/v1/sandboxes/" + sb["sandboxId"] + "/resume", "POST", expect=[500])
+                pending = api(sb)
+                assert pending["state"] == "RESUMING" and pending["currentNodeId"] == destination
+                outage.enter_context(pagers_on(origin))
+            status, _ = http("/v1/sandboxes/" + sb["sandboxId"] + "/resume", "POST", expect=[503])
+            _, rec = owner(sb)
+            assert rec["phase"] == "retrying-page-mount"
+            assert not redis("GET", "kt:route:" + sb["sandboxId"])
+            restart(destination)
 
         def resumed():
             row = api(sb)
@@ -502,12 +549,95 @@ def pager_offline():
         assert read_marker(sb) == marker
         print(f"offline pager returned HTTP {status}; the original reservation resumed after controller and pager replacement", flush=True)
     finally:
-        if limited:
-            kubectl(*scope, "patch", "ds/kontinue-arenafs", "--type=json", "-p", json.dumps([
-                {"op": "test", "path": selector, "value": origin}, {"op": "remove", "path": selector}]))
         if cordoned:
             kubectl("uncordon", origin)
         eventually(lambda: http("/v1/sandboxes/" + sb["sandboxId"], "DELETE", expect=[204, 404]))
+
+
+def pager_placement():
+    sb = create()
+    origin, _ = owner(sb)
+    destination, = nodes - {origin, control}
+    sb_id = sb["sandboxId"]
+    assert re.fullmatch(r"restart-[a-f0-9]+", sb_id)
+    try:
+        marker = start_marker(sb, 32)
+        api(sb, "/suspend", "POST")
+        with pagers_on("offline-" + secrets.token_hex(8)):
+            local = api(sb, "/resume", "POST")
+            assert local["currentNodeId"] == origin and local["arenaTier"] == "L2_NVME"
+            assert read_marker(sb) == marker
+            snap = api(sb, "/suspend", "POST")["snapshotId"]
+            assert re.fullmatch(r"[a-zA-Z0-9_-]+", snap)
+            cas = "/var/lib/kontinue-arena/cas"
+            mf = json.loads(node_exec(origin, "cat", f"{cas}/snapshots/{snap}/kontinue-manifest.json"))
+            hashes = [c["blake3Hash"] for c in mf["chunks"] if not c.get("zeroChunk")]
+            digest = hashes[len(hashes) // 2]
+            assert re.fullmatch(r"[a-f0-9]{64}", digest)
+            chunk = f"{cas}/cas/chunks/{digest[:4]}/{digest}.bin"
+            held = chunk + ".held-" + secrets.token_hex(8)
+            node_exec(origin, "ln", chunk, held)
+            try:
+                node_exec(origin, "rm", chunk)
+                http("/v1/sandboxes/" + sb_id + "/resume", "POST", expect=[503])
+                row = api(sb)
+                assert row["state"] == "RESUMING" and not row.get("currentNodeId")
+                life, assigned = sql(f"SELECT payload_json->>'lifecycleId', payload_json ? 'pendingPlacement' "
+                                     f"FROM kt_sandboxes WHERE sandbox_id='{sb_id}'").split("|")
+                assert life and assigned == "f" and not redis("GET", "kt:placement:" + life)
+                assert not redis("GET", "kt:route:" + sb_id)
+                with pagers_on(destination):
+                    def resumed():
+                        restored = api(sb)
+                        assert restored["state"] == "RUNNING" and restored["arenaTier"] == "L3_ARENAFS"
+                        assert restored["currentNodeId"] == destination and restored["executionId"] == row["executionId"]
+                    eventually(resumed)
+                    assert read_marker(sb) == marker
+                    # Release the guest before removing its only live pager.
+                    api(sb, method="DELETE")
+            finally:
+                node_exec(origin, "sh", "-ec", 'ln "$1" "$2" || cmp -s "$1" "$2"; rm "$1"', "sh", held, chunk)
+        print("full local restore succeeded without a pager; one missing chunk kept the next generation "
+              "unassigned until the other node could serve its 32 MiB guest", flush=True)
+    finally:
+        eventually(lambda: http("/v1/sandboxes/" + sb_id, "DELETE", expect=[204, 404]))
+
+
+def pager_cancel():
+    sb = create()
+    sb_id = sb["sandboxId"]
+    assert re.fullmatch(r"restart-[a-f0-9]+", sb_id)
+    origin, _ = owner(sb)
+    destination, = nodes - {control, origin}
+    cordoned = False
+    try:
+        api(sb, "/suspend", "POST")
+        assert kubectl("get", "node", destination, "-o", "jsonpath={.spec.unschedulable}") != "true"
+        kubectl("cordon", destination)
+        cordoned = True
+        with pagers_on(destination), ThreadPoolExecutor(1) as pool:
+            _, pid = daemon(origin)
+            with stopped_process(origin, pid):
+                # The live controller heartbeat still permits a local check. The
+                # stopped process cannot answer its node RPC or start a guest.
+                pending = pool.submit(http, "/v1/sandboxes/" + sb_id + "/resume", "POST", expect=[409])
+                node_exec(origin, "timeout", "2", "sh", "-ec",
+                          """until ss -Hnt 'sport = :9090' | awk '$1=="ESTAB" && $2>0 {found=1} END {exit !found}'; do sleep .02; done""")
+                life, state, assigned = sql(f"SELECT payload_json->>'lifecycleId', state, payload_json ? 'pendingPlacement' "
+                                            f"FROM kt_sandboxes WHERE sandbox_id='{sb_id}'").split("|")
+                assert state == "RESUMING" and assigned == "f" and not pending.done()
+                api(sb, method="DELETE")
+                assert not sql(f"SELECT 1 FROM kt_sandboxes WHERE sandbox_id='{sb_id}'")
+                assert not pending.done(), "local check returned before deletion completed"
+            assert pending.result()[0] == 409
+            assert not sql(f"SELECT 1 FROM kt_sandboxes WHERE sandbox_id='{sb_id}'")
+            assert not redis("GET", "kt:placement:" + life)
+            assert not redis("GET", "kt:route:" + sb_id)
+            print("deletion completed during the page check; the original resume returned HTTP 409 and left no reservation", flush=True)
+    finally:
+        if cordoned:
+            kubectl("uncordon", destination)
+        eventually(lambda: http("/v1/sandboxes/" + sb_id, "DELETE", expect=[204, 404]))
 
 
 def seed_damaged_core(origin, destination, snapshot):
@@ -614,7 +744,8 @@ trace_token = base64.b64decode(kubectl("-n", "kontinue-system", "get", "secret",
                                      "-o", "jsonpath={.data.trace-token}")).decode()
 cases = {"live": live, "views": views, "missing": missing, "arenafs": lambda: cross_node(8, True),
          "large": lambda: cross_node(1024, False), "core": lambda: cross_node(8, False, damage_core=True),
-         "cordon": cordon, "paging": paging, "pager-loss": lambda: paging(True), "pager-offline": pager_offline}
+         "cordon": cordon, "paging": paging, "pager-loss": lambda: paging(True), "pager-offline": pager_offline,
+         "pager-placement": pager_placement, "pager-cancel": pager_cancel}
 for name, test_case in cases.items():
     if args.case in ("all", name):
         print(f"Testing {name}", flush=True)

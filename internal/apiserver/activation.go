@@ -15,7 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-var errActivationAdvanced = errors.New("execution advanced while waiting for its Carrier")
+var errActivationAdvanced = errors.New("execution advanced during placement")
 
 // Bind activation to the durable sandbox owner, including on reconciliation.
 func hydrateAssignedSlot(ctx context.Context, node *protocol.NodeControlClient, req *protocol.ActivateSlotRequest, owner string, required bool) (*protocol.ActivateSlotResponse, error) {
@@ -91,9 +91,23 @@ func (s *Server) runtimeVolumeMounts(ctx context.Context, sb *store.SandboxRecor
 	return mounts, nil
 }
 
-// Hold the lock when writing metadata, claiming a shared slot or activating a
-// guest. While waiting for a cold Pod, discovery can publish only its fenced
-// reservation and delete remains free to cancel the expectation.
+func (s *Server) checkLocalRestore(ctx context.Context, node protocol.NodeHeartbeat, snapshot string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	client, err := s.nodeClient(ctx, node.NodeID, node.GRPCAddr)
+	if err != nil {
+		return false, err
+	}
+	result, err := client.CheckLocalRestore(ctx, &protocol.CheckLocalRestoreRequest{SnapshotID: snapshot})
+	if err != nil {
+		return false, err
+	}
+	return result.Available, nil
+}
+
+// Keep the lifecycle lock for metadata writes, slot claims and guest activation.
+// Release it for local page checks and cold Pod readiness. A concurrent delete
+// can cancel placement and a stale result must recheck its execution fence.
 func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord, lock *activationLock) (*store.SandboxRecord, error) {
 	if sb.State != store.SandboxStateCreating && sb.State != store.SandboxStateResuming {
 		return nil, store.ErrTransitionLocked
@@ -114,6 +128,7 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 				return nil, err
 			}
 			request.RequiredFingerprint = &snapshot.Fingerprint
+			request.checkLocalRestore = s.checkLocalRestore
 			if s.cfg.CAS != nil {
 				request.getManifest = s.cfg.CAS.GetManifest
 			}

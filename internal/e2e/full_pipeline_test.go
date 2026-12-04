@@ -397,14 +397,15 @@ func TestFullPolyglotPipeline_GoldenTemplate_Clone_Fork_Suspend_CrossNodeP2PResu
 		debugSrv := httptest.NewServer(http.HandlerFunc(prov.Recorder().Handler()))
 
 		_ = catalog.UpsertNodeHeartbeat(ctx, protocol.NodeHeartbeat{
-			NodeID:        nodeID,
-			NodeIP:        nodeIP,
-			GRPCAddr:      lis.Addr().String(),
-			P2PAddr:       lis.Addr().String(),
-			KubeletPort:   10250,
-			TotalMemBytes: 16 << 30,
-			FreeMemBytes:  12 << 30,
-			Fingerprint:   sharedFP,
+			RemoteMemoryRestore: true,
+			NodeID:              nodeID,
+			NodeIP:              nodeIP,
+			GRPCAddr:            lis.Addr().String(),
+			P2PAddr:             lis.Addr().String(),
+			KubeletPort:         10250,
+			TotalMemBytes:       16 << 30,
+			FreeMemBytes:        12 << 30,
+			Fingerprint:         sharedFP,
 		}, 5*time.Minute)
 
 		return lis.Addr().String(), debugSrv.URL, func() {

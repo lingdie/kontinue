@@ -29,7 +29,7 @@ func TestFilesystemFallbackPlacement(t *testing.T) {
 			catalog := store.NewMemoryRuntimeCatalog()
 			register := func(id string, fp protocol.CompatibilityFingerprint, supports bool) {
 				t.Helper()
-				if err := catalog.UpsertNodeHeartbeat(ctx, protocol.NodeHeartbeat{NodeID: id, Fingerprint: fp, FilesystemRestore: supports}, time.Minute); err != nil {
+				if err := catalog.UpsertNodeHeartbeat(ctx, protocol.NodeHeartbeat{NodeID: id, Fingerprint: fp, RemoteMemoryRestore: true, FilesystemRestore: supports}, time.Minute); err != nil {
 					t.Fatal(err)
 				}
 				if err := catalog.RegisterIdleSlot(ctx, protocol.CarrierSlot{SlotID: "slot-" + id, NodeID: id, Tier: protocol.DefaultCarrierTier}); err != nil {

@@ -12,6 +12,7 @@ import (
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type PlacementRequest struct {
@@ -23,6 +24,7 @@ type PlacementRequest struct {
 	OriginNodeID                string
 	RequiredFingerprint         *protocol.CompatibilityFingerprint
 	AllowFilesystemOnlyFallback bool
+	checkLocalRestore           func(context.Context, protocol.NodeHeartbeat, string) (bool, error)
 	getManifest                 func(context.Context, string) (*protocol.SnapshotManifest, error)
 }
 
@@ -38,11 +40,11 @@ type PlacementDecision struct {
 type ColdSlotAllocator interface {
 	NodeAvailable(context.Context, string) (bool, error)
 	PendingColdNode(ctx context.Context, tier, lifecycleID string) (string, error)
-	AllocateColdCarrierSlot(ctx context.Context, node protocol.NodeHeartbeat, tier, lifecycleID string, pending bool, wait coldCarrierWait) (*store.SlotReservation, error)
+	AllocateColdCarrierSlot(ctx context.Context, node protocol.NodeHeartbeat, tier, lifecycleID string, pending bool, wait placementWait) (*store.SlotReservation, error)
 }
 
-// The waiter can suspend its lifecycle lock around the read-only readiness check.
-type coldCarrierWait func(context.Context, func(context.Context) error) error
+// The waiter releases the lifecycle lock for read-only work, then rechecks the execution before placement can mutate the catalog.
+type placementWait func(context.Context, func(context.Context) error) error
 
 type PlacementEngine struct {
 	catalog       store.RuntimeCatalog
@@ -69,7 +71,7 @@ func (p *PlacementEngine) SelectAndClaimSlot(ctx context.Context, req PlacementR
 	return p.selectAndClaimSlot(ctx, req, nil)
 }
 
-func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementRequest, wait coldCarrierWait) (_ *PlacementDecision, retErr error) {
+func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementRequest, wait placementWait) (_ *PlacementDecision, retErr error) {
 	ctx, span := telemetry.StartSpan(ctx, "kontinue-apiserver", "placement.select_and_claim_slot",
 		attribute.String(telemetry.AttrSnapshotID, req.SnapshotID),
 		attribute.String("origin.node_id", req.OriginNodeID),
@@ -96,7 +98,7 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 	}
 
 	byNode := make(map[string]scoredNode, len(nodes))
-	var candidates, fallback []scoredNode
+	var candidates, localOnly, fallback []scoredNode
 	for _, n := range nodes {
 		if req.VolumeStoreID != "" && req.VolumeStoreID != n.VolumeStoreID {
 			continue
@@ -127,9 +129,12 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		}
 		candidate := scoredNode{hb: n, score: score, mode: mode}
 		byNode[n.NodeID] = candidate
-		if mode == protocol.RestoreModeFilesystemOnly {
+		switch {
+		case mode == protocol.RestoreModeFilesystemOnly:
 			fallback = append(fallback, candidate)
-		} else {
+		case mode == protocol.RestoreModeMemory && !n.RemoteMemoryRestore:
+			localOnly = append(localOnly, candidate)
+		default:
 			candidates = append(candidates, candidate)
 		}
 	}
@@ -164,7 +169,7 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 	}
 	// Cordon applies to new work. A lifecycle with an assignment or an already
 	// submitted cold Pod must finish on its original node, including on replay.
-	if req.LifecycleID != "" && p.coldAllocator != nil {
+	if req.LifecycleID != "" {
 		previous, err := p.catalog.LookupReservation(ctx, req.LifecycleID)
 		if err != nil {
 			return nil, err
@@ -172,6 +177,8 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		if previous != nil {
 			return decision(previous)
 		}
+	}
+	if req.LifecycleID != "" && p.coldAllocator != nil {
 		pending, err := p.coldAllocator.PendingColdNode(ctx, req.Tier, req.LifecycleID)
 		if err != nil {
 			return nil, err
@@ -195,7 +202,16 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 	}
 
 	var eligible []scoredNode
-	for _, group := range [][]scoredNode{candidates, fallback} {
+	for _, group := range [][]scoredNode{candidates, localOnly, fallback} {
+		if len(group) == 0 {
+			continue
+		}
+		// Without a cold allocator, a reachable pager with an empty pool
+		// cannot supply a Carrier. Try a locally restorable warm slot before
+		// returning. Preserve full memory whenever a compatible node exists.
+		if len(eligible) > 0 && (p.coldAllocator != nil || group[0].mode == protocol.RestoreModeFilesystemOnly) {
+			break
+		}
 		slices.SortFunc(group, func(a, b scoredNode) int {
 			if a.score > b.score {
 				return -1
@@ -208,6 +224,15 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		for _, cand := range group {
 			if p.coldAllocator != nil {
 				available, err := p.coldAllocator.NodeAvailable(ctx, cand.hb.NodeID)
+				if err != nil {
+					return nil, err
+				}
+				if !available {
+					continue
+				}
+			}
+			if cand.mode == protocol.RestoreModeMemory && !cand.hb.RemoteMemoryRestore {
+				available, err := req.probeLocalPages(ctx, cand.hb, wait)
 				if err != nil {
 					return nil, err
 				}
@@ -228,9 +253,6 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 			if !errors.Is(err, store.ErrNoIdleCarrierSlot) {
 				return nil, err
 			}
-		}
-		if len(eligible) > 0 {
-			break
 		}
 	}
 	if len(eligible) == 0 {
@@ -273,6 +295,30 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 
 	retErr = store.ErrNoIdleCarrierSlot
 	return nil, retErr
+}
+
+// A failed node query excludes that candidate. Errors reacquiring the lifecycle
+// lock belong to the placement itself and must stop all attempts to reserve.
+func (req PlacementRequest) probeLocalPages(ctx context.Context, node protocol.NodeHeartbeat, wait placementWait) (bool, error) {
+	if req.checkLocalRestore == nil {
+		return false, nil
+	}
+	var available bool
+	probe := func(ctx context.Context) error {
+		ok, err := req.checkLocalRestore(ctx, node, req.SnapshotID)
+		if err != nil {
+			trace.SpanFromContext(ctx).RecordError(fmt.Errorf("probe local restore on %s: %w", node.NodeID, err))
+		}
+		available = err == nil && ok
+		return ctx.Err()
+	}
+	var err error
+	if wait == nil {
+		err = probe(ctx)
+	} else {
+		err = wait(ctx, probe)
+	}
+	return available, err
 }
 
 func memoryHeadroomScore(n protocol.NodeHeartbeat) float64 {

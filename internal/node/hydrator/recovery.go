@@ -398,11 +398,7 @@ func (s *Service) report(ctx context.Context, st *activeSlotState, state string)
 	return s.cfg.Routes.ReportExecution(ctx, st.route(s.cfg), store.ExecutionReport{State: state, Reason: st.FailureReason})
 }
 
-func (s *Service) RefreshOwnership(ctx context.Context) {
-	var pager string
-	if s.cfg.Arena != nil {
-		pager, _ = s.cfg.Arena.PageServerInstance(ctx)
-	}
+func (s *Service) RefreshOwnership(ctx context.Context, pager string) {
 	s.mu.Lock()
 	slots := make([]*activeSlotState, 0, len(s.activeSlots))
 	for _, st := range s.activeSlots {

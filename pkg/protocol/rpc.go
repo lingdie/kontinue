@@ -62,21 +62,22 @@ type RouteRecord struct {
 
 // NodeHeartbeat is published periodically by kontinued into Redis for Best-of-K placement.
 type NodeHeartbeat struct {
-	VolumeStoreID     string                   `json:"volumeStoreId,omitempty"`
-	CarrierEgress     bool                     `json:"carrierEgress,omitempty"`
-	FilesystemRestore bool                     `json:"filesystemRestore,omitempty"`
-	NodeID            string                   `json:"nodeId"`
-	NodeIP            string                   `json:"nodeIp"`
-	GRPCAddr          string                   `json:"grpcAddr"`
-	P2PAddr           string                   `json:"p2pAddr"`
-	KubeletPort       int                      `json:"kubeletPort"`
-	TotalMemBytes     int64                    `json:"totalMemBytes"`
-	FreeMemBytes      int64                    `json:"freeMemBytes"`
-	ActiveSandboxes   int                      `json:"activeSandboxes"`
-	L1Snapshots       []string                 `json:"l1Snapshots,omitempty"`
-	L2Snapshots       []string                 `json:"l2Snapshots,omitempty"`
-	Fingerprint       CompatibilityFingerprint `json:"fingerprint"`
-	UpdatedAt         time.Time                `json:"updatedAt"`
+	RemoteMemoryRestore bool                     `json:"remoteMemoryRestore"`
+	VolumeStoreID       string                   `json:"volumeStoreId,omitempty"`
+	CarrierEgress       bool                     `json:"carrierEgress,omitempty"`
+	FilesystemRestore   bool                     `json:"filesystemRestore,omitempty"`
+	NodeID              string                   `json:"nodeId"`
+	NodeIP              string                   `json:"nodeIp"`
+	GRPCAddr            string                   `json:"grpcAddr"`
+	P2PAddr             string                   `json:"p2pAddr"`
+	KubeletPort         int                      `json:"kubeletPort"`
+	TotalMemBytes       int64                    `json:"totalMemBytes"`
+	FreeMemBytes        int64                    `json:"freeMemBytes"`
+	ActiveSandboxes     int                      `json:"activeSandboxes"`
+	L1Snapshots         []string                 `json:"l1Snapshots,omitempty"`
+	L2Snapshots         []string                 `json:"l2Snapshots,omitempty"`
+	Fingerprint         CompatibilityFingerprint `json:"fingerprint"`
+	UpdatedAt           time.Time                `json:"updatedAt"`
 }
 
 // --- NodeControlService RPC messages (apiserver / cri-shim -> kontinued) ---
@@ -208,6 +209,14 @@ type GetLatestSnapshotResultResponse struct {
 	ManifestURI string           `json:"manifestUri"`
 }
 
+type CheckLocalRestoreRequest struct {
+	SnapshotID string `json:"snapshotId"`
+}
+
+type CheckLocalRestoreResponse struct {
+	Available bool `json:"available"`
+}
+
 type ResyncIdleCarriersRequest struct{}
 
 type ResyncIdleCarriersResponse struct {
@@ -215,6 +224,7 @@ type ResyncIdleCarriersResponse struct {
 }
 
 type NodeControlServer interface {
+	CheckLocalRestore(context.Context, *CheckLocalRestoreRequest) (*CheckLocalRestoreResponse, error)
 	PrepareCheckpoint(context.Context, *PrepareCheckpointRequest) (*PrepareCheckpointResponse, error)
 	ExecuteCheckpoint(context.Context, *ExecuteCheckpointRequest) (*ExecuteCheckpointResponse, error)
 	ActivateSlot(context.Context, *ActivateSlotRequest) (*ActivateSlotResponse, error)
@@ -245,6 +255,7 @@ var NodeControlServiceDesc = grpc.ServiceDesc{
 	ServiceName: "kontinue.node.v1.NodeControlService",
 	HandlerType: (*NodeControlServer)(nil),
 	Methods: []grpc.MethodDesc{
+		{MethodName: "CheckLocalRestore", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/CheckLocalRestore", NodeControlServer.CheckLocalRestore)},
 		{MethodName: "PrepareCheckpoint", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/PrepareCheckpoint", NodeControlServer.PrepareCheckpoint)},
 		{MethodName: "ExecuteCheckpoint", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/ExecuteCheckpoint", NodeControlServer.ExecuteCheckpoint)},
 		{MethodName: "ActivateSlot", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/ActivateSlot", NodeControlServer.ActivateSlot)},
@@ -276,6 +287,10 @@ func invokeJSON[Req any, Resp any](ctx context.Context, cc grpc.ClientConnInterf
 		return nil, err
 	}
 	return out, nil
+}
+
+func (c *NodeControlClient) CheckLocalRestore(ctx context.Context, req *CheckLocalRestoreRequest, opts ...grpc.CallOption) (*CheckLocalRestoreResponse, error) {
+	return invokeJSON[CheckLocalRestoreRequest, CheckLocalRestoreResponse](ctx, c.cc, "/kontinue.node.v1.NodeControlService/CheckLocalRestore", req, opts...)
 }
 
 func (c *NodeControlClient) PrepareCheckpoint(ctx context.Context, req *PrepareCheckpointRequest, opts ...grpc.CallOption) (*PrepareCheckpointResponse, error) {

@@ -234,7 +234,7 @@ func (r *CarrierPoolReplenisher) PendingColdNode(ctx context.Context, tier, life
 	return pod.Spec.NodeName, nil
 }
 
-func (r *CarrierPoolReplenisher) AllocateColdCarrierSlot(ctx context.Context, node protocol.NodeHeartbeat, tier, lifecycleID string, pending bool, wait coldCarrierWait) (*store.SlotReservation, error) {
+func (r *CarrierPoolReplenisher) AllocateColdCarrierSlot(ctx context.Context, node protocol.NodeHeartbeat, tier, lifecycleID string, pending bool, wait placementWait) (*store.SlotReservation, error) {
 	if r.kube == nil {
 		return nil, store.ErrNoIdleCarrierSlot
 	}
