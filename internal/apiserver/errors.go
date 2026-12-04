@@ -45,10 +45,14 @@ func writeLifecycleError(w http.ResponseWriter, r *http.Request, err error) {
 	writeProblem(w, r, lifecycleErrorProblem(err), err)
 }
 
+var errNoFilesystemLayer = errors.New("snapshot has no declared filesystem layer")
+
 func lifecycleErrorProblem(err error) lifecycleProblem {
 	switch {
 	case errors.Is(err, errOtherTenant), errors.Is(err, store.ErrNotFound):
 		return resourceNotFound
+	case errors.Is(err, errNoFilesystemLayer):
+		return lifecycleProblem{http.StatusConflict, publicError{"filesystem_layer_unavailable", "the snapshot has no filesystem layer for this worker"}}
 	case errors.Is(err, errInvalidVolumeMount):
 		return invalidVolume
 	case errors.Is(err, errCredential):

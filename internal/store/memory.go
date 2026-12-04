@@ -21,29 +21,31 @@ func toSnapshotKind(s string) protocol.SnapshotKind {
 // MemoryMetadataStore provides an in-memory transactional MetadataStore with 100% behavioral parity
 // to PostgresMetadataStore for fast unit tests, e2e tests, and standalone dev clusters.
 type MemoryMetadataStore struct {
-	snapshotLocks *semaphore.Weighted
-	mu            sync.RWMutex
-	templates     map[string]TemplateRecord
-	snapshots     map[string]SnapshotRecord
-	sandboxes     map[string]SandboxRecord
-	volumes       map[string]VolumeRecord
-	deliveries    map[[2]string]*queuedWebhook
-	webhooks      map[string]WebhookRecord
-	forkReceipts  map[[2]string]ForkReceipt
-	leaders       map[string]bool
+	snapshotLocks  *semaphore.Weighted
+	mu             sync.RWMutex
+	templates      map[string]TemplateRecord
+	snapshots      map[string]SnapshotRecord
+	sandboxes      map[string]SandboxRecord
+	volumes        map[string]VolumeRecord
+	deliveries     map[[2]string]*queuedWebhook
+	webhooks       map[string]WebhookRecord
+	deleteReceipts map[[2]string]time.Time
+	forkReceipts   map[[2]string]ForkReceipt
+	leaders        map[string]bool
 }
 
 func NewMemoryMetadataStore() *MemoryMetadataStore {
 	return &MemoryMetadataStore{
-		snapshotLocks: semaphore.NewWeighted(snapshotLockCapacity),
-		templates:     make(map[string]TemplateRecord),
-		snapshots:     make(map[string]SnapshotRecord),
-		sandboxes:     make(map[string]SandboxRecord),
-		volumes:       make(map[string]VolumeRecord),
-		deliveries:    make(map[[2]string]*queuedWebhook),
-		webhooks:      make(map[string]WebhookRecord),
-		forkReceipts:  make(map[[2]string]ForkReceipt),
-		leaders:       make(map[string]bool),
+		snapshotLocks:  semaphore.NewWeighted(snapshotLockCapacity),
+		templates:      make(map[string]TemplateRecord),
+		snapshots:      make(map[string]SnapshotRecord),
+		sandboxes:      make(map[string]SandboxRecord),
+		volumes:        make(map[string]VolumeRecord),
+		deliveries:     make(map[[2]string]*queuedWebhook),
+		webhooks:       make(map[string]WebhookRecord),
+		deleteReceipts: make(map[[2]string]time.Time),
+		forkReceipts:   make(map[[2]string]ForkReceipt),
+		leaders:        make(map[string]bool),
 	}
 }
 
@@ -184,6 +186,7 @@ func (m *MemoryMetadataStore) CreateSnapshot(_ context.Context, snap *SnapshotRe
 	if _, exists := m.snapshots[snap.SnapshotID]; exists {
 		return ErrSnapshotExists
 	}
+	snap.OwnerBound = snap.TenantID != ""
 	m.snapshots[snap.SnapshotID] = *snap
 	return nil
 }
@@ -419,12 +422,29 @@ func (m *MemoryMetadataStore) ListSandboxesToSweep(_ context.Context) ([]Sandbox
 func (m *MemoryMetadataStore) DeleteSandbox(_ context.Context, sandboxID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if sb, ok := m.sandboxes[sandboxID]; ok {
+		m.deleteReceipts[[2]string{sandboxID, ownerID(sb.TenantID)}] = time.Now().Add(SandboxDeleteReceiptTTL)
+	}
 	delete(m.sandboxes, sandboxID)
 	for key := range m.forkReceipts {
 		if key[0] == sandboxID {
 			delete(m.forkReceipts, key)
 		}
 	}
+	return nil
+}
+
+func (m *MemoryMetadataStore) HasSandboxDeleteReceipt(_ context.Context, id, tenant string) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.deleteReceipts[[2]string{id, ownerID(tenant)}].After(time.Now()), nil
+}
+
+func (m *MemoryMetadataStore) PruneSandboxDeleteReceipts(_ context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	maps.DeleteFunc(m.deleteReceipts, func(_ [2]string, until time.Time) bool { return !until.After(now) })
 	return nil
 }
 

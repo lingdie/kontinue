@@ -39,7 +39,7 @@ func (s *Server) BuildGoldenTemplate(ctx context.Context, req CreateTemplateRequ
 func (s *Server) RebuildGoldenTemplate(ctx context.Context, templateID string, req CreateTemplateRequest) (_ *store.TemplateRecord, retErr error) {
 	ctx, span := telemetry.StartSpan(ctx, "kontinue-apiserver", "apiserver.rebuild_golden_template", attribute.String("template.id", templateID))
 	defer func() { telemetry.EndSpan(span, retErr) }()
-	unlock, err := s.lockTemplate(ctx, templateID)
+	unlock, err := s.lockTemplateMutation(ctx, templateID)
 	if err != nil {
 		return nil, err
 	}
@@ -48,7 +48,7 @@ func (s *Server) RebuildGoldenTemplate(ctx context.Context, templateID string, r
 	if err != nil {
 		return nil, err
 	}
-	if t.Build != nil || t.Phase == "Allocating" || t.Phase == "Starting" || t.Phase == "WarmingUp" || t.Phase == store.TemplateCapturing || t.Phase == "Releasing" {
+	if templateBuildActive(t) {
 		return nil, store.ErrTransitionLocked
 	}
 	if req.Name != "" {
@@ -115,6 +115,22 @@ func (s *Server) lockTemplate(ctx context.Context, id string) (func(), error) {
 	}
 	return unlock, nil
 }
+
+// Callers load the current tenant-owned record under this lock before writing.
+func (s *Server) lockTemplateMutation(ctx context.Context, id string) (func(), error) {
+	unlock, err := s.lockTemplate(ctx, id)
+	if errors.Is(err, store.ErrTransitionLocked) {
+		if _, lookupErr := s.template(ctx, id); lookupErr != nil {
+			return nil, lookupErr
+		}
+	}
+	return unlock, err
+}
+
+func templateBuildActive(t *store.TemplateRecord) bool {
+	return t.Build != nil || t.Phase == "Allocating" || t.Phase == "Starting" || t.Phase == "WarmingUp" || t.Phase == store.TemplateCapturing || t.Phase == "Releasing"
+}
+
 func (s *Server) reconcileTemplateBuilds(ctx context.Context) {
 	ids, err := s.cfg.Meta.ListPendingTemplateIDs(ctx)
 	if err != nil {
@@ -254,6 +270,21 @@ func (s *Server) captureTemplate(ctx context.Context, t *store.TemplateRecord) e
 	}
 	prep := &protocol.PrepareCheckpointRequest{SandboxID: "builder-" + t.TemplateID, ExecutionID: 1, LifecycleID: b.LifecycleID, SlotID: b.Slot.SlotID, PodNamespace: b.Slot.PodNamespace, PodName: b.Slot.PodName, PodIP: b.Slot.PodIP,
 		TargetSnapshotID: b.SnapshotID, Kind: protocol.SnapshotKindGoldenTemplate, TemplateID: t.TemplateID, BaseImage: t.BaseImage, BootstrapToken: b.BootstrapToken, LeaveRunning: true, TraceHotPages: t.TraceHotPages}
-	_, err := s.publishCheckpoint(ctx, prep, b.Slot.NodeID, b.Slot.NodeIP, b.Slot.NodeGRPCAddr, b.PeerAddr, checkpointCaptureIfMissing)
+	_, err := s.publishCheckpoint(ctx, prep, t.TenantID, b.Slot.NodeID, b.Slot.NodeIP, b.Slot.NodeGRPCAddr, b.PeerAddr, checkpointCaptureIfMissing)
 	return err
+}
+
+func templateOwnsSnapshot(t *store.TemplateRecord, snapshotID string) bool {
+	if snapshotID == "" {
+		return false
+	}
+	if t.GoldenSnapshotID == snapshotID || (t.Build != nil && t.Build.SnapshotID == snapshotID) {
+		return true
+	}
+	for _, build := range t.History {
+		if build.SnapshotID == snapshotID {
+			return true
+		}
+	}
+	return false
 }

@@ -82,3 +82,13 @@ func TestCRIRuntimeDriverDoesNotStartBesideAnUnremovedPlaceholder(t *testing.T) 
 		t.Fatalf("removed placeholder after stop failure: %d calls", runtime.removes)
 	}
 }
+
+func TestFilesystemRestoreNeedsAUsableLayerAndDriver(t *testing.T) {
+	opts := SwapContainerOptions{RestoreMode: protocol.RestoreModeFilesystemOnly}
+	if _, _, err := new(GVisorSandboxDriver).SwapAndStartSandboxContainer(context.Background(), opts); err == nil {
+		t.Fatal("standalone driver accepted a filesystem restore without a layer")
+	}
+	if _, _, err := new(CRIRuntimeDriver).SwapAndStartSandboxContainer(context.Background(), opts); err == nil {
+		t.Fatal("CRI driver accepted an unsupported filesystem restore")
+	}
+}

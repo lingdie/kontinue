@@ -116,6 +116,9 @@ func (d *GVisorSandboxDriver) hostCommand(ctx context.Context, bin string, args 
 }
 
 func (d *GVisorSandboxDriver) SwapAndStartSandboxContainer(ctx context.Context, opts SwapContainerOptions) (string, string, error) {
+	if opts.RestoreMode == protocol.RestoreModeFilesystemOnly && opts.RootfsLayerPath == "" {
+		return "", "", fmt.Errorf("filesystem restore requires a verified rootfs layer")
+	}
 	rootfsDir, err := d.ensureBaseRootfs(ctx, opts.BaseImage)
 	if err != nil {
 		return "", "", fmt.Errorf("prepare base rootfs for %s: %w", opts.BaseImage, err)
@@ -130,7 +133,7 @@ func (d *GVisorSandboxDriver) SwapAndStartSandboxContainer(ctx context.Context, 
 	if err := os.Mkdir(bundleDir, 0o700); err != nil {
 		return "", "", err
 	}
-	if opts.RestoreMode == protocol.RestoreModeFilesystemOnly && opts.RootfsOverlayDir != "" {
+	if opts.RestoreMode == protocol.RestoreModeFilesystemOnly {
 		isolatedRootfs := filepath.Join(bundleDir, "rootfs")
 		if err := os.MkdirAll(isolatedRootfs, 0o755); err != nil {
 			return "", "", err
@@ -138,7 +141,7 @@ func (d *GVisorSandboxDriver) SwapAndStartSandboxContainer(ctx context.Context, 
 		if err := d.copyRootfs(ctx, rootfsDir, isolatedRootfs); err != nil {
 			return "", "", err
 		}
-		if err := d.copyRootfs(ctx, opts.RootfsOverlayDir, isolatedRootfs); err != nil {
+		if err := applyRootfsLayer(ctx, isolatedRootfs, opts.RootfsLayerPath); err != nil {
 			return "", "", err
 		}
 		rootfsDir = isolatedRootfs

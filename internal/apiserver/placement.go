@@ -21,6 +21,7 @@ type PlacementRequest struct {
 	OriginNodeID                string
 	RequiredFingerprint         *protocol.CompatibilityFingerprint
 	AllowFilesystemOnlyFallback bool
+	getManifest                 func(context.Context, string) (*protocol.SnapshotManifest, error)
 }
 
 type PlacementDecision struct {
@@ -60,7 +61,7 @@ func NewPlacementEngine(catalog store.RuntimeCatalog, coldAllocator ColdSlotAllo
 //  2. Ranks OriginNode (L2 NVMe hit) > L1 tmpfs pinned nodes > Free memory headroom;
 //  3. Atomically claims an idle Carrier Slot via Redis Lua SPOP;
 //  4. Falls back to cold Carrier allocation when the warm pool is empty.
-//     Incompatible hardware is rejected; there is no filesystem-only restore.
+//     Filesystem fallback requires an opted-in caller, a capable node and a declared rootfs layer.
 func (p *PlacementEngine) SelectAndClaimSlot(ctx context.Context, req PlacementRequest) (*PlacementDecision, error) {
 	return p.selectAndClaimSlot(ctx, req, nil)
 }
@@ -92,14 +93,15 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		mode  string
 	}
 
-	var candidates []scoredNode
+	byNode := make(map[string]scoredNode, len(nodes))
+	var candidates, fallback []scoredNode
 	for _, n := range nodes {
 		mode := protocol.RestoreModeMemory
 		if req.SnapshotID == "" {
 			mode = protocol.RestoreModeCold
 		}
 		if req.RequiredFingerprint != nil && req.SnapshotID != "" && !req.RequiredFingerprint.CompatibleWith(n.Fingerprint) {
-			if !req.AllowFilesystemOnlyFallback {
+			if !req.AllowFilesystemOnlyFallback || !n.FilesystemRestore || n.Fingerprint.Architecture == "" || req.RequiredFingerprint.Architecture != n.Fingerprint.Architecture {
 				continue
 			}
 			mode = protocol.RestoreModeFilesystemOnly
@@ -115,11 +117,36 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		if req.SnapshotID != "" && slices.Contains(n.L1Snapshots, req.SnapshotID) {
 			score += 500.0
 		}
-		candidates = append(candidates, scoredNode{hb: n, score: score, mode: mode})
+		candidate := scoredNode{hb: n, score: score, mode: mode}
+		byNode[n.NodeID] = candidate
+		if mode == protocol.RestoreModeFilesystemOnly {
+			fallback = append(fallback, candidate)
+		} else {
+			candidates = append(candidates, candidate)
+		}
 	}
 
+	checkLayer := sync.OnceValue(func() error {
+		if req.getManifest == nil {
+			return errors.New("filesystem restore requires access to the snapshot manifest")
+		}
+		mf, err := req.getManifest(ctx, req.SnapshotID)
+		if err != nil {
+			return err
+		}
+		if !mf.HasFilesystemLayer() || mf.SnapshotID != req.SnapshotID {
+			return errNoFilesystemLayer
+		}
+		return nil
+	})
+	if len(candidates) == 0 && len(fallback) > 0 {
+		if err := checkLayer(); err != nil {
+			return nil, err
+		}
+		candidates = fallback
+	}
 	if len(candidates) == 0 {
-		retErr = fmt.Errorf("no hardware-compatible worker node matches snapshot fingerprint")
+		retErr = fmt.Errorf("%w: no hardware-compatible worker matches the snapshot", store.ErrNoIdleCarrierSlot)
 		return nil, retErr
 	}
 
@@ -133,14 +160,20 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		return 0
 	})
 
+	// A reservation can predate a newly healthy memory-compatible worker.
+	// Keep its original node on replay while preferring full restore for new work.
 	decision := func(reservation *store.SlotReservation) (*PlacementDecision, error) {
-		for _, cand := range candidates {
-			if cand.hb.NodeID == reservation.Slot.NodeID {
-				span.SetAttributes(attribute.String(telemetry.AttrNodeID, cand.hb.NodeID), attribute.String(telemetry.AttrSlotID, reservation.Slot.SlotID), attribute.String(telemetry.AttrRestoreMode, cand.mode), attribute.Bool("carrier.cold_fallback", reservation.Cold))
-				return &PlacementDecision{Node: cand.hb, Slot: reservation.Slot, RestoreMode: cand.mode, ColdFallback: reservation.Cold}, nil
+		cand, ok := byNode[reservation.Slot.NodeID]
+		if !ok {
+			return nil, fmt.Errorf("reserved slot %s is on an unavailable or incompatible worker", reservation.Slot.SlotID)
+		}
+		if cand.mode == protocol.RestoreModeFilesystemOnly {
+			if err := checkLayer(); err != nil {
+				return nil, err
 			}
 		}
-		return nil, fmt.Errorf("reserved slot %s is on an unavailable or incompatible worker", reservation.Slot.SlotID)
+		span.SetAttributes(attribute.String(telemetry.AttrNodeID, cand.hb.NodeID), attribute.String(telemetry.AttrSlotID, reservation.Slot.SlotID), attribute.String(telemetry.AttrRestoreMode, cand.mode), attribute.Bool("carrier.cold_fallback", reservation.Cold))
+		return &PlacementDecision{Node: cand.hb, Slot: reservation.Slot, RestoreMode: cand.mode, ColdFallback: reservation.Cold}, nil
 	}
 	for _, cand := range candidates {
 		r, err := p.catalog.ReserveIdleSlot(ctx, cand.hb.NodeID, req.Tier, req.LifecycleID, false)
@@ -169,15 +202,23 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 				return nil, err
 			}
 		}
+		if pendingNode != "" {
+			cand, ok := byNode[pendingNode]
+			if !ok {
+				return nil, fmt.Errorf("pending Carrier node %s is unavailable or incompatible", pendingNode)
+			}
+			if cand.mode == protocol.RestoreModeFilesystemOnly {
+				if err := checkLayer(); err != nil {
+					return nil, err
+				}
+			}
+			candidates = []scoredNode{cand}
+		}
 		// Count both provisioning and queued requests so a burst does not
 		// concentrate its Carrier starts on one compatible worker.
 		p.coldMu.Lock()
 		pick := candidates[0]
 		for _, cand := range candidates {
-			if cand.hb.NodeID == pendingNode {
-				pick = cand
-				break
-			}
 			if p.coldInFlight[cand.hb.NodeID] < p.coldInFlight[pick.hb.NodeID] {
 				pick = cand
 			}

@@ -37,21 +37,21 @@ type RuntimeDriver interface {
 }
 
 type SwapContainerOptions struct {
-	ContainerID      string
-	ExecutionID      int64
-	LifecycleID      string
-	Slot             protocol.CarrierSlot
-	SandboxID        string
-	BaseImage        string
-	RestoreViewDir   string
-	RestoreMode      string
-	BootstrapToken   string
-	AccessToken      string
-	CPUMillis        int64
-	MemoryBytes      int64
-	RootfsOverlayDir string
-	Volumes          []protocol.VolumeMount
-	VolumeRootDir    string
+	ContainerID     string
+	ExecutionID     int64
+	LifecycleID     string
+	Slot            protocol.CarrierSlot
+	SandboxID       string
+	BaseImage       string
+	RestoreViewDir  string
+	RestoreMode     string
+	BootstrapToken  string
+	AccessToken     string
+	CPUMillis       int64
+	MemoryBytes     int64
+	RootfsLayerPath string
+	Volumes         []protocol.VolumeMount
+	VolumeRootDir   string
 }
 
 // RoutePublisher updates Redis route records with ExecutionID Lua fencing when a slot goes live.
@@ -380,7 +380,7 @@ func (s *Service) HydrateSlot(ctx context.Context, req *protocol.HydrateSlotRequ
 
 	var copiedBytes int64
 	var viewDir string
-	var rootfsOverlayDir string
+	var rootfsLayerPath string
 	arenaTier := "COLD_BOOT"
 	restoreMode := req.RestoreMode
 	if restoreMode == "" {
@@ -389,6 +389,18 @@ func (s *Service) HydrateSlot(ctx context.Context, req *protocol.HydrateSlotRequ
 		} else {
 			restoreMode = protocol.RestoreModeCold
 		}
+	}
+	switch restoreMode {
+	case protocol.RestoreModeCold:
+		if req.SnapshotID != "" {
+			return nil, status.Error(codes.InvalidArgument, "cold start cannot restore a snapshot")
+		}
+	case protocol.RestoreModeMemory, protocol.RestoreModeFilesystemOnly:
+		if req.SnapshotID == "" {
+			return nil, status.Error(codes.InvalidArgument, "restore requires a snapshot ID")
+		}
+	default:
+		return nil, status.Error(codes.InvalidArgument, "unknown restore mode")
 	}
 	bootstrapToken := req.BootstrapToken
 	baseImage := req.BaseImage
@@ -465,14 +477,15 @@ func (s *Service) HydrateSlot(ctx context.Context, req *protocol.HydrateSlotRequ
 			baseImage = mf.BaseImage
 		}
 	} else if req.SnapshotID != "" && restoreMode == protocol.RestoreModeFilesystemOnly {
-		rootfsOverlayDir, err = s.cfg.Arena.PrepareFilesystemRootfs(ctx, req.SnapshotID, filepath.Join(s.cfg.ScratchDir, "rootfs-"+st.ContainerID))
+		st.FilesystemRootfsDir = filepath.Join(s.cfg.ScratchDir, "rootfs-"+st.ContainerID)
+		// Record the directory before extraction so a replacement daemon can clean it.
+		if err := s.journal.write(st.ownership, false); err != nil {
+			return nil, err
+		}
+		rootfsLayerPath, err = s.cfg.Arena.StageFilesystemLayer(ctx, req.SnapshotID, st.FilesystemRootfsDir)
 		if err != nil {
 			retErr = fmt.Errorf("prepare filesystem restore: %w", err)
 			return nil, retErr
-		}
-		st.FilesystemRootfsDir = rootfsOverlayDir
-		if err := s.journal.write(st.ownership, false); err != nil {
-			return nil, err
 		}
 	}
 	if bootstrapToken == "" {
@@ -485,21 +498,21 @@ func (s *Service) HydrateSlot(ctx context.Context, req *protocol.HydrateSlotRequ
 	}
 
 	newCID, ktdEndpoint, err := s.cfg.Driver.SwapAndStartSandboxContainer(ctx, SwapContainerOptions{
-		ContainerID:      st.ContainerID,
-		ExecutionID:      req.ExecutionID,
-		LifecycleID:      req.LifecycleID,
-		Slot:             req.Slot,
-		SandboxID:        req.SandboxID,
-		BaseImage:        baseImage,
-		RestoreViewDir:   viewDir,
-		RestoreMode:      restoreMode,
-		BootstrapToken:   bootstrapToken,
-		AccessToken:      req.AccessToken,
-		CPUMillis:        req.CPUMillis,
-		MemoryBytes:      req.MemoryBytes,
-		RootfsOverlayDir: rootfsOverlayDir,
-		Volumes:          req.Volumes,
-		VolumeRootDir:    s.cfg.VolumeRootDir,
+		ContainerID:     st.ContainerID,
+		ExecutionID:     req.ExecutionID,
+		LifecycleID:     req.LifecycleID,
+		Slot:            req.Slot,
+		SandboxID:       req.SandboxID,
+		BaseImage:       baseImage,
+		RestoreViewDir:  viewDir,
+		RestoreMode:     restoreMode,
+		BootstrapToken:  bootstrapToken,
+		AccessToken:     req.AccessToken,
+		CPUMillis:       req.CPUMillis,
+		MemoryBytes:     req.MemoryBytes,
+		RootfsLayerPath: rootfsLayerPath,
+		Volumes:         req.Volumes,
+		VolumeRootDir:   s.cfg.VolumeRootDir,
 	})
 	if err != nil {
 		retErr = fmt.Errorf("swap carrier container: %w", err)
@@ -912,6 +925,9 @@ func NewCRIRuntimeDriver(rt runtimeapi.RuntimeServiceClient, img runtimeapi.Imag
 }
 
 func (d *CRIRuntimeDriver) SwapAndStartSandboxContainer(ctx context.Context, opts SwapContainerOptions) (string, string, error) {
+	if opts.RestoreMode == protocol.RestoreModeFilesystemOnly {
+		return "", "", status.Error(codes.FailedPrecondition, "CRI driver cannot apply a filesystem restore layer")
+	}
 	if opts.BaseImage != "" {
 		_, _ = d.imageClient.PullImage(ctx, &runtimeapi.PullImageRequest{
 			Image: &runtimeapi.ImageSpec{Image: opts.BaseImage},

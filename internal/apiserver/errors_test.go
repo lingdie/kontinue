@@ -39,7 +39,7 @@ func TestLifecycleRoutingErrorsKeepHTTPStatusAndChallenge(t *testing.T) {
 		challenge     string
 	}{
 		{"POST", "/v1/sandboxes", false, 401, "unauthorized", "Bearer"},
-		{"GET", "/v1/sandboxes", true, 405, "method_not_allowed", ""},
+		{"PATCH", "/v1/sandboxes", true, 405, "method_not_allowed", ""},
 		{"POST", "/v1/sandboxes/box/unknown", true, 404, "not_found", ""},
 		{"POST", "/internal/gateway/sandboxes/box/resume", false, 401, "unauthorized", ""},
 	} {

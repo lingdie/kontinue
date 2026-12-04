@@ -1,6 +1,9 @@
 package protocol
 
-import "time"
+import (
+	"encoding/hex"
+	"time"
+)
 
 const (
 	// DefaultChunkSize is 2 MiB, aligned with Linux Transparent Hugepages (PMD) and gVisor MemoryFile blocks.
@@ -90,6 +93,15 @@ type SnapshotManifest struct {
 	OriginPeerAddr     string                   `json:"originPeerAddr,omitempty"`
 	BootstrapToken     string                   `json:"bootstrapToken,omitempty"`
 	Fingerprint        CompatibilityFingerprint `json:"fingerprint"`
+}
+
+// HasFilesystemLayer reports whether a checkpoint declares a verifiable rootfs artifact.
+func (m *SnapshotManifest) HasFilesystemLayer() bool {
+	if m == nil || m.RootfsUpperTarSize <= 0 || len(m.RootfsUpperTarHash) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(m.RootfsUpperTarHash)
+	return err == nil
 }
 
 // KubeletCheckpointDescriptor is written inside /var/lib/kubelet/checkpoints/checkpoint-*.tar

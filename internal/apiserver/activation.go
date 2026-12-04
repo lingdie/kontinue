@@ -100,6 +100,9 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 				return nil, err
 			}
 			request.RequiredFingerprint = &snapshot.Fingerprint
+			if s.cfg.CAS != nil {
+				request.getManifest = s.cfg.CAS.GetManifest
+			}
 		}
 		wait := func(waitCtx context.Context, ready func(context.Context) error) error {
 			lock.close()

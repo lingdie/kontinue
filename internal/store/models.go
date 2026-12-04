@@ -19,6 +19,7 @@ var (
 )
 
 const AdmissionTTL = 2 * time.Minute
+const SandboxDeleteReceiptTTL = 24 * time.Hour
 
 type SandboxState string
 
@@ -79,6 +80,7 @@ type TemplateRecord struct {
 }
 
 type SnapshotRecord struct {
+	OwnerBound       bool                              `json:"-"`
 	SnapshotID       string                            `json:"snapshotId"`
 	TenantID         string                            `json:"-"`
 	Kind             protocol.SnapshotKind             `json:"kind"`
@@ -225,11 +227,14 @@ type MetadataStore interface {
 	CreateSandbox(ctx context.Context, sbx *SandboxRecord) error
 	GetSandbox(ctx context.Context, sandboxID string) (*SandboxRecord, error)
 	ListSandboxes(ctx context.Context) ([]SandboxRecord, error)
+	ListSandboxPage(ctx context.Context, q SandboxPageQuery) ([]SandboxRecord, string, error)
 	CommitFork(ctx context.Context, source *SandboxRecord, children []*SandboxRecord) error
 	GetForkReceipt(ctx context.Context, sourceID, requestKey string) (*ForkReceipt, error)
 	SaveSandbox(ctx context.Context, sbx *SandboxRecord) error
 	ListSandboxesToSweep(ctx context.Context) ([]SandboxRecord, error)
 	DeleteSandbox(ctx context.Context, sandboxID string) error
+	HasSandboxDeleteReceipt(ctx context.Context, sandboxID, tenant string) (bool, error)
+	PruneSandboxDeleteReceipts(ctx context.Context) error
 
 	CreateVolume(ctx context.Context, volume *VolumeRecord) error
 	GetVolume(ctx context.Context, volumeID string) (*VolumeRecord, error)

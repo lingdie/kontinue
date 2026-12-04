@@ -32,6 +32,21 @@ type Backend interface {
 	DeleteBlob(ctx context.Context, key string) error
 }
 
+// OpenBlob streams objects from the filesystem and HTTP backends. Third-party
+// backends that implement the original Backend interface may still use GetBlob.
+func OpenBlob(ctx context.Context, backend Backend, key string) (io.ReadCloser, error) {
+	if b, ok := backend.(interface {
+		OpenBlob(context.Context, string) (io.ReadCloser, error)
+	}); ok {
+		return b.OpenBlob(ctx, key)
+	}
+	data, err := backend.GetBlob(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	return io.NopCloser(bytes.NewReader(data)), nil
+}
+
 func ChunkKey(blake3Hash string) string {
 	if len(blake3Hash) >= 4 {
 		return fmt.Sprintf("cas/chunks/%s/%s.bin", blake3Hash[:4], blake3Hash)
@@ -134,6 +149,21 @@ func (b *LocalFSBackend) PutBlob(_ context.Context, key string, r io.Reader, _ i
 		return err
 	}
 	return os.Rename(tmp, p)
+}
+
+func (b *LocalFSBackend) OpenBlob(_ context.Context, key string) (io.ReadCloser, error) {
+	p, err := b.safePath(key)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrObjectNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
 }
 
 func (b *LocalFSBackend) GetBlob(_ context.Context, key string) ([]byte, error) {
@@ -304,7 +334,7 @@ func (h *HTTPObjectStoreBackend) PutBlob(ctx context.Context, key string, r io.R
 	return fmt.Errorf("PUT %s failed (%d): %s", key, resp.StatusCode, string(body))
 }
 
-func (h *HTTPObjectStoreBackend) GetBlob(ctx context.Context, key string) ([]byte, error) {
+func (h *HTTPObjectStoreBackend) OpenBlob(ctx context.Context, key string) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.urlFor(key), nil)
 	if err != nil {
 		return nil, err
@@ -314,14 +344,24 @@ func (h *HTTPObjectStoreBackend) GetBlob(ctx context.Context, key string) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
+		resp.Body.Close()
 		return nil, ErrObjectNotFound
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		resp.Body.Close()
 		return nil, fmt.Errorf("GET %s failed (%d)", key, resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	return resp.Body, nil
+}
+
+func (h *HTTPObjectStoreBackend) GetBlob(ctx context.Context, key string) ([]byte, error) {
+	r, err := h.OpenBlob(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	return io.ReadAll(r)
 }
 
 func (h *HTTPObjectStoreBackend) GetBlobRange(ctx context.Context, key string, offset int64, length int64) ([]byte, error) {

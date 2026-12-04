@@ -58,6 +58,15 @@ CREATE TABLE IF NOT EXISTS kt_snapshots (
 );
 
 ALTER TABLE kt_snapshots ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'local';
+ALTER TABLE kt_snapshots ADD COLUMN IF NOT EXISTS owner_bound BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE INDEX IF NOT EXISTS idx_kt_unbound_golden_snapshots ON kt_snapshots(template_id)
+    WHERE kind='GoldenTemplate' AND NOT owner_bound;
+
+UPDATE kt_snapshots s SET tenant_id=COALESCE(NULLIF(t.tenant_id,''),'local'), owner_bound=TRUE
+FROM kt_templates t
+WHERE s.kind='GoldenTemplate' AND NOT s.owner_bound AND t.template_id=s.template_id
+  AND (s.snapshot_id=t.golden_snapshot_id OR s.snapshot_id=t.build->>'snapshotId'
+       OR t.details->'history' @> jsonb_build_array(jsonb_build_object('snapshotId', s.snapshot_id)));
 
 CREATE TABLE IF NOT EXISTS kt_sandboxes (
     sandbox_id            TEXT PRIMARY KEY,
@@ -66,6 +75,14 @@ CREATE TABLE IF NOT EXISTS kt_sandboxes (
     active_snapshot_id    TEXT NOT NULL DEFAULT '',
     updated_at            TIMESTAMPTZ NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS kt_sandbox_delete_receipts (
+    sandbox_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (sandbox_id, tenant_id)
+);
+CREATE INDEX IF NOT EXISTS idx_kt_sandbox_delete_expiry ON kt_sandbox_delete_receipts(expires_at);
 
 CREATE TABLE IF NOT EXISTS kt_fork_receipts (
     source_id TEXT NOT NULL REFERENCES kt_sandboxes(sandbox_id) ON DELETE CASCADE,
@@ -107,6 +124,8 @@ CREATE INDEX IF NOT EXISTS idx_kt_webhook_deliveries_due ON kt_webhook_deliverie
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_kt_sandboxes_create_key
 ON kt_sandboxes ((payload_json->>'createKey')) WHERE payload_json ? 'createKey';
+CREATE INDEX IF NOT EXISTS idx_kt_sandboxes_tenant_page ON kt_sandboxes
+((COALESCE(NULLIF(payload_json->>'tenantId',''),'local')), sandbox_id COLLATE "C");
 CREATE INDEX IF NOT EXISTS idx_kt_sandboxes_state ON kt_sandboxes(state);
 CREATE INDEX IF NOT EXISTS idx_kt_snapshots_superseded ON kt_snapshots(superseded);
 `
@@ -358,15 +377,16 @@ func (s *PostgresMetadataStore) CreateSnapshot(ctx context.Context, snap *Snapsh
 	if snap.CreatedAt.IsZero() {
 		snap.CreatedAt = time.Now().UTC()
 	}
+	snap.OwnerBound = snap.TenantID != ""
 	fpRaw, _ := json.Marshal(snap.Fingerprint)
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO kt_snapshots (
-			snapshot_id, tenant_id, kind, template_id, source_sandbox_id, parent_snapshot_id,
+			snapshot_id, tenant_id, owner_bound, kind, template_id, source_sandbox_id, parent_snapshot_id,
 			base_image, manifest_uri, origin_node_id, origin_peer_addr,
 			total_memory_bytes, dirty_memory_bytes, dirty_chunks, reused_chunks,
 			superseded, bootstrap_token, fingerprint_json, created_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
-		snap.SnapshotID, snap.TenantID, string(snap.Kind), snap.TemplateID, snap.SourceSandboxID, snap.ParentSnapshotID,
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+		snap.SnapshotID, snap.TenantID, snap.OwnerBound, string(snap.Kind), snap.TemplateID, snap.SourceSandboxID, snap.ParentSnapshotID,
 		snap.BaseImage, snap.ManifestURI, snap.OriginNodeID, snap.OriginPeerAddr,
 		snap.TotalMemoryBytes, snap.DirtyMemoryBytes, snap.DirtyChunks, snap.ReusedChunks,
 		snap.Superseded, snap.BootstrapToken, fpRaw, snap.CreatedAt,
@@ -383,13 +403,13 @@ func (s *PostgresMetadataStore) GetSnapshot(ctx context.Context, snapshotID stri
 	var kindStr string
 	var fpRaw []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT snapshot_id, tenant_id, kind, template_id, source_sandbox_id, parent_snapshot_id,
+		SELECT snapshot_id, tenant_id, owner_bound, kind, template_id, source_sandbox_id, parent_snapshot_id,
 		       base_image, manifest_uri, origin_node_id, origin_peer_addr,
 		       total_memory_bytes, dirty_memory_bytes, dirty_chunks, reused_chunks,
 		       superseded, bootstrap_token, fingerprint_json, created_at
 		FROM kt_snapshots WHERE snapshot_id = $1`, snapshotID,
 	).Scan(
-		&snap.SnapshotID, &snap.TenantID, &kindStr, &snap.TemplateID, &snap.SourceSandboxID, &snap.ParentSnapshotID,
+		&snap.SnapshotID, &snap.TenantID, &snap.OwnerBound, &kindStr, &snap.TemplateID, &snap.SourceSandboxID, &snap.ParentSnapshotID,
 		&snap.BaseImage, &snap.ManifestURI, &snap.OriginNodeID, &snap.OriginPeerAddr,
 		&snap.TotalMemoryBytes, &snap.DirtyMemoryBytes, &snap.DirtyChunks, &snap.ReusedChunks,
 		&snap.Superseded, &snap.BootstrapToken, &fpRaw, &snap.CreatedAt,
@@ -412,7 +432,7 @@ func (s *PostgresMetadataStore) MarkSnapshotSuperseded(ctx context.Context, snap
 
 func (s *PostgresMetadataStore) ListGCandidateSnapshots(ctx context.Context) ([]SnapshotRecord, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT s.snapshot_id, s.tenant_id, s.kind, s.template_id, s.source_sandbox_id, s.parent_snapshot_id,
+		SELECT s.snapshot_id, s.tenant_id, s.owner_bound, s.kind, s.template_id, s.source_sandbox_id, s.parent_snapshot_id,
 		       s.base_image, s.manifest_uri, s.origin_node_id, s.origin_peer_addr,
 		       s.total_memory_bytes, s.dirty_memory_bytes, s.dirty_chunks, s.reused_chunks,
 		       s.superseded, s.bootstrap_token, s.fingerprint_json, s.created_at
@@ -431,7 +451,7 @@ func (s *PostgresMetadataStore) ListGCandidateSnapshots(ctx context.Context) ([]
 		var kindStr string
 		var fpRaw []byte
 		if err := rows.Scan(
-			&snap.SnapshotID, &snap.TenantID, &kindStr, &snap.TemplateID, &snap.SourceSandboxID, &snap.ParentSnapshotID,
+			&snap.SnapshotID, &snap.TenantID, &snap.OwnerBound, &kindStr, &snap.TemplateID, &snap.SourceSandboxID, &snap.ParentSnapshotID,
 			&snap.BaseImage, &snap.ManifestURI, &snap.OriginNodeID, &snap.OriginPeerAddr,
 			&snap.TotalMemoryBytes, &snap.DirtyMemoryBytes, &snap.DirtyChunks, &snap.ReusedChunks,
 			&snap.Superseded, &snap.BootstrapToken, &fpRaw, &snap.CreatedAt,
@@ -467,7 +487,7 @@ func (s *PostgresMetadataStore) UnpublishedSnapshot(ctx context.Context) (string
 
 func (s *PostgresMetadataStore) ListAllSnapshots(ctx context.Context) ([]SnapshotRecord, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT snapshot_id, tenant_id, kind, template_id, source_sandbox_id, parent_snapshot_id,
+		SELECT snapshot_id, tenant_id, owner_bound, kind, template_id, source_sandbox_id, parent_snapshot_id,
 		       base_image, manifest_uri, origin_node_id, origin_peer_addr,
 		       total_memory_bytes, dirty_memory_bytes, dirty_chunks, reused_chunks,
 		       superseded, bootstrap_token, fingerprint_json, created_at
@@ -482,7 +502,7 @@ func (s *PostgresMetadataStore) ListAllSnapshots(ctx context.Context) ([]Snapsho
 		var kindStr string
 		var fpRaw []byte
 		if err := rows.Scan(
-			&snap.SnapshotID, &snap.TenantID, &kindStr, &snap.TemplateID, &snap.SourceSandboxID, &snap.ParentSnapshotID,
+			&snap.SnapshotID, &snap.TenantID, &snap.OwnerBound, &kindStr, &snap.TemplateID, &snap.SourceSandboxID, &snap.ParentSnapshotID,
 			&snap.BaseImage, &snap.ManifestURI, &snap.OriginNodeID, &snap.OriginPeerAddr,
 			&snap.TotalMemoryBytes, &snap.DirtyMemoryBytes, &snap.DirtyChunks, &snap.ReusedChunks,
 			&snap.Superseded, &snap.BootstrapToken, &fpRaw, &snap.CreatedAt,
@@ -660,7 +680,23 @@ func (s *PostgresMetadataStore) ListSandboxesToSweep(ctx context.Context) ([]San
 }
 
 func (s *PostgresMetadataStore) DeleteSandbox(ctx context.Context, sandboxID string) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM kt_sandboxes WHERE sandbox_id = $1`, sandboxID)
+	_, err := s.pool.Exec(ctx, `WITH deleted AS (
+		DELETE FROM kt_sandboxes WHERE sandbox_id=$1 RETURNING sandbox_id, payload_json->>'tenantId' AS owner
+	) INSERT INTO kt_sandbox_delete_receipts (sandbox_id, tenant_id, expires_at)
+	SELECT sandbox_id, COALESCE(NULLIF(owner,''),'local'), now() + $2 * interval '1 second' FROM deleted
+	ON CONFLICT (sandbox_id, tenant_id) DO UPDATE SET expires_at = EXCLUDED.expires_at`, sandboxID, int64(SandboxDeleteReceiptTTL/time.Second))
+	return err
+}
+
+func (s *PostgresMetadataStore) HasSandboxDeleteReceipt(ctx context.Context, id, tenant string) (bool, error) {
+	var found bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kt_sandbox_delete_receipts
+		WHERE sandbox_id=$1 AND tenant_id=$2 AND expires_at > now())`, id, ownerID(tenant)).Scan(&found)
+	return found, err
+}
+
+func (s *PostgresMetadataStore) PruneSandboxDeleteReceipts(ctx context.Context) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM kt_sandbox_delete_receipts WHERE expires_at <= now()`)
 	return err
 }
 

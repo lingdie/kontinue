@@ -61,18 +61,19 @@ type RouteRecord struct {
 
 // NodeHeartbeat is published periodically by kontinued into Redis for Best-of-K placement.
 type NodeHeartbeat struct {
-	NodeID          string                   `json:"nodeId"`
-	NodeIP          string                   `json:"nodeIp"`
-	GRPCAddr        string                   `json:"grpcAddr"`
-	P2PAddr         string                   `json:"p2pAddr"`
-	KubeletPort     int                      `json:"kubeletPort"`
-	TotalMemBytes   int64                    `json:"totalMemBytes"`
-	FreeMemBytes    int64                    `json:"freeMemBytes"`
-	ActiveSandboxes int                      `json:"activeSandboxes"`
-	L1Snapshots     []string                 `json:"l1Snapshots,omitempty"`
-	L2Snapshots     []string                 `json:"l2Snapshots,omitempty"`
-	Fingerprint     CompatibilityFingerprint `json:"fingerprint"`
-	UpdatedAt       time.Time                `json:"updatedAt"`
+	FilesystemRestore bool                     `json:"filesystemRestore,omitempty"`
+	NodeID            string                   `json:"nodeId"`
+	NodeIP            string                   `json:"nodeIp"`
+	GRPCAddr          string                   `json:"grpcAddr"`
+	P2PAddr           string                   `json:"p2pAddr"`
+	KubeletPort       int                      `json:"kubeletPort"`
+	TotalMemBytes     int64                    `json:"totalMemBytes"`
+	FreeMemBytes      int64                    `json:"freeMemBytes"`
+	ActiveSandboxes   int                      `json:"activeSandboxes"`
+	L1Snapshots       []string                 `json:"l1Snapshots,omitempty"`
+	L2Snapshots       []string                 `json:"l2Snapshots,omitempty"`
+	Fingerprint       CompatibilityFingerprint `json:"fingerprint"`
+	UpdatedAt         time.Time                `json:"updatedAt"`
 }
 
 // --- NodeControlService RPC messages (apiserver / cri-shim -> kontinued) ---

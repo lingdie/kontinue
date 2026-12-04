@@ -173,17 +173,18 @@ func main() {
 			svc.RefreshOwnership(ctx)
 			l1, l2 := arenaMgr.Inventory()
 			_ = catalog.UpsertNodeHeartbeat(ctx, protocol.NodeHeartbeat{
-				NodeID:          *nodeID,
-				NodeIP:          *nodeIP,
-				GRPCAddr:        advertiseGRPC,
-				P2PAddr:         advertiseGRPC,
-				KubeletPort:     10250,
-				TotalMemBytes:   16 << 30,
-				FreeMemBytes:    12 << 30,
-				ActiveSandboxes: svc.ActiveCount(),
-				L1Snapshots:     l1,
-				L2Snapshots:     l2,
-				Fingerprint:     fp,
+				NodeID:            *nodeID,
+				NodeIP:            *nodeIP,
+				GRPCAddr:          advertiseGRPC,
+				P2PAddr:           advertiseGRPC,
+				KubeletPort:       10250,
+				FilesystemRestore: true, // This daemon uses the standalone gVisor driver.
+				TotalMemBytes:     16 << 30,
+				FreeMemBytes:      12 << 30,
+				ActiveSandboxes:   svc.ActiveCount(),
+				L1Snapshots:       l1,
+				L2Snapshots:       l2,
+				Fingerprint:       fp,
 			}, 20*time.Second)
 		}
 		publish()

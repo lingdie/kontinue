@@ -483,8 +483,11 @@ def template():
         assert state == "Ready|" + snap + "|t", state
         assert sql(f"SELECT count(*) FROM kt_snapshots WHERE snapshot_id='{candidate}';") == "0"
         worker = b["slot"]["nodeId"]
-        owners = run("docker", "exec", worker, "sh", "-c",
-                     """jq -sc --arg id "$1" '[.[]|select(.sandboxId==$id)]|length' /var/lib/kontinue-arena/cas/scratch/ownership/*.json""", "sh", builder)
+        owners = run("docker", "exec", worker, "bash", "-ec",
+                     """cd /var/lib/kontinue-arena/cas/scratch/ownership
+                        shopt -s nullglob
+                        jq -sc --arg id "$1" '[.[]|select(.sandboxId==$id)]|length' ./*.json </dev/null""",
+                     "bash", builder)
         assert owners == "0"
     until(finished)
     assert run("docker", "exec", control, "curl", "-fsS", manifest_url) == manifest

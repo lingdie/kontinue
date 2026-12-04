@@ -224,7 +224,7 @@ func TestLostOwnerRecoversPublishedCheckpointBeforeFailing(t *testing.T) {
 			catalog := store.NewMemoryRuntimeCatalog()
 			server := NewServer(ServerConfig{Meta: meta, Catalog: catalog})
 			defer server.Close()
-			box := &store.SandboxRecord{SandboxID: "box", ExecutionID: 2, LifecycleID: "life", CurrentSlotID: "slot", CurrentNodeID: "node", PodIP: "10.0.0.1", State: store.SandboxStateSuspending, PendingSnapshotID: "pending"}
+			box := &store.SandboxRecord{SandboxID: "box", TenantID: "origin-tenant", ExecutionID: 2, LifecycleID: "life", CurrentSlotID: "slot", CurrentNodeID: "node", PodIP: "10.0.0.1", State: store.SandboxStateSuspending, PendingSnapshotID: "pending"}
 			if tc.kind == protocol.SnapshotKindLiveFork {
 				box.State, box.PendingSnapshotID = store.SandboxStateRunning, ""
 				box.PendingFork = &store.PendingFork{SnapshotID: "pending"}
@@ -252,7 +252,7 @@ func TestLostOwnerRecoversPublishedCheckpointBeforeFailing(t *testing.T) {
 					state = store.SandboxStateSuspended
 				}
 				snapshot, err := meta.GetSnapshot(ctx, "pending")
-				if err != nil || snapshot.Kind != tc.kind || snapshot.ManifestURI != "file://pending" {
+				if err != nil || snapshot.Kind != tc.kind || snapshot.TenantID != box.TenantID || !snapshot.OwnerBound || snapshot.ManifestURI != "file://pending" {
 					t.Fatalf("did not publish replayed snapshot: got=%+v err=%v", snapshot, err)
 				}
 			} else if tc.result == "missing" {

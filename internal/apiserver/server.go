@@ -248,7 +248,11 @@ func (s *Server) handleTemplateByID(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, methodNotAllowed, nil)
 		return
 	}
-	if len(parts) == 2 && parts[1] == "logs" && r.Method == http.MethodGet {
+	if len(parts) == 2 && parts[1] == "logs" {
+		if r.Method != http.MethodGet {
+			writeProblem(w, r, methodNotAllowed, nil)
+			return
+		}
 		tpl, err := s.template(r.Context(), parts[0])
 		if err != nil {
 			writeLifecycleError(w, r, err)
@@ -257,12 +261,22 @@ func (s *Server) handleTemplateByID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"templateId": tpl.TemplateID, "version": tpl.Version, "phase": tpl.Phase, "statusMessage": tpl.StatusMessage, "logs": append([]string(nil), tpl.BuildLogs...)})
 		return
 	}
-	if len(parts) == 2 && parts[1] == "tags" && r.Method == http.MethodPost {
+	if len(parts) == 2 && parts[1] == "tags" {
+		if r.Method != http.MethodPost {
+			writeProblem(w, r, methodNotAllowed, nil)
+			return
+		}
 		var req TemplateTagRequest
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 			writeProblem(w, r, invalidJSON, err)
 			return
 		}
+		unlock, err := s.lockTemplateMutation(r.Context(), parts[0])
+		if err != nil {
+			writeLifecycleError(w, r, err)
+			return
+		}
+		defer unlock()
 		tpl, err := s.template(r.Context(), parts[0])
 		if err != nil {
 			writeLifecycleError(w, r, err)
@@ -281,7 +295,11 @@ func (s *Server) handleTemplateByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		snapshot, err := s.cfg.Meta.GetSnapshot(r.Context(), snapshotID)
-		if err != nil || snapshot.TemplateID != tpl.TemplateID || !s.snapshotVisible(r.Context(), snapshot) {
+		if err != nil {
+			writeLifecycleError(w, r, err)
+			return
+		}
+		if snapshot.TemplateID != tpl.TemplateID || !s.snapshotVisible(r.Context(), snapshot) {
 			writeProblem(w, r, resourceNotFound, store.ErrNotFound)
 			return
 		}
@@ -297,7 +315,19 @@ func (s *Server) handleTemplateByID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, publicTemplate(tpl))
 		return
 	}
+	if len(parts) != 1 || parts[0] == "" {
+		writeProblem(w, r, resourceNotFound, nil)
+		return
+	}
 	id := parts[0]
+	if r.Method == http.MethodDelete {
+		unlock, err := s.lockTemplateMutation(r.Context(), id)
+		if err != nil {
+			writeLifecycleError(w, r, err)
+			return
+		}
+		defer unlock()
+	}
 	tpl, err := s.template(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeProblem(w, r, templateNotFound, err)
@@ -311,7 +341,7 @@ func (s *Server) handleTemplateByID(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, publicTemplate(tpl))
 	case http.MethodDelete:
-		if tpl.Build != nil || tpl.Phase == "Allocating" || tpl.Phase == "Starting" || tpl.Phase == "WarmingUp" || tpl.Phase == store.TemplateCapturing || tpl.Phase == "Releasing" {
+		if templateBuildActive(tpl) {
 			writeProblem(w, r, transitionInProgress, fmt.Errorf("template build is still active"))
 			return
 		}
@@ -442,64 +472,44 @@ func (s *Server) handleSnapshotByID(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) snapshotVisible(ctx context.Context, snapshot *store.SnapshotRecord) bool {
+	if snapshot.Kind == protocol.SnapshotKindGoldenTemplate && !snapshot.OwnerBound {
+		// An older publisher could take the tenant from an unrelated sandbox
+		// with the same name as its builder. Only the template identifies it.
+		tpl, err := s.cfg.Meta.GetTemplate(ctx, snapshot.TemplateID)
+		return err == nil && templateOwnsSnapshot(tpl, snapshot.SnapshotID) && visible(ctx, tpl.TenantID)
+	}
 	if snapshot.TenantID != "" {
 		return visible(ctx, snapshot.TenantID)
 	}
 	if snapshot.SourceSandboxID != "" {
 		sandbox, err := s.cfg.Meta.GetSandbox(ctx, snapshot.SourceSandboxID)
-		return err == nil && visible(ctx, sandbox.TenantID)
+		return err == nil && !sandbox.CreatedAt.IsZero() && !sandbox.CreatedAt.After(snapshot.CreatedAt) && visible(ctx, sandbox.TenantID)
 	}
 	if snapshot.TemplateID != "" {
-		template, err := s.cfg.Meta.GetTemplate(ctx, snapshot.TemplateID)
-		return err == nil && visible(ctx, template.TenantID)
+		tpl, err := s.cfg.Meta.GetTemplate(ctx, snapshot.TemplateID)
+		return err == nil && templateOwnsSnapshot(tpl, snapshot.SnapshotID) && visible(ctx, tpl.TenantID)
 	}
 	return visible(ctx, "")
 }
 
 func (s *Server) handleSandboxes(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		if r.URL.RawQuery == "" {
-			writeProblem(w, r, methodNotAllowed, nil)
-			return
+		params := r.URL.Query()
+		limit := 100
+		if parsed, err := strconv.Atoi(params.Get("limit")); err == nil {
+			limit = parsed
 		}
-		list, err := s.cfg.Meta.ListSandboxes(r.Context())
+		page, nextCursor, err := s.cfg.Meta.ListSandboxPage(r.Context(), store.SandboxPageQuery{
+			TenantID: tenantID(r.Context()), State: store.SandboxState(params.Get("state")),
+			TemplateID: params.Get("templateId"), Cursor: params.Get("cursor"), Limit: limit,
+		})
 		if err != nil {
 			writeLifecycleError(w, r, err)
 			return
 		}
-		stateFilter := store.SandboxState(r.URL.Query().Get("state"))
-		templateFilter := r.URL.Query().Get("templateId")
-		limit := 100
-		if value := r.URL.Query().Get("limit"); value != "" {
-			if parsed, parseErr := strconv.Atoi(value); parseErr == nil {
-				limit = parsed
-			}
-		}
-		if limit < 1 {
-			limit = 1
-		}
-		if limit > 1000 {
-			limit = 1000
-		}
-		cursor := r.URL.Query().Get("cursor")
-		items := make([]sandboxResponse, 0, min(limit, len(list)))
-		started := cursor == ""
-		nextCursor := ""
-		for _, sandbox := range list {
-			if !visible(r.Context(), sandbox.TenantID) || (stateFilter != "" && sandbox.State != stateFilter) || (templateFilter != "" && sandbox.TemplateID != templateFilter) {
-				continue
-			}
-			if !started {
-				if sandbox.SandboxID != cursor {
-					continue
-				}
-				started = true
-			}
-			if len(items) == limit {
-				nextCursor = sandbox.SandboxID
-				break
-			}
-			items = append(items, publicSandbox(&sandbox))
+		items := make([]sandboxResponse, len(page))
+		for i := range page {
+			items[i] = publicSandbox(&page[i])
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"sandboxes": items, "nextCursor": nextCursor})
 		return
@@ -543,6 +553,10 @@ func (s *Server) handleSandboxActions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusCreated, response)
+		return
+	}
+	if len(parts) > 2 {
+		writeProblem(w, r, unknownSandboxAction, nil)
 		return
 	}
 	if len(parts) == 2 && parts[1] == "files" && (r.Method == http.MethodGet || r.Method == http.MethodPut) {
@@ -601,16 +615,26 @@ func (s *Server) handleSandboxActions(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, http.StatusOK, publicSandbox(sbx))
 		case http.MethodDelete:
-			sbx, lookupErr := s.sandbox(r.Context(), sandboxID)
-			if lookupErr != nil {
-				writeLifecycleError(w, r, lookupErr)
-				return
+			sbx, err := s.deleteSandbox(r.Context(), sandboxID)
+			if (sbx == nil && err == nil) || errors.Is(err, errOtherTenant) {
+				// A retry after the sweeper commits deletion succeeds for its owner.
+				// A same-name sandbox owned by someone else stays undisclosed.
+				found, lookupErr := s.cfg.Meta.HasSandboxDeleteReceipt(r.Context(), sandboxID, tenantID(r.Context()))
+				if lookupErr != nil {
+					err = lookupErr
+				} else if found {
+					err = nil
+				} else {
+					err = store.ErrNotFound
+				}
 			}
-			if err := s.DeleteSandbox(r.Context(), sandboxID); err != nil {
+			if err != nil {
 				writeLifecycleError(w, r, err)
 				return
 			}
-			s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "sandbox.deleted", publicSandbox(sbx))
+			if sbx != nil {
+				s.emitWebhookEvent(r.Context(), tenantID(r.Context()), "sandbox.deleted", publicSandbox(sbx))
+			}
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			writeProblem(w, r, methodNotAllowed, nil)
@@ -821,6 +845,9 @@ func (s *Server) CreateSandbox(ctx context.Context, req CreateSandboxRequest) (_
 			if err != nil {
 				retErr = err
 				return nil, err
+			}
+			if snap.TemplateID != tpl.TemplateID || !s.snapshotVisible(ctx, snap) {
+				return nil, store.ErrNotFound
 			}
 		}
 	}
@@ -1058,10 +1085,10 @@ func (s *Server) captureSandbox(ctx context.Context, sbx *store.SandboxRecord, r
 		LeaveRunning:     true,
 		BootstrapToken:   sbx.BootstrapToken,
 	}
-	return s.publishCheckpoint(ctx, prep, route.NodeID, route.NodeIP, route.NodeGRPCAddr, route.NodeGRPCAddr, mode)
+	return s.publishCheckpoint(ctx, prep, sbx.TenantID, route.NodeID, route.NodeIP, route.NodeGRPCAddr, route.NodeGRPCAddr, mode)
 }
 
-func (s *Server) publishCheckpoint(ctx context.Context, prep *protocol.PrepareCheckpointRequest, nodeID, nodeIP, grpcAddr, peerAddr string, mode checkpointMode) (*store.SnapshotRecord, error) {
+func (s *Server) publishCheckpoint(ctx context.Context, prep *protocol.PrepareCheckpointRequest, owner, nodeID, nodeIP, grpcAddr, peerAddr string, mode checkpointMode) (*store.SnapshotRecord, error) {
 	releaseSnapshots, err := s.cfg.Meta.LockSnapshotSet(ctx, false)
 	if err != nil {
 		return nil, err
@@ -1101,21 +1128,12 @@ func (s *Server) publishCheckpoint(ctx context.Context, prep *protocol.PrepareCh
 
 	}
 
-	snapshotTenant := ""
-	if prep.SandboxID != "" {
-		if source, lookupErr := s.cfg.Meta.GetSandbox(ctx, prep.SandboxID); lookupErr == nil {
-			snapshotTenant = source.TenantID
-		}
+	if owner == "" {
+		owner = localTenant // Sources created before tenant credentials were introduced.
 	}
-	if snapshotTenant == "" && prep.TemplateID != "" {
-		if template, lookupErr := s.cfg.Meta.GetTemplate(ctx, prep.TemplateID); lookupErr == nil {
-			snapshotTenant = template.TenantID
-		}
-	}
-
 	snapRec := &store.SnapshotRecord{
 		SnapshotID:       newSnapID,
-		TenantID:         snapshotTenant,
+		TenantID:         owner,
 		Kind:             prep.Kind,
 		TemplateID:       prep.TemplateID,
 		SourceSandboxID:  prep.SandboxID,
@@ -1251,28 +1269,46 @@ func (s *Server) routeForExecution(ctx context.Context, sbx *store.SandboxRecord
 }
 
 func (s *Server) DeleteSandbox(ctx context.Context, sandboxID string) error {
+	_, err := s.deleteSandbox(ctx, sandboxID)
+	return err
+}
+
+func (s *Server) deleteSandbox(ctx context.Context, sandboxID string) (*store.SandboxRecord, error) {
 	unlock, err := s.lockExecution(ctx, sandboxID)
+	if errors.Is(err, store.ErrTransitionLocked) {
+		// Only a tenant that can see this sandbox may observe a busy lifecycle.
+		if _, lookupErr := s.sandbox(ctx, sandboxID); lookupErr != nil {
+			if errors.Is(lookupErr, store.ErrNotFound) {
+				return nil, nil
+			}
+			return nil, lookupErr
+		}
+	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer unlock()
 	sbx, err := s.sandbox(ctx, sandboxID)
 	if errors.Is(err, store.ErrNotFound) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if sbx.PendingFork != nil && sbx.State != store.SandboxStateFailed {
-		return store.ErrTransitionLocked
+		return nil, store.ErrTransitionLocked
 	}
+	observed := *sbx
 	if sbx.State != store.SandboxStateDeleting {
 		sbx.State = store.SandboxStateDeleting
 		if err := s.cfg.Meta.SaveSandbox(ctx, sbx); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return s.finishDelete(ctx, sbx)
+	if err := s.finishDelete(ctx, sbx); err != nil {
+		return nil, err
+	}
+	return &observed, nil
 }
 
 // finishDelete runs with the lifecycle lock and can replay a node release receipt.
@@ -1404,6 +1440,9 @@ func (s *Server) RunEvictionAndGCSweep(ctx context.Context) {
 	}
 	defer release()
 
+	if err := s.cfg.Meta.PruneSandboxDeleteReceipts(ctx); err != nil && ctx.Err() == nil {
+		log.Printf("prune expired sandbox deletion receipts: %v", err)
+	}
 	s.reconcileTemplateBuilds(ctx)
 	now := time.Now().UTC()
 	running, err := s.cfg.Meta.ListSandboxesToSweep(ctx)
