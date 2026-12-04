@@ -1,5 +1,7 @@
 # Carrier handoff timing experiment
 
+The [December 2026 stock runtime baseline](kind-20261205.zh.md) covers 640 warm requests on a fresh two-worker Kind cluster. First-command P95 was 163.17 ms immediately after refill and 199.69 ms with an additional 690 ms idle interval before each burst.
+
 These tools measure where elapsed time goes between a public create request and the worker starting hydration. The test-only instrumentation is an unapplied patch. It adds spans and can increase overhead. It records database operation categories without SQL or arguments. Run it on a dedicated benchmark deployment.
 
 ## Repeat the stock runtime comparison

@@ -1,5 +1,7 @@
 # Kontinue benchmark
 
+The [December 2026 stock runtime baseline](handoff/kind-20261205.zh.md) covers 640 warm requests on a fresh two-worker Kind cluster. First-command P95 was 163.17 ms immediately after refill and 199.69 ms with an additional 690 ms idle interval before each burst.
+
 Measure what a tenant waits for when creating, suspending, forking or waking a sandbox. The runner uses the repository's Python SDK against the lifecycle API and Gateway. It records each observation, including failures, and checks that the API returns HTTP 404 for every sandbox reserved by the run.
 
 Keep new results locally or download the artifacts from [GitHub Actions](https://github.com/lingdie/kontinue/actions/workflows/benchmark.yml). Git ignores `benchmark/reports/`.
