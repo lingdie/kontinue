@@ -10,6 +10,30 @@ For a breakdown of placement, Carrier reservation, worker dispatch and native re
 
 The [experimental Sentry build](gvisor/README.md) includes the optional schema and object graph patches with their CPU and latency results. It does not change the deployed runtime.
 
+## December 2026 startup latency
+
+The [timing samples](kind-20261205-ms.json) contain the 1,240 measured client latencies in milliseconds from the [README](../README.md#benchmarks). All measured requests succeeded. Both tests used services built from `339e1dc` and stock runsc `release-20261116.0` on two Kind workers sharing one arm64 VM. Each worker had 20 generic Carriers when fully replenished.
+
+- `now` and `idle` contain the `ready` column from the [paired command test](handoff/README.md#repeat-the-stock-runtime-comparison), grouped by pair. Each inner array holds one burst of 16. Both arms waited for pool refill and local L1 templates. The idle arm waited another 690 ms before starting the timer. Both exclude one warmup burst.
+- `http` contains `first_ping_ms` from the [M1 profile](#opensandbox-m1-workload), grouped by round. Each inner array holds 200 attempts in waves of ten, excluding two warmups. All 600 allocations used the warm pool. The timer includes the Gateway round trip to the guest HTTP listener.
+
+Run this from the repository root to recompute nearest-rank percentiles across requests in each condition. Pool the observations before taking percentiles so each request has equal weight.
+
+```sh
+python3 - <<'PYTHON'
+import json
+from math import ceil
+from pathlib import Path
+
+samples = json.loads(Path("benchmark/kind-20261205-ms.json").read_text())
+print("case  count  P50  P95  P99 (ms)")
+for name, groups in samples.items():
+    values = sorted(t for group in groups for t in group)
+    n = len(values)
+    print(name, n, *(f"{values[ceil(n * p / 100) - 1]:.2f}" for p in (50, 95, 99)))
+PYTHON
+```
+
 ## Reproduce a run
 
 Use Python 3.10+ and a running Kontinue deployment. For the local two-worker cluster, run `make kind-up` and export `KONTINUE_TENANT_TOKEN` using the command in the [Kind setup](../README.md#local-kind-cluster). The defaults are `http://127.0.0.1:18081` for the API and `http://127.0.0.1:18080` for the Gateway. Set `KONTINUE_API_URL` and `KONTINUE_GATEWAY_URL` for another installation.
