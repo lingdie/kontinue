@@ -3,12 +3,14 @@ package arena
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -41,6 +43,49 @@ func (m *Manager) removePin(path string) error {
 		}
 	}
 	m.mu.Unlock()
+	return nil
+}
+
+const activationPinPrefix = "activation-pin-"
+
+// StagePinnedActivation creates only private hardlinks. They can be discarded
+// after a crash until the worker's exclusive ownership record names the view.
+func (m *Manager) StagePinnedActivation(ctx context.Context, mf *protocol.SnapshotManifest) (string, *ViewIdentity, error) {
+	if m.cfg.L1TmpfsDir == "" {
+		return "", nil, nil
+	}
+	path, _, _, err := m.prepareRestoreView(ctx, mf, activationPinPrefix+rand.Text(), true)
+	if err != nil || path == "" {
+		return "", nil, err
+	}
+	identity, err := m.DescribeView(path)
+	if err != nil {
+		return "", nil, errors.Join(err, m.ReleaseView(path))
+	}
+	return path, identity, nil
+}
+
+// Called under the exclusive daemon lock before discovery or RPC serving.
+// Only this worker's pre-claim hardlink directories use this namespace.
+func (m *Manager) RecoverActivationPins(claimed map[string]bool) error {
+	if m.cfg.L1TmpfsDir == "" {
+		return nil
+	}
+	dir := filepath.Join(m.cfg.L1TmpfsDir, ".views")
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), activationPinPrefix) && !claimed[e.Name()] {
+			if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -302,4 +347,66 @@ func (m *Manager) makePinSpace(ctx context.Context, mf *protocol.SnapshotManifes
 		}
 	}
 	return fmt.Errorf("pin space was consumed during reclamation: %w", unix.ENOSPC)
+}
+
+// RestorePinnedIndex republishes surviving tmpfs pins after a worker restart.
+// The pin directory is keyed by the manifest digest. Verify the image against
+// its local manifest before advertising locality, preserving its eviction age.
+func (m *Manager) RestorePinnedIndex(ctx context.Context) error {
+	if m.cfg.L1TmpfsDir == "" || m.cfg.L2CASDir == "" {
+		return nil
+	}
+	dirs, err := os.ReadDir(m.cfg.L1TmpfsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	pins := make(map[string]bool)
+	for _, d := range dirs {
+		if d.IsDir() && protocol.ValidChunkHash(d.Name()) {
+			pins[d.Name()] = true
+		}
+	}
+	if len(pins) == 0 {
+		return nil
+	}
+	snapshots, err := os.ReadDir(filepath.Join(m.cfg.L2CASDir, "snapshots"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, d := range snapshots {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !d.IsDir() || !protocol.ValidSnapshotID(d.Name()) {
+			continue
+		}
+		mf, err := m.LoadLocalManifest(d.Name())
+		if err != nil {
+			continue
+		}
+		digest, err := mf.CheckpointDigest()
+		if err != nil || !pins[digest] {
+			continue
+		}
+		path := filepath.Join(m.cfg.L1TmpfsDir, digest)
+		m.pinMu.RLock()
+		pin, err := m.verifyPin(ctx, path, path, mf)
+		if err == nil {
+			m.mu.Lock()
+			m.l1Pinned[mf.SnapshotID] = pin
+			m.mu.Unlock()
+		}
+		m.pinMu.RUnlock()
+		delete(pins, digest)
+		if len(pins) == 0 {
+			break
+		}
+	}
+	return ctx.Err()
 }

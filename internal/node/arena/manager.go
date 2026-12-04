@@ -706,6 +706,10 @@ func (m *Manager) hasLocalPages(ctx context.Context, mf *protocol.SnapshotManife
 // 2. L2_NVME: local CAS materialization when all chunks exist on local NVMe;
 // 3. L3_ARENAFS: instant FUSE mount backed by LazyPageReader (P2P + S3 Range + Hot-Page Prefetcher)!
 func (m *Manager) PrepareRestoreView(ctx context.Context, mf *protocol.SnapshotManifest, viewID string) (viewPath string, tier string, copiedBytes int64, err error) {
+	return m.prepareRestoreView(ctx, mf, viewID, false)
+}
+
+func (m *Manager) prepareRestoreView(ctx context.Context, mf *protocol.SnapshotManifest, viewID string, pinnedOnly bool) (viewPath string, tier string, copiedBytes int64, err error) {
 	if mf == nil || !protocol.ValidSnapshotID(mf.SnapshotID) {
 		return "", "", 0, errors.New("invalid restore manifest")
 	}
@@ -743,6 +747,9 @@ func (m *Manager) PrepareRestoreView(ctx context.Context, mf *protocol.SnapshotM
 		if path != "" {
 			return path, TierL1Tmpfs, 0, nil
 		}
+	}
+	if pinnedOnly {
+		return "", "", 0, nil
 	}
 	viewDir := filepath.Join(m.cfg.ViewsDir, viewID)
 	if err = writeWithPageReclaim(ctx, m.cfg.L2CASDir, viewDir, 0, func() error {

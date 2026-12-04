@@ -254,6 +254,27 @@ func TestPinRejectsSameLengthPageDamage(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if tc.restart {
+				age := time.Unix(100, 0)
+				if err := os.Chtimes(pin, age, age); err != nil {
+					t.Fatal(err)
+				}
+				restarted, err := NewManager(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer restarted.Close()
+				if err := restarted.RestorePinnedIndex(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Contains(restarted.PinnedSnapshotIDs(), mf.SnapshotID) {
+					t.Fatal("restarted worker failed to advertise its verified warm pin")
+				}
+				info, err := os.Stat(pin)
+				if err != nil || !info.ModTime().Equal(age) {
+					t.Fatalf("pin discovery changed eviction age: %v, %v", info, err)
+				}
+			}
 			pagePath := filepath.Join(pin, protocol.GVisorPagesImg)
 			f, err := os.OpenFile(pagePath, os.O_WRONLY, 0)
 			if err != nil {
@@ -276,6 +297,12 @@ func TestPinRejectsSameLengthPageDamage(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer current.Close()
+				if err := current.RestorePinnedIndex(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if slices.Contains(current.PinnedSnapshotIDs(), mf.SnapshotID) {
+					t.Fatal("restarted worker advertised a corrupt pin")
+				}
 			}
 			view, tier, _, err := current.PrepareRestoreView(t.Context(), mf, "fallback")
 			if err != nil || tier != TierL2NVMe {
@@ -303,5 +330,66 @@ func TestPinRejectsSameLengthPageDamage(t *testing.T) {
 				t.Fatalf("rebuilt guest pages differ: %v", err)
 			}
 		})
+	}
+}
+
+func TestRecoverPinnedActivationsAcrossClaimPublication(t *testing.T) {
+	cfg := ManagerConfig{L1TmpfsDir: t.TempDir(), L2CASDir: t.TempDir(), ViewsDir: t.TempDir()}
+	m, err := NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	raw := t.TempDir()
+	for _, name := range []string{protocol.GVisorCheckpointImg, protocol.GVisorPagesMetaImg, protocol.GVisorPagesImg} {
+		if err := os.WriteFile(filepath.Join(raw, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mf, _, err := m.IngestRawCheckpoint(t.Context(), IngestOptions{SnapshotID: "claim-crash", Kind: protocol.SnapshotKindSessionSuspend, RawCheckpointDir: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path, _, err := m.StagePinnedActivation(t.Context(), mf); err != nil || path != "" {
+		t.Fatalf("unpinned source: %s, %v", path, err)
+	}
+	if _, err := m.PrewarmToL1Tmpfs(t.Context(), mf); err != nil {
+		t.Fatal(err)
+	}
+	beforeClaim, _, err := m.StagePinnedActivation(t.Context(), mf)
+	if err != nil || beforeClaim == "" {
+		t.Fatal("unclaimed view", err)
+	}
+	afterClaim, identity, err := m.StagePinnedActivation(t.Context(), mf)
+	if err != nil || afterClaim == "" {
+		t.Fatal("claimed view", err)
+	}
+	legacy, _, _, err := m.PrepareRestoreView(t.Context(), mf, "older-view")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	replacement, err := NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Close()
+	id := filepath.Base(afterClaim)
+	for range 2 {
+		if err := replacement.RecoverActivationPins(map[string]bool{id: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(beforeClaim); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unclaimed hardlinks survived: %v", err)
+	}
+	if _, err := os.Stat(legacy); err != nil {
+		t.Fatalf("lost prior-format view: %v", err)
+	}
+	if err := replacement.AdoptView(id, afterClaim, identity); err != nil {
+		t.Fatal(err)
+	}
+	if err := replacement.ConfirmReleaseView(id, afterClaim, identity); err != nil {
+		t.Fatal(err)
 	}
 }
