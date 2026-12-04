@@ -71,9 +71,6 @@ func (m *Manager) writeCheckpointManifest(mf *protocol.SnapshotManifest) error {
 	if err := durablefs.SyncParents(m.cfg.L2CASDir, filepath.Dir(path)); err != nil {
 		return err
 	}
-	m.mu.Lock()
-	m.l2Manifests[mf.SnapshotID] = mf
-	m.mu.Unlock()
 	return nil
 }
 

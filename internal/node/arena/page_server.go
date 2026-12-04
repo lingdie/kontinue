@@ -47,8 +47,17 @@ func (m *Manager) registrationPath(id string) string {
 
 // Publish only a complete record. The initial hardlink claims a new ID without
 // replacing another registration; subsequent writes occur under its keyed lock.
-func (m *Manager) storeRegistration(id string, record pageRegistration, initial bool) error {
+func (m *Manager) storeRegistration(ctx context.Context, id string, record pageRegistration, initial bool) error {
 	path := m.registrationPath(id)
+	if err := writeWithPageReclaim(ctx, m.cfg.L2CASDir, path, 0, func() error {
+		return publishRegistration(path, record, initial)
+	}); err != nil {
+		return err
+	}
+	return syncDirectory(filepath.Dir(path))
+}
+
+func publishRegistration(path string, record pageRegistration, initial bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -66,14 +75,9 @@ func (m *Manager) storeRegistration(id string, record pageRegistration, initial 
 		return err
 	}
 	if initial {
-		err = os.Link(f.Name(), path)
-	} else {
-		err = os.Rename(f.Name(), path)
+		return os.Link(f.Name(), path)
 	}
-	if err != nil {
-		return err
-	}
-	return syncDirectory(dir)
+	return os.Rename(f.Name(), path)
 }
 
 func syncDirectory(path string) error {
@@ -84,12 +88,12 @@ func syncDirectory(path string) error {
 	return errors.Join(f.Sync(), f.Close())
 }
 
-func (m *Manager) registerPageRequest(id, path, snapshot string) (FileIdentity, error) {
+func (m *Manager) registerPageRequest(ctx context.Context, id, path, snapshot string) (FileIdentity, error) {
 	st, err := directoryIdentity(path)
 	if err != nil || st == (FileIdentity{}) {
 		return st, fmt.Errorf("identify ArenaFS mountpoint %s: %v", path, err)
 	}
-	return st, m.storeRegistration(id, pageRegistration{SnapshotID: snapshot, Mountpoint: st}, true)
+	return st, m.storeRegistration(ctx, id, pageRegistration{SnapshotID: snapshot, Mountpoint: st}, true)
 }
 
 type pageClient struct {
@@ -250,7 +254,7 @@ func (m *Manager) PageServerHandler() http.Handler {
 				http.Error(w, "ArenaFS release identity changed", http.StatusConflict)
 				return
 			}
-			hints, err := m.releaseServedPages(id, reg)
+			hints, err := m.releaseServedPages(r.Context(), id, reg)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusConflict)
 				return
@@ -286,7 +290,7 @@ func (m *Manager) servePages(ctx context.Context, id string, reg *pageRegistrati
 	if err == nil && identity.Mountpoint == reg.Mountpoint {
 		identity.PageServerID = m.pageServerID
 		reg.Identity, reg.Copied = *identity, copied
-		err = m.storeRegistration(id, *reg, false)
+		err = m.storeRegistration(ctx, id, *reg, false)
 	} else if err == nil {
 		err = errors.New("ArenaFS mount covered a different directory")
 	}
@@ -296,7 +300,7 @@ func (m *Manager) servePages(ctx context.Context, id string, reg *pageRegistrati
 	return nil
 }
 
-func (m *Manager) releaseServedPages(id string, reg pageRegistration) (*pageHints, error) {
+func (m *Manager) releaseServedPages(ctx context.Context, id string, reg pageRegistration) (*pageHints, error) {
 	var hints *pageHints
 	path := filepath.Join(m.cfg.ViewsDir, id)
 	m.mu.RLock()
@@ -324,7 +328,7 @@ func (m *Manager) releaseServedPages(id string, reg pageRegistration) (*pageHint
 		}
 		if !reg.Retiring {
 			reg.Retiring = true
-			if err := m.storeRegistration(id, reg, false); err != nil {
+			if err := m.storeRegistration(ctx, id, reg, false); err != nil {
 				return nil, err
 			}
 		}

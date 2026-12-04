@@ -159,9 +159,6 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		score := memoryHeadroomScore(n) + rand.Float64()
 		if req.OriginNodeID != "" && n.NodeID == req.OriginNodeID {
 			score += 1000.0
-			if req.SnapshotID != "" && slices.Contains(n.L2Snapshots, req.SnapshotID) {
-				score += 300.0
-			}
 		}
 		if req.SnapshotID != "" && slices.Contains(n.L1Snapshots, req.SnapshotID) {
 			score += 500.0

@@ -83,7 +83,7 @@ func TestThreeTierArenaP2PLazyPageFetchAndRustHelper(t *testing.T) {
 
 	// Start Node B (empty local cache!) and exercise LazyPageReader fetching chunks from Node A via P2P!
 	nodeBCAS := t.TempDir()
-	lazyReader, err := arena.NewLazyPageReader(arena.LazyReaderOptions{
+	lazyReader, err := arena.NewLazyPageReader(t.Context(), arena.LazyReaderOptions{
 		Manifest:       mf,
 		LocalCASDir:    nodeBCAS,
 		BackingFile:    filepath.Join(t.TempDir(), "lazy.pages"),

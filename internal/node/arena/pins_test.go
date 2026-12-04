@@ -30,7 +30,7 @@ func TestPinBuilderCancellationPreservesOwnedDraft(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	build, err := lockPinBuilder(t.Context(), m.cfg.L1TmpfsDir)
+	build, err := lockDirectory(t.Context(), m.cfg.L1TmpfsDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestPinReclamationOnSmallTmpfs(t *testing.T) {
 	if _, err := os.Lstat(b.pin); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("idle least recently used pin was not evicted: %v", err)
 	}
-	l1, _ := m.Inventory()
+	l1 := m.PinnedSnapshotIDs()
 	if len(l1) != 3 || slices.Contains(l1, b.mf.SnapshotID) {
 		t.Fatalf("heartbeat reported evicted pin: %v", l1)
 	}
@@ -281,7 +281,7 @@ func TestPinRejectsSameLengthPageDamage(t *testing.T) {
 				t.Fatalf("damaged pin admitted: %s, %v", tier, err)
 			}
 			defer current.ReleaseView(view)
-			l1, _ := current.Inventory()
+			l1 := current.PinnedSnapshotIDs()
 			if slices.Contains(l1, mf.SnapshotID) {
 				t.Fatalf("heartbeat advertised damaged pin: %v", l1)
 			}

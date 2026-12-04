@@ -15,7 +15,7 @@ import (
 func TestLazyReaderCloseRemovesStagingDir(t *testing.T) {
 	root := t.TempDir()
 	backing := filepath.Join(root, "staging", "sbx-1-exec-1", "backing.pages")
-	reader, err := NewLazyPageReader(LazyReaderOptions{
+	reader, err := NewLazyPageReader(t.Context(), LazyReaderOptions{
 		Manifest:    &protocol.SnapshotManifest{SnapshotID: "snap-1"},
 		LocalCASDir: root,
 		BackingFile: backing,

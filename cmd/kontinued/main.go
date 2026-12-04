@@ -151,6 +151,7 @@ func main() {
 		log.Fatalf("arena manager: %v", err)
 	}
 	defer arenaMgr.Shutdown()
+	go arenaMgr.MaintainPageCache(ctx)
 
 	criConn, err := grpc.NewClient("unix://"+*criSock, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -258,7 +259,7 @@ func main() {
 	mux.HandleFunc(protocol.PathDebugTraces, telemetry.OperatorCredentialsFromEnv().Handler(prov.Recorder(), arenaMgr.PageServerTraces))
 	httpSrv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 
-	// Periodic node heartbeat reporting L1/L2 cache inventory and CPU compatibility fingerprint.
+	// Periodic node heartbeat reporting L1 pins and CPU compatibility fingerprint.
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
@@ -271,7 +272,6 @@ func main() {
 				log.Printf("node memory sample unavailable: %v", err)
 			}
 			memoryProbeFailed = err != nil
-			l1, l2 := arenaMgr.Inventory()
 			carrierEgress := false
 			if policy != nil && runtimeProbe.available(ctx) {
 				_, err := policy.Get()
@@ -294,8 +294,7 @@ func main() {
 				TotalMemBytes:       memory.TotalBytes,
 				FreeMemBytes:        memory.AvailableBytes,
 				ActiveSandboxes:     svc.ActiveCount(),
-				L1Snapshots:         l1,
-				L2Snapshots:         l2,
+				L1Snapshots:         arenaMgr.PinnedSnapshotIDs(),
 				Fingerprint:         fp,
 			}, 20*time.Second)
 		}

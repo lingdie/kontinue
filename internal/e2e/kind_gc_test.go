@@ -82,12 +82,20 @@ func TestKindSnapshotGC(t *testing.T) {
 		prefix := "http://" + ip + ":9000/kontinue/"
 		object = func(method, key, data string) string {
 			t.Helper()
-			args := []string{"exec", "-i", cluster + "-control-plane", "curl", "--max-time", "8", "-sS", "-X", method, "-o", "/dev/null", "-w", "%{http_code}"}
+			args := []string{"exec"}
+			if method == "PUT" && data != "" {
+				args = append(args, "-i")
+			}
+			args = append(args, cluster+"-control-plane", "curl", "--max-time", "8", "-sS", "-X", method, "-o", "/dev/null", "-w", "%{http_code}")
 			if method == "HEAD" {
 				args = append(args, "--head")
 			}
 			if method == "PUT" {
-				args = append(args, "--data-binary", "@-")
+				source := "@/dev/null"
+				if data != "" {
+					source = "@-"
+				}
+				args = append(args, "--data-binary", source)
 			}
 			return command(data, "docker", append(args, prefix+key)...)
 		}

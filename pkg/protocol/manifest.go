@@ -151,6 +151,9 @@ func (m *SnapshotManifest) ValidatePageMap() error {
 	if size == 0 && m.SchemaVersion == 0 {
 		size = DefaultChunkSize
 	}
+	if size < 0 || size > DefaultChunkSize {
+		return fmt.Errorf("unsupported page chunk size %d", size)
+	}
 	var end, dirtyBytes int64
 	var dirty, reused, zero int32
 	for i, ch := range m.Chunks {

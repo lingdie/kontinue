@@ -17,7 +17,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cluster", required=True, help="dedicated recovery test Kind cluster")
 parser.add_argument("--kubeconfig", required=True)
 parser.add_argument("--base-image", required=True, help="preloaded image with Python and ktd")
-parser.add_argument("--case", choices=["all", "live", "views", "pin-pressure", "template-start-failure", "missing", "arenafs", "large", "core", "cordon", "paging", "pager-loss", "pager-offline", "pager-placement", "pager-cancel", "fingerprint", "incomplete-capture", "reused-page-repair"], default="all")
+parser.add_argument("--case", choices=["all", "live", "views", "pin-pressure", "template-start-failure", "missing", "arenafs", "large", "core", "l2-page-cache", "cordon", "paging", "pager-loss", "pager-offline", "pager-placement", "pager-cancel", "fingerprint", "incomplete-capture", "reused-page-repair"], default="all")
 args = parser.parse_args()
 
 
@@ -143,6 +143,11 @@ def restart(node):
 
 def redis(*command):
     return kubectl("-n", "kontinue-system", "exec", "deploy/kontinue-redis", "--", "redis-cli", "--raw", *command)
+
+
+def check_pager_heartbeat(node, available):
+    hb = json.loads(redis("GET", "kt:node:status:" + node) or "{}")
+    assert hb.get("remoteMemoryRestore") is available, node
 
 
 def prove_adoption(sb, marker, node, initial, memory_mib=8):
@@ -451,6 +456,7 @@ def cordon():
     assert len(workers) == 2
     for node in workers:
         assert kubectl("get", "node", node, "-o", "jsonpath={.spec.unschedulable}") != "true"
+        eventually(lambda: check_pager_heartbeat(node, True))
     sb = create()
     waiting = "maintenance-" + secrets.token_hex(6)
     cordoned = set()
@@ -618,8 +624,7 @@ def pagers_on(hostname):
             count = kubectl(*scope, "get", "pod", "-l", "app=kontinue-arenafs",
                             "--field-selector", "spec.nodeName=" + node, "-o", "name")
             assert bool(count) == want
-            hb = json.loads(redis("GET", "kt:node:status:" + node) or "{}")
-            assert hb.get("remoteMemoryRestore") is want
+            check_pager_heartbeat(node, want)
 
     replace(selector, limited)
     try:
@@ -981,8 +986,62 @@ def seed_damaged_core(origin, destination, snapshot):
     return expected, expected_pages
 
 
-def cross_node(memory_mib, lose_daemon, damage_core=False):
+def verify_page_cache_restore(sb, marker, node, rec, snapshot):
+    root = "/var/lib/kontinue-arena/cas"
+    cache = root + "/page-cache"
+
+    def fetched_spans():
+        trace = node_exec(node, "curl", "-fsS", "-H", "Authorization: Bearer " + trace_token,
+                          "http://127.0.0.1:8082/debug/traces?snapshot_id=" + snapshot + "&limit=4096")
+        return {span["spanId"]: span["attributes"]["chunk.blake3"] for span in json.loads(trace)["spans"]
+                if span.get("attributes", {}).get("chunk.source") == "s3_cas"}
+
+    node_exec(node, "kontinue-runsc", "--root=/run/kontinue/runsc", "wait", "--restore", rec["containerId"])
+    before = fetched_spans()
+    downloaded = set(before.values())
+    assert downloaded, "expected pages from object storage with the origin offline"
+    local = node_exec(node, "find", cache, "-mindepth", "2", "-maxdepth", "2", "-type", "f", "-name", "*.bin", "-printf", "%f\n")
+    cached = {name.removesuffix(".bin") for name in local.splitlines()}
+    assert cached & downloaded, "destination never retained a downloaded page"
+    absent = downloaded - cached
+    manifest = json.loads(node_exec(node, "cat", root + "/snapshots/" + snapshot + "/kontinue-manifest.json"))
+    lengths = {ch["blake3Hash"]: ch["length"] for ch in manifest["chunks"] if ch.get("blake3Hash")}
+    block, blocks = map(int, node_exec(node, "stat", "-f", "-c", "%S %b", cache).split())
+    if sum(lengths[h] for h in downloaded) > block * blocks:
+        assert absent, "working set exceeds cache capacity"
+
+    clone_id = "cache-clone-" + secrets.token_hex(6)
+    try:
+        _, clone = http("/v1/sandboxes", "POST", {"sandboxId": clone_id, "snapshotId": snapshot, "idleTimeoutSeconds": 86400})
+        assert clone["currentNodeId"] == node and read_marker(clone) == marker
+        _, clone_rec = owner(clone)
+        node_exec(node, "kontinue-runsc", "--root=/run/kontinue/runsc", "wait", "--restore", clone_rec["containerId"])
+        after = fetched_spans()
+        refetched = absent & {after[k] for k in after.keys() - before.keys()}
+        if absent:
+            assert refetched, "independent clone did not fetch an evicted page"
+    finally:
+        eventually(lambda: http("/v1/sandboxes/" + clone_id, "DELETE", expect=[204, 404]))
+
+    child = api(sb, "/suspend", "POST")["snapshotId"]
+    child_map = json.loads(node_exec(node, "cat", root + "/snapshots/" + child + "/kontinue-manifest.json"))
+    assert child_map["parentSnapshotId"] == snapshot
+    resumed = api(sb, "/resume", "POST")
+    assert resumed["currentNodeId"] == node and resumed["arenaTier"] == "L2_NVME"
+    assert read_marker(sb) == marker
+    print(f"{len(downloaded)} unique pages from object storage, {len(downloaded & cached)} retained, "
+          f"{len(refetched)} absent pages fetched again by the clone; child restored from L2", flush=True)
+
+
+def cross_node(memory_mib, lose_daemon, damage_core=False, check_page_cache=False):
     sb = create()
+    try:
+        restore_on_peer(sb, memory_mib, lose_daemon, damage_core, check_page_cache)
+    finally:
+        eventually(lambda: http("/v1/sandboxes/" + sb["sandboxId"], "DELETE", expect=[204, 404]))
+
+
+def restore_on_peer(sb, memory_mib, lose_daemon, damage_core, check_page_cache):
     marker = start_marker(sb, memory_mib)
     origin, _ = owner(sb)
     snapshot = api(sb, "/suspend", "POST")["snapshotId"]
@@ -1000,7 +1059,11 @@ def cross_node(memory_mib, lose_daemon, damage_core=False):
             assert not kubectl("-n", "kontinue-system", "get", "pod", "-l", "app=kontinued",
                                "--field-selector", "spec.nodeName=" + origin, "-o", "name")
         eventually(offline)
-        time.sleep(22)  # heartbeat TTL is 20 seconds
+        def peer_ready():
+            assert not redis("GET", "kt:node:status:" + origin)
+            destination, = nodes - {origin, control}
+            check_pager_heartbeat(destination, True)
+        eventually(peer_ready)
         start = time.monotonic()
         _, echo = http("/v1/process/exec", "POST", {"command": ["/bin/echo", "ready"]}, sb)
         wake_ms = (time.monotonic() - start) * 1000
@@ -1025,6 +1088,8 @@ def cross_node(memory_mib, lose_daemon, damage_core=False):
         print(f"{sb['sandboxId']} {origin} -> {node} guest PID {pid}, FUSE gateway wake through echo {wake_ms:.2f} ms, "
               f"through {memory_mib}MiB SHA256 {digest} {verified_ms:.2f} ms; "
               f"view preparation copied {restored['restoreViewCopiedBytes']} bytes", flush=True)
+        if check_page_cache:
+            verify_page_cache_restore(sb, marker, node, rec, snapshot)
         if lose_daemon:
             node_exec(node, "kontinue-runsc", "--root=/run/kontinue/runsc", "wait", "--restore", rec["containerId"])
             # Once all memory is resident the guest can also survive loss
@@ -1065,6 +1130,7 @@ trace_token = base64.b64decode(kubectl("-n", "kontinue-system", "get", "secret",
                                      "-o", "jsonpath={.data.trace-token}")).decode()
 cases = {"live": live, "views": views, "pin-pressure": pin_pressure, "template-start-failure": template_start_failure, "missing": missing, "arenafs": lambda: cross_node(8, True),
          "large": lambda: cross_node(1024, False), "core": lambda: cross_node(8, False, damage_core=True),
+         "l2-page-cache": lambda: cross_node(96, False, check_page_cache=True),
          "cordon": cordon, "paging": paging, "pager-loss": lambda: paging(True), "pager-offline": pager_offline,
          "pager-placement": pager_placement, "pager-cancel": pager_cancel, "fingerprint": fingerprint,
          "incomplete-capture": incomplete_capture, "reused-page-repair": reused_page_repair}

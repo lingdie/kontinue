@@ -69,19 +69,27 @@ type LazyReaderOptions struct {
 	TraceAccess    bool
 }
 
-func NewLazyPageReader(opts LazyReaderOptions) (*LazyPageReader, error) {
+func NewLazyPageReader(ctx context.Context, opts LazyReaderOptions) (*LazyPageReader, error) {
 	if err := opts.Manifest.ValidatePageMap(); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(opts.BackingFile), 0o700); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(opts.BackingFile, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	var f *os.File
+	err := writeWithPageReclaim(ctx, opts.LocalCASDir, opts.BackingFile, 0, func() error {
+		if err := os.MkdirAll(filepath.Dir(opts.BackingFile), 0o700); err != nil {
+			return err
+		}
+		var err error
+		f, err = os.OpenFile(opts.BackingFile, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		if err != nil {
+			return err
+		}
+		if err := f.Truncate(opts.Manifest.PagesImgTotalSize); err != nil {
+			_ = f.Close()
+			return err
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, err
-	}
-	if err := f.Truncate(opts.Manifest.PagesImgTotalSize); err != nil {
-		_ = f.Close()
 		return nil, err
 	}
 
@@ -210,10 +218,21 @@ func (r *LazyPageReader) ensureChunk(ctx context.Context, idx int) error {
 		if fetchErr != nil {
 			return "", fetchErr
 		}
-		n, wErr := r.sparseFile.WriteAt(data, ch.Offset)
-		r.copiedBytes.Add(int64(n))
+		var written int
+		wErr := writeWithPageReclaim(ctx, r.localCASDir, r.sparseFile.Name(), uint64(len(data)), func() error {
+			n, err := r.sparseFile.WriteAt(data[written:], ch.Offset+int64(written))
+			written += n
+			r.copiedBytes.Add(int64(n))
+			return err
+		})
 		if wErr != nil {
 			return "", wErr
+		}
+		// Allocate the active view before the optional second copy on disk.
+		if source != "local_cas" && r.localCASDir != "" {
+			if _, err := os.Stat(filepath.Join(r.localCASDir, storage.ChunkKey(ch.Blake3Hash))); errors.Is(err, os.ErrNotExist) {
+				cacheDownloadedPage(ctx, r.localCASDir, ch.Blake3Hash, data)
+			}
 		}
 		r.ready[idx].Store(true)
 		return source, nil
@@ -242,17 +261,27 @@ func readVerifiedChunk(src io.Reader, ch protocol.ChunkRef) ([]byte, error) {
 func (r *LazyPageReader) fetchChunkBytes(ctx context.Context, ch protocol.ChunkRef) ([]byte, string, error) {
 	hash := ch.Blake3Hash
 	key := storage.ChunkKey(hash)
-	localPath := filepath.Join(r.localCASDir, key)
-	if f, err := os.Open(localPath); err == nil {
-		data, err := readVerifiedChunk(f, ch)
-		_ = f.Close()
-		if err == nil {
-			return data, "local_cas", nil
+	var repairPath string
+	if r.localCASDir != "" {
+		for i, path := range localChunkPaths(r.localCASDir, hash) {
+			f, err := os.Open(path)
+			if err != nil {
+				continue
+			}
+			data, err := readVerifiedChunk(f, ch)
+			_ = f.Close()
+			if err == nil {
+				if i == 1 {
+					touchCachedPage(path)
+					repairCapturedPage(repairPath, data)
+				}
+				return data, "local_cas", nil
+			}
+			if i == 0 && errors.Is(err, storage.ErrBlobIntegrity) {
+				repairPath = path
+			}
 		}
-		// The pathname may now name a valid chunk committed by a concurrent
-		// capture. Replace it only after obtaining the verified bytes.
 	}
-
 	// Priority 1: Stream directly from OriginNode's L1/L2 Arena over gRPC P2P.
 	if r.peerClient != nil && (r.remoteStore == nil || time.Now().UnixNano() >= r.peerRetryAfter.Load()) {
 		peerCtx := ctx
@@ -263,7 +292,7 @@ func (r *LazyPageReader) fetchChunkBytes(ctx context.Context, ch protocol.ChunkR
 		resp, err := r.peerClient.GetChunk(peerCtx, &protocol.GetChunkRequest{Blake3Hash: hash})
 		cancel()
 		if err == nil && len(resp.Data) == int(ch.Length) && validChunkData(resp.Data, hash) {
-			_ = writeAtomicFile(localPath, resp.Data)
+			repairCapturedPage(repairPath, resp.Data)
 			return resp.Data, "p2p_peer", nil
 		}
 		if ctx.Err() == nil && (status.Code(err) == codes.DeadlineExceeded || status.Code(err) == codes.Unavailable) {
@@ -282,7 +311,7 @@ func (r *LazyPageReader) fetchChunkBytes(ctx context.Context, ch protocol.ChunkR
 		if err != nil {
 			return nil, "", fmt.Errorf("verify remote chunk %s: %w", hash, err)
 		}
-		_ = writeAtomicFile(localPath, data)
+		repairCapturedPage(repairPath, data)
 		return data, "s3_cas", nil
 	}
 

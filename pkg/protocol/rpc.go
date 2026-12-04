@@ -75,7 +75,6 @@ type NodeHeartbeat struct {
 	FreeMemBytes        int64                    `json:"freeMemBytes"`
 	ActiveSandboxes     int                      `json:"activeSandboxes"`
 	L1Snapshots         []string                 `json:"l1Snapshots,omitempty"`
-	L2Snapshots         []string                 `json:"l2Snapshots,omitempty"`
 	Fingerprint         CompatibilityFingerprint `json:"fingerprint"`
 	UpdatedAt           time.Time                `json:"updatedAt"`
 }

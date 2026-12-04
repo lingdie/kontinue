@@ -47,7 +47,7 @@ func TestLazyReaderVerifiesLocalAndRemoteChunkContent(t *testing.T) {
 	if err := os.WriteFile(localPath, []byte("corrupted local"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r, err := NewLazyPageReader(LazyReaderOptions{Manifest: mf, LocalCASDir: local, BackingFile: filepath.Join(t.TempDir(), "pages"), RemoteStore: fixedChunkBackend{data: good}})
+	r, err := NewLazyPageReader(t.Context(), LazyReaderOptions{Manifest: mf, LocalCASDir: local, BackingFile: filepath.Join(t.TempDir(), "pages"), RemoteStore: fixedChunkBackend{data: good}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestLazyReaderVerifiesLocalAndRemoteChunkContent(t *testing.T) {
 	}
 	_ = r.Close()
 
-	badReader, err := NewLazyPageReader(LazyReaderOptions{Manifest: mf, LocalCASDir: t.TempDir(), BackingFile: filepath.Join(t.TempDir(), "pages"), RemoteStore: fixedChunkBackend{data: []byte("corrupt remote")}})
+	badReader, err := NewLazyPageReader(t.Context(), LazyReaderOptions{Manifest: mf, LocalCASDir: t.TempDir(), BackingFile: filepath.Join(t.TempDir(), "pages"), RemoteStore: fixedChunkBackend{data: []byte("corrupt remote")}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestConcurrentFaultsWithRepeatedChunkAtDifferentOffsets(t *testing.T) {
 	mf := &protocol.SnapshotManifest{PagesImgTotalSize: 8, ChunkSize: 4, Chunks: []protocol.ChunkRef{
 		{Offset: 0, Length: 4, Blake3Hash: hash}, {Index: 1, Offset: 4, Length: 4, Blake3Hash: hash},
 	}}
-	r, err := NewLazyPageReader(LazyReaderOptions{Manifest: mf, LocalCASDir: t.TempDir(), BackingFile: filepath.Join(t.TempDir(), "pages"), RemoteStore: remote})
+	r, err := NewLazyPageReader(t.Context(), LazyReaderOptions{Manifest: mf, LocalCASDir: t.TempDir(), BackingFile: filepath.Join(t.TempDir(), "pages"), RemoteStore: remote})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +206,7 @@ func TestIncompletePageMapCannotBecomeAZeroPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	backing := filepath.Join(t.TempDir(), "pages.img")
-	if _, err := NewLazyPageReader(LazyReaderOptions{Manifest: &bad, BackingFile: backing}); err == nil {
+	if _, err := NewLazyPageReader(t.Context(), LazyReaderOptions{Manifest: &bad, BackingFile: backing}); err == nil {
 		t.Fatal("reader exposed an implicit zero page")
 	}
 	if _, err := os.Stat(backing); !os.IsNotExist(err) {

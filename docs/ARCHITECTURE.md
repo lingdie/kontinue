@@ -160,7 +160,7 @@ The arena has three tiers:
 - **L2 NVMe CAS.** 2MiB chunks and rootfs artifacts for a zero-network resume on the origin node.
 - **L3 ArenaFS.** Cross-node restore fetches the small `checkpoint.img` and `pages_meta.img` first. `pages.img` is a FUSE file. gVisor's `AsyncMFLoader` `pread`s missing offsets. `singleflight` loads each 2MiB chunk from local CAS, origin P2P, or object storage. The prefetcher uses previously observed first-touch order when the local advisory cache or Redis has it.
 
-The node also serves chunk gRPC and publishes CPUID, `arm64.nopauth`, the `runsc` version, and the L1/L2 inventory.
+The node also serves chunk gRPC and publishes CPUID, `arm64.nopauth`, the `runsc` version, and the IDs pinned in L1. L2 manifests are read from disk on demand. Placement prefers the snapshot origin and probes local pages before assigning a memory restore to a worker whose pager is offline.
 
 It does not place sandboxes across the cluster and it does not talk to PostgreSQL.
 

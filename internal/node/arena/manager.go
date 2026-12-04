@@ -129,7 +129,6 @@ type Manager struct {
 	pinMu       sync.RWMutex
 	mu          sync.RWMutex
 	l1Pinned    map[string]verifiedPin
-	l2Manifests map[string]*protocol.SnapshotManifest
 	activeViews map[string]ViewCloser
 
 	hookSrv  *http.Server
@@ -153,7 +152,6 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		cfg:          cfg,
 		pageServerID: rand.Text(),
 		l1Pinned:     make(map[string]verifiedPin),
-		l2Manifests:  make(map[string]*protocol.SnapshotManifest),
 		activeViews:  make(map[string]ViewCloser),
 	}
 	if cfg.PageServerSocket != "" {
@@ -197,32 +195,23 @@ func (m *Manager) startHooksUnixServer(sockPath string) error {
 	return nil
 }
 
-func (m *Manager) Inventory() (l1 []string, l2 []string) {
+func (m *Manager) PinnedSnapshotIDs() []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	for k := range m.l1Pinned {
-		l1 = append(l1, k)
+	ids := make([]string, 0, len(m.l1Pinned))
+	for id := range m.l1Pinned {
+		ids = append(ids, id)
 	}
-	for k := range m.l2Manifests {
-		l2 = append(l2, k)
-	}
-	return l1, l2
+	return ids
 }
 
 func (m *Manager) LoadLocalManifest(snapshotID string) (*protocol.SnapshotManifest, error) {
 	if !protocol.ValidSnapshotID(snapshotID) {
 		return nil, fmt.Errorf("invalid snapshot ID")
 	}
-	m.mu.RLock()
-	if cached, ok := m.l2Manifests[snapshotID]; ok {
-		m.mu.RUnlock()
-		if err := validateManifestSnapshot(cached, snapshotID); err != nil {
-			return nil, err
-		}
-		return cached, nil
+	if m.cfg.L2CASDir == "" {
+		return nil, os.ErrNotExist
 	}
-	m.mu.RUnlock()
-
 	p := filepath.Join(m.cfg.L2CASDir, storage.ArtifactKey(snapshotID, protocol.ManifestFileName))
 	raw, err := os.ReadFile(p)
 	if err != nil {
@@ -235,9 +224,6 @@ func (m *Manager) LoadLocalManifest(snapshotID string) (*protocol.SnapshotManife
 	if err := validateManifestSnapshot(&mf, snapshotID); err != nil {
 		return nil, err
 	}
-	m.mu.Lock()
-	m.l2Manifests[snapshotID] = &mf
-	m.mu.Unlock()
 	return &mf, nil
 }
 
@@ -245,7 +231,21 @@ func (m *Manager) ReadLocalChunk(blake3Hash string) ([]byte, error) {
 	if !protocol.ValidChunkHash(blake3Hash) {
 		return nil, fmt.Errorf("invalid chunk digest")
 	}
-	return os.ReadFile(filepath.Join(m.cfg.L2CASDir, storage.ChunkKey(blake3Hash)))
+	if m.cfg.L2CASDir == "" {
+		return nil, os.ErrNotExist
+	}
+	var readErr error
+	for i, path := range localChunkPaths(m.cfg.L2CASDir, blake3Hash) {
+		data, err := readPeerPage(path, blake3Hash)
+		if err == nil {
+			if i == 1 {
+				touchCachedPage(path)
+			}
+			return data, nil
+		}
+		readErr = errors.Join(readErr, err)
+	}
+	return nil, readErr
 }
 
 type IngestOptions struct {
@@ -278,6 +278,10 @@ func (m *Manager) IngestRawCheckpoint(ctx context.Context, opts IngestOptions) (
 		return nil, "", fmt.Errorf("invalid snapshot or parent ID")
 	}
 
+	m.reclaimForCapture(ctx, opts.RawCheckpointDir)
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
 	var parentManifest *protocol.SnapshotManifest
 	if opts.ParentSnapshotID != "" {
 		// The current capture contains every page. An unavailable parent
@@ -414,7 +418,7 @@ func (m *Manager) IngestRawCheckpoint(ctx context.Context, opts IngestOptions) (
 // That matches a skipThaw empty resume better than "append every non-zero chunk index".
 func (m *Manager) probeSkipThawHotPages(ctx context.Context, manifest *protocol.SnapshotManifest) ([]uint32, error) {
 	backing := filepath.Join(m.cfg.L2CASDir, "staging", manifest.SnapshotID+"-hotprobe.pages")
-	reader, err := NewLazyPageReader(LazyReaderOptions{
+	reader, err := NewLazyPageReader(ctx, LazyReaderOptions{
 		Manifest:    manifest,
 		LocalCASDir: m.cfg.L2CASDir,
 		BackingFile: backing,
@@ -502,11 +506,11 @@ func (m *Manager) resolveManifest(ctx context.Context, snapshotID, digest string
 				return nil, err
 			}
 		}
-		raw, _ := json.MarshalIndent(mf, "", "  ")
-		_ = writeAtomicFile(filepath.Join(m.cfg.L2CASDir, storage.ArtifactKey(snapshotID, protocol.ManifestFileName)), raw)
-		m.mu.Lock()
-		m.l2Manifests[snapshotID] = mf
-		m.mu.Unlock()
+		if m.cfg.L2CASDir != "" {
+			if raw, err := json.Marshal(mf); err == nil {
+				_ = writeAtomicFile(filepath.Join(m.cfg.L2CASDir, storage.ArtifactKey(snapshotID, protocol.ManifestFileName)), raw)
+			}
+		}
 		return mf, nil
 	}
 	return nil, localErr
@@ -538,7 +542,7 @@ func (m *Manager) PrewarmToL1Tmpfs(ctx context.Context, mf *protocol.SnapshotMan
 	if err != nil {
 		return "", err
 	}
-	build, err := lockPinBuilder(ctx, m.cfg.L1TmpfsDir)
+	build, err := lockDirectory(ctx, m.cfg.L1TmpfsDir)
 	if err != nil {
 		return "", err
 	}
@@ -577,7 +581,7 @@ func (m *Manager) PrewarmToL1Tmpfs(ctx context.Context, mf *protocol.SnapshotMan
 	if err != nil {
 		return "", err
 	}
-	reader, err := NewLazyPageReader(LazyReaderOptions{Manifest: mf, LocalCASDir: m.cfg.L2CASDir, BackingFile: filepath.Join(tmp, "backing"), RemoteStore: m.cfg.RemoteStore, NodeRPC: m.cfg.NodeRPC, OriginPeerAddr: m.originPeer(ctx, mf)})
+	reader, err := NewLazyPageReader(ctx, LazyReaderOptions{Manifest: mf, LocalCASDir: m.cfg.L2CASDir, BackingFile: filepath.Join(tmp, "backing"), RemoteStore: m.cfg.RemoteStore, NodeRPC: m.cfg.NodeRPC, OriginPeerAddr: m.originPeer(ctx, mf)})
 	if err != nil {
 		return "", err
 	}
@@ -673,8 +677,16 @@ func (m *Manager) hasLocalPages(ctx context.Context, mf *protocol.SnapshotManife
 		if ch.ZeroChunk {
 			continue
 		}
-		info, err := os.Stat(filepath.Join(m.cfg.L2CASDir, storage.ChunkKey(ch.Blake3Hash)))
-		if err != nil || !info.Mode().IsRegular() || info.Size() != int64(ch.Length) {
+		present := false
+		if m.cfg.L2CASDir != "" {
+			for _, path := range localChunkPaths(m.cfg.L2CASDir, ch.Blake3Hash) {
+				if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() == int64(ch.Length) {
+					present = true
+					break
+				}
+			}
+		}
+		if !present {
 			return false, nil
 		}
 	}
@@ -688,6 +700,9 @@ func (m *Manager) hasLocalPages(ctx context.Context, mf *protocol.SnapshotManife
 func (m *Manager) PrepareRestoreView(ctx context.Context, mf *protocol.SnapshotManifest, viewID string) (viewPath string, tier string, copiedBytes int64, err error) {
 	if mf == nil || !protocol.ValidSnapshotID(mf.SnapshotID) {
 		return "", "", 0, errors.New("invalid restore manifest")
+	}
+	if err := mf.ValidatePageMap(); err != nil {
+		return "", "", 0, err
 	}
 	snapshotID := mf.SnapshotID
 	ctx, span := telemetry.StartSpan(ctx, "kontinue-arena", "arena.prepare_restore_view",
@@ -722,7 +737,9 @@ func (m *Manager) PrepareRestoreView(ctx context.Context, mf *protocol.SnapshotM
 		}
 	}
 	viewDir := filepath.Join(m.cfg.ViewsDir, viewID)
-	if err = os.Mkdir(viewDir, 0700); err != nil {
+	if err = writeWithPageReclaim(ctx, m.cfg.L2CASDir, viewDir, 0, func() error {
+		return os.Mkdir(viewDir, 0700)
+	}); err != nil {
 		return "", "", 0, err
 	}
 	createdViewPath = viewDir
@@ -739,7 +756,7 @@ func (m *Manager) PrepareRestoreView(ctx context.Context, mf *protocol.SnapshotM
 	if !allLocal && m.pages != nil {
 		// The page server serializes mount and release, including a prepare
 		// whose caller disappeared. Its request record fences late RPCs.
-		identity, err := m.registerPageRequest(viewID, viewDir, snapshotID)
+		identity, err := m.registerPageRequest(ctx, viewID, viewDir, snapshotID)
 		if err != nil {
 			return "", "", 0, err
 		}
@@ -769,7 +786,7 @@ func (m *Manager) preparePages(ctx context.Context, viewDir string, req pageRequ
 	}
 
 	stagingPages := filepath.Join(m.cfg.L2CASDir, "staging", filepath.Base(viewDir), "backing.pages")
-	reader, rErr := NewLazyPageReader(LazyReaderOptions{
+	reader, rErr := NewLazyPageReader(ctx, LazyReaderOptions{
 		Manifest:       req.Manifest,
 		HotPageIndices: req.HotPageIndices,
 		LocalCASDir:    m.cfg.L2CASDir,
@@ -784,7 +801,9 @@ func (m *Manager) preparePages(ctx context.Context, viewDir string, req pageRequ
 	}
 
 	if allLocal {
-		if err := fallbackMaterializeDir(ctx, viewDir, ckptBytes, metaBytes, reader); err != nil {
+		if err := writeWithPageReclaim(ctx, m.cfg.L2CASDir, viewDir, uint64(len(ckptBytes)+len(metaBytes)), func() error {
+			return fallbackMaterializeDir(ctx, viewDir, ckptBytes, metaBytes, reader)
+		}); err != nil {
 			_ = reader.Close()
 			return "", 0, err
 		}

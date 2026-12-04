@@ -67,7 +67,7 @@ func TestStalledPeerFallsBackToDurableStore(t *testing.T) {
 		}
 		mf.Chunks = append(mf.Chunks, protocol.ChunkRef{Index: uint32(i), Offset: int64(i * 4), Length: 4, Blake3Hash: hash})
 	}
-	reader, err := NewLazyPageReader(LazyReaderOptions{Manifest: mf, LocalCASDir: t.TempDir(), BackingFile: filepath.Join(t.TempDir(), "backing"), OriginPeerAddr: lis.Addr().String(), RemoteStore: remote})
+	reader, err := NewLazyPageReader(t.Context(), LazyReaderOptions{Manifest: mf, LocalCASDir: t.TempDir(), BackingFile: filepath.Join(t.TempDir(), "backing"), OriginPeerAddr: lis.Addr().String(), RemoteStore: remote})
 	if err != nil {
 		t.Fatal(err)
 	}

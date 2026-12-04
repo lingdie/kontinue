@@ -33,7 +33,7 @@ func TestMemoryPlacementDuringPagerOutage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			cat := store.NewMemoryRuntimeCatalog()
-			nodes := []protocol.NodeHeartbeat{{NodeID: "origin", Fingerprint: pagingFingerprint(), L2Snapshots: []string{"snap"}}}
+			nodes := []protocol.NodeHeartbeat{{NodeID: "origin", Fingerprint: pagingFingerprint()}}
 			if tc.healthy {
 				nodes = append(nodes, protocol.NodeHeartbeat{NodeID: "target", Fingerprint: pagingFingerprint(), RemoteMemoryRestore: true})
 			}

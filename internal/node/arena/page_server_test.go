@@ -30,7 +30,7 @@ func newPageFixture(t *testing.T) pageFixture {
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	id, err := m.registerPageRequest("view", path, "snapshot")
+	id, err := m.registerPageRequest(t.Context(), "view", path, "snapshot")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func (f pageFixture) rpc(t *testing.T, method string, body any, want int) {
 
 func TestPageRegistrationFencesDelayedRequests(t *testing.T) {
 	f := newPageFixture(t)
-	if _, err := f.registerPageRequest("view", f.path, "different"); !errors.Is(err, os.ErrExist) {
+	if _, err := f.registerPageRequest(t.Context(), "view", f.path, "different"); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("second registration: %v", err)
 	}
 	wrong := f.request
@@ -118,7 +118,7 @@ func TestPageReleaseResumesAfterUnmount(t *testing.T) {
 	id.ArenaFS, id.PageServerID, id.Mountpoint = true, f.pageServerID, f.request.Mountpoint
 	closer := &interruptedPageClose{path: f.path}
 	f.trackView(f.path, closer)
-	if err := f.storeRegistration("view", pageRegistration{SnapshotID: "snapshot", Mountpoint: id.Mountpoint, Identity: id}, false); err != nil {
+	if err := f.storeRegistration(t.Context(), "view", pageRegistration{SnapshotID: "snapshot", Mountpoint: id.Mountpoint, Identity: id}, false); err != nil {
 		t.Fatal(err)
 	}
 	f.rpc(t, http.MethodDelete, id, http.StatusConflict)

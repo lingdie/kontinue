@@ -3,6 +3,7 @@ package arena
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -126,7 +127,13 @@ func TestPublishedManifestRejectsChangedPagesAndRepairsStalePin(t *testing.T) {
 	if _, err := remote.PutManifest(ctx, mf.SnapshotID, &changed); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.writeCheckpointManifest(&changed); err != nil {
+	// Simulate damage on disk after this same controller published the snapshot.
+	badManifest, err := json.Marshal(&changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(m.cfg.L2CASDir, storage.ArtifactKey(mf.SnapshotID, protocol.ManifestFileName))
+	if err := os.WriteFile(path, badManifest, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.PrewarmToL1Tmpfs(ctx, &changed); err != nil {
