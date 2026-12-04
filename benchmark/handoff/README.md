@@ -2,7 +2,23 @@
 
 These tools measure where elapsed time goes between a public create request and the worker starting hydration. The test-only instrumentation is an unapplied patch. It adds spans and can increase overhead. It records database operation categories without SQL or arguments. Run it on a dedicated benchmark deployment.
 
-## Findings on one shared 12-vCPU VM
+## Repeat the stock runtime comparison
+
+Use a dedicated local Kind deployment with two workers, the repository's default pool configuration, the local tenant, preloaded development images and the standard flight recorders. The runner needs Docker, kubectl and Python 3.11 or later. It selects the named Kind context, reads the local development credentials in memory and uses temporary loopback port forwards. It creates two templates and deletes the test sandboxes after each wave. On completion it checks all reserved IDs for absence and deletes both templates.
+
+Run from the repository root, replacing the cluster name and choosing a new output directory each time.
+
+```sh
+out=benchmark/reports/warm-c16
+python3 -B benchmark/handoff/warm.py kontinue-perf "$out"
+python3 -B benchmark/handoff/warm_report.py "$out" | tee "$out/summary.txt"
+```
+
+The default run takes two warm-up waves and 20 matched pairs. Both arms wait for 20 idle Carriers per node and both snapshots in L1. One arm proceeds immediately, the other waits an extra 690 ms. That delay is outside the timer. Each wave releases 16 SDK calls together and verifies the first echo. The order is balanced and shuffled. Use the same even `--pairs` value for both commands when changing the sample size. A partial or invalid run fails validation. Keep its logs and use a new directory for retries.
+
+`ready` measures SDK create through echo, `api` ends at create acknowledgment and `command` is the remaining elapsed time. The raw waves include warm-up. The generated `requests.csv` and `waves.csv` exclude it. Run the analysis tests with `python3 -B -m unittest discover -s benchmark/handoff`. No diagnostic patch, CPU intervention or scheduler tracing is needed for this run.
+
+## Earlier findings with experimental Sentry on one shared 12-vCPU VM
 
 The earlier 67.62 ms figure for the slowest 16 graph-build requests started at API create. Only 7.27 ms followed placement return. In 384 fresh instrumented requests, actual reservation return to hydration averaged **4.89 ms**, with **8.69 ms P95**. The assignment write took 3.61 ms on average, including just 0.073 ms acquiring a metadata connection. Dispatch to receipt took 0.55 ms. Before reservation, candidate and final Kubernetes node checks together took 9.78 ms of the 15.64 ms placement average. Those are caller durations including scheduling and shared waits.
 
@@ -14,7 +30,7 @@ In 16 more matched pairs, adding 690 ms of idle time after the pool filled raise
 
 Across 2,400 distinct warm requests, 149 of 150 waves reached 16 concurrent hydrations. All reached eight concurrent native restores. Report future comparisons separately by post-fill idle time. Keep admission waiting inside the SDK clock.
 
-All experiments kept the same experimental graph Sentry, with no prepared guests. Differences are within matched blocks. Intervals use 5,000 paired bootstrap resamples of whole blocks with seed 1616 and nearest-rank percentiles. Locally generated reports and raw data stay outside version control.
+The four earlier diagnostic experiments kept the same experimental graph Sentry, with no prepared guests. Differences are within matched blocks. Intervals use 5,000 paired bootstrap resamples of whole blocks with seed 1616 and nearest-rank percentiles. Locally generated reports and raw data stay outside version control.
 
 ## How to read the timeline
 
