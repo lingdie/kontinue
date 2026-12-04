@@ -10,20 +10,24 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-
 	"strconv"
 	"strings"
 	"time"
 
+	imagesapi "github.com/containerd/containerd/api/services/images/v1"
 	"github.com/kontinue-sh/kontinue/internal/capturework"
 	"github.com/kontinue-sh/kontinue/internal/config"
 	"github.com/kontinue-sh/kontinue/internal/egress"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
 	"golang.org/x/sync/singleflight"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 type GVisorDriverConfig struct {
+	Images          imagesapi.ImagesClient
 	VolumeStore     *VolumeStore
 	EgressPolicy    *config.ProjectedFile[egress.Profiles]
 	RunscWrapperBin string
@@ -391,6 +395,26 @@ func (d *GVisorSandboxDriver) StopSandboxContainer(ctx context.Context, _ protoc
 
 // An empty identity means the exact reference is missing from the local image store.
 func (d *GVisorSandboxDriver) imageIdentity(ctx context.Context, imageRef string) (string, error) {
+	if d.cfg.Images != nil {
+		lookup := metadata.AppendToOutgoingContext(ctx, "containerd-namespace", "k8s.io")
+		resp, err := d.cfg.Images.Get(lookup, &imagesapi.GetImageRequest{Name: imageRef})
+		switch status.Code(err) {
+		case codes.OK:
+			img := resp.GetImage()
+			digest := img.GetTarget().GetDigest()
+			hexDigest, ok := strings.CutPrefix(digest, "sha256:")
+			if img.GetName() != imageRef || !ok || !protocol.ValidChunkHash(hexDigest) {
+				return "", fmt.Errorf("invalid image descriptor for %s", imageRef)
+			}
+			return imageRef + "@" + digest, nil
+		case codes.NotFound:
+			return "", nil
+		case codes.Unimplemented:
+			// A CRI-only endpoint may omit containerd's native image service.
+		default:
+			return "", fmt.Errorf("resolve image %s: %w", imageRef, err)
+		}
+	}
 	out, err := d.hostCommand(ctx, d.cfg.CtrBinary, "-n", "k8s.io", "images", "ls", "name=="+strconv.Quote(imageRef)).Output()
 	if err != nil {
 		return "", fmt.Errorf("resolve image %s: %w", imageRef, err)

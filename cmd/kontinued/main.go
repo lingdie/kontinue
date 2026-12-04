@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	imagesapi "github.com/containerd/containerd/api/services/images/v1"
 	"github.com/kontinue-sh/kontinue/internal/capturework"
 	"github.com/kontinue-sh/kontinue/internal/config"
 	"github.com/kontinue-sh/kontinue/internal/egress"
@@ -34,6 +35,8 @@ import (
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
+const defaultContainerdSocket = "/run/containerd/containerd.sock"
+
 func main() {
 	var (
 		rpcInsecure   = flag.Bool("node-rpc-insecure", false, "Use plaintext node RPC for local development")
@@ -43,7 +46,7 @@ func main() {
 		httpListen    = flag.String("http-listen", ":8082", "Health & /debug/traces HTTP listen address")
 		httpCert      = config.EnvString(flag.CommandLine, "http-cert-file", "PEM certificate chain for HTTPS", "KONTINUE_HTTP_CERT_FILE")
 		httpKey       = config.EnvString(flag.CommandLine, "http-key-file", "PEM private key for HTTPS", "KONTINUE_HTTP_KEY_FILE")
-		criSock       = flag.String("containerd-sock", "/run/containerd/containerd.sock", "Upstream containerd socket")
+		criSock       = flag.String("containerd-sock", defaultContainerdSocket, "Upstream containerd socket")
 		shimAdminSock = flag.String("shim-admin-sock", "/run/kontinue/cri-shim-admin.sock", "kontinue-cri-shim admin socket")
 		pageServer    = flag.Bool("serve-arenafs", false, "Serve cold memory pages on the private node socket")
 		pageSocket    = flag.String("arenafs-socket", "", "Unix socket of the independent ArenaFS service")
@@ -180,7 +183,17 @@ func main() {
 		go storageProbe.run(ctx, volumeStore.Check)
 	}
 	criRT := runtimeapi.NewRuntimeServiceClient(criConn)
+	// The image metadata lookup and ctr mount must address the same store.
+	ctrAddr := os.Getenv("CONTAINERD_ADDRESS")
+	if ctrAddr == "" {
+		ctrAddr = defaultContainerdSocket
+	}
+	var images imagesapi.ImagesClient
+	if *criSock == ctrAddr {
+		images = imagesapi.NewImagesClient(criConn)
+	}
 	driver := hydrator.NewGVisorSandboxDriver(hydrator.GVisorDriverConfig{
+		Images:          images,
 		VolumeStore:     volumeStore,
 		RunscWrapperBin: *runscWrapper,
 		EgressPolicy:    policy,

@@ -7,6 +7,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	imagesapi "github.com/containerd/containerd/api/services/images/v1"
+	"github.com/containerd/containerd/api/types"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // Simulate ctr's exact-reference lookup and materialization using small files.
@@ -108,5 +116,98 @@ esac
 	}
 	if data, err := os.ReadFile(filepath.Join(root, "content")); err != nil || string(data) != "mounted image contents\n" {
 		t.Fatalf("rootfs did not recover: data=%q err=%v", data, err)
+	}
+}
+
+type testImageStore struct {
+	imagesapi.ImagesClient
+	t     *testing.T
+	ref   string
+	image *imagesapi.Image
+	err   error
+}
+
+func (s *testImageStore) Get(ctx context.Context, req *imagesapi.GetImageRequest, _ ...grpc.CallOption) (*imagesapi.GetImageResponse, error) {
+	s.t.Helper()
+	md, _ := metadata.FromOutgoingContext(ctx)
+	namespaces := md.Get("containerd-namespace")
+	if len(namespaces) != 1 || namespaces[0] != "k8s.io" || req.Name != s.ref {
+		s.t.Fatalf("looked up %q in namespaces %v", req.Name, namespaces)
+	}
+	return &imagesapi.GetImageResponse{Image: s.image}, s.err
+}
+
+func TestImageIdentityReadsCurrentContainerdTarget(t *testing.T) {
+	const ref = "example:local"
+	cli := filepath.Join(t.TempDir(), "ctr")
+	store := &testImageStore{t: t, ref: ref}
+	d := &GVisorSandboxDriver{cfg: GVisorDriverConfig{Images: store, CtrBinary: cli}}
+	for _, digit := range []string{"a", "b"} {
+		digest := "sha256:" + strings.Repeat(digit, 64)
+		store.image = &imagesapi.Image{Name: ref, Target: &types.Descriptor{Digest: digest}}
+		if got, err := d.imageIdentity(t.Context(), ref); err != nil || got != ref+"@"+digest {
+			t.Fatalf("image identity after retag: %q, %v", got, err)
+		}
+	}
+	store.image.Name = "other:local"
+	if _, err := d.imageIdentity(t.Context(), ref); err == nil {
+		t.Fatal("accepted another image's descriptor")
+	}
+	store.image.Name = ref
+	store.image.Target = nil
+	if _, err := d.imageIdentity(t.Context(), ref); err == nil {
+		t.Fatal("accepted an image without a target")
+	}
+	store.err = status.Error(codes.NotFound, "removed")
+	if got, err := d.imageIdentity(t.Context(), ref); err != nil || got != "" {
+		t.Fatalf("missing image: %q, %v", got, err)
+	}
+
+	digest := "sha256:" + strings.Repeat("c", 64)
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\necho 'example:local manifest "+digest+"'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	store.err = status.Error(codes.Unavailable, "temporary outage")
+	if _, err := d.imageIdentity(t.Context(), ref); status.Code(err) != codes.Unavailable {
+		t.Fatalf("lost image store error: %v", err)
+	}
+	store.err = status.Error(codes.Unimplemented, "CRI proxy")
+	if got, err := d.imageIdentity(t.Context(), ref); err != nil || got != ref+"@"+digest {
+		t.Fatalf("CLI fallback: %q, %v", got, err)
+	}
+}
+
+// Run on a worker with ctr and an existing image in the k8s.io namespace.
+func BenchmarkContainerdImageLookup(b *testing.B) {
+	ref := os.Getenv("KONTINUE_BENCH_IMAGE")
+	if ref == "" {
+		b.Skip("set KONTINUE_BENCH_IMAGE to an exact local image name")
+	}
+	addr := os.Getenv("CONTAINERD_ADDRESS")
+	if addr == "" {
+		addr = "/run/containerd/containerd.sock"
+	}
+	conn, err := grpc.NewClient("unix://"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer conn.Close()
+	d := &GVisorSandboxDriver{cfg: GVisorDriverConfig{CtrBinary: "ctr"}}
+	want, err := d.imageIdentity(b.Context(), ref)
+	if err != nil || want == "" {
+		b.Fatalf("lookup %q: %q, %v", ref, want, err)
+	}
+	for _, mode := range []string{"ctr", "rpc"} {
+		if mode == "rpc" {
+			d.cfg.Images = imagesapi.NewImagesClient(conn)
+		}
+		b.Run(mode, func(b *testing.B) {
+			for b.Loop() {
+				got, err := d.imageIdentity(b.Context(), ref)
+				if err != nil || got != want {
+					b.Fatalf("lookup %q: got %q, want %q: %v", ref, got, want, err)
+				}
+			}
+		})
 	}
 }
