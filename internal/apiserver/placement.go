@@ -7,15 +7,28 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/kontinue-sh/kontinue/internal/store"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/singleflight"
 )
 
+type scoredNode struct {
+	hb     protocol.NodeHeartbeat
+	score  float64
+	pinned bool
+	origin bool
+	mode   string
+}
+
 type PlacementRequest struct {
+	release                     func()
+	pull                        func(context.Context, protocol.ActivationOffer, []protocol.NodeHeartbeat) (*activationWorker, error)
+	beforeClaim                 func(context.Context) error
 	VolumeStoreID               string
 	RequireEgressPolicy         bool
 	LifecycleID                 string
@@ -30,6 +43,7 @@ type PlacementRequest struct {
 }
 
 type PlacementDecision struct {
+	worker       *activationWorker
 	Writer       string
 	Node         protocol.NodeHeartbeat
 	Slot         protocol.CarrierSlot
@@ -57,6 +71,7 @@ func (wait placementWait) read(ctx context.Context, read func(context.Context) e
 type PlacementEngine struct {
 	catalog       store.RuntimeCatalog
 	coldAllocator ColdSlotAllocator
+	nodeReads     singleflight.Group
 	coldMu        sync.Mutex
 	coldInFlight  map[string]int
 }
@@ -105,23 +120,13 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		if req.getManifest == nil {
 			return nil, errors.New("restore requires access to the snapshot manifest")
 		}
-		var mf *protocol.SnapshotManifest
-		err := wait.read(ctx, func(ctx context.Context) error {
-			var err error
-			mf, err = req.getManifest(ctx, req.SnapshotID)
-			if err == nil && (mf == nil || mf.SnapshotID != req.SnapshotID) {
-				return errors.New("restore manifest snapshot ID mismatch")
-			}
-			return err
-		})
+		req.unlock()
+		mf, err := req.getManifest(ctx, req.SnapshotID)
+		if err == nil && (mf == nil || mf.SnapshotID != req.SnapshotID) {
+			return nil, errors.New("restore manifest snapshot ID mismatch")
+		}
 		return mf, err
 	})
-	type scoredNode struct {
-		hb    protocol.NodeHeartbeat
-		score float64
-		mode  string
-	}
-
 	byNode := make(map[string]scoredNode, len(nodes))
 	var candidates, localOnly, fallback []scoredNode
 	for _, n := range nodes {
@@ -163,7 +168,7 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		if req.SnapshotID != "" && slices.Contains(n.L1Snapshots, req.SnapshotID) {
 			score += 500.0
 		}
-		candidate := scoredNode{hb: n, score: score, mode: mode}
+		candidate := scoredNode{hb: n, score: score, mode: mode, pinned: req.SnapshotID != "" && slices.Contains(n.L1Snapshots, req.SnapshotID), origin: n.NodeID == req.OriginNodeID}
 		byNode[n.NodeID] = candidate
 		switch {
 		case mode == protocol.RestoreModeFilesystemOnly:
@@ -226,6 +231,9 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 					return nil, err
 				}
 			}
+			if err := req.fence(ctx); err != nil {
+				return nil, err
+			}
 			r, err := p.coldAllocator.AllocateColdCarrierSlot(ctx, cand.hb, req.Tier, req.LifecycleID, true, wait)
 			if err != nil {
 				return nil, err
@@ -254,9 +262,11 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 			}
 			return 0
 		})
+		var ready []scoredNode
 		for _, cand := range group {
+			req.unlock()
 			if p.coldAllocator != nil {
-				available, err := p.coldAllocator.NodeAvailable(ctx, cand.hb.NodeID)
+				available, err := p.previewNode(ctx, cand.hb.NodeID)
 				if err != nil {
 					return nil, err
 				}
@@ -265,7 +275,7 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 				}
 			}
 			if cand.mode == protocol.RestoreModeMemory && !cand.hb.RemoteMemoryRestore {
-				available, err := req.probeLocalPages(ctx, cand.hb, wait)
+				available, err := req.probeLocalPages(ctx, cand.hb, nil)
 				if err != nil {
 					return nil, err
 				}
@@ -279,13 +289,50 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 				}
 			}
 			eligible = append(eligible, cand)
-			r, err := p.catalog.ReserveIdleSlot(ctx, cand.hb.NodeID, req.Tier, req.LifecycleID, false)
-			if err == nil {
-				return decision(r)
+			ready = append(ready, cand)
+		}
+		// Keep the existing locality order. Workers with the same hot snapshot
+		// can take a pending job from one another before a Carrier is assigned.
+		for len(ready) > 0 {
+			end := 1
+			first := ready[0]
+			supported := req.pull != nil && first.hb.ActivationConcurrency > 0
+			if supported {
+				for end < len(ready) && ready[end].hb.ActivationConcurrency > 0 && first.sameLocality(ready[end]) {
+					end++
+				}
+				nodes := make([]protocol.NodeHeartbeat, 0, end)
+				for _, candidate := range ready[:end] {
+					nodes = append(nodes, candidate.hb)
+				}
+				reserved, worker, err := p.pullIdleSlot(ctx, req, nodes)
+				if err != nil {
+					return nil, err
+				}
+				if reserved != nil {
+					d, err := decision(reserved)
+					if err != nil {
+						if worker != nil {
+							worker.cancel()
+						}
+						return nil, err
+					}
+					d.worker = worker
+					return d, nil
+				}
+			} else {
+				if err := req.fence(ctx); err != nil {
+					return nil, err
+				}
+				r, err := p.catalog.ReserveIdleSlot(ctx, first.hb.NodeID, req.Tier, req.LifecycleID, false)
+				if err == nil {
+					return decision(r)
+				}
+				if !errors.Is(err, store.ErrNoIdleCarrierSlot) {
+					return nil, err
+				}
 			}
-			if !errors.Is(err, store.ErrNoIdleCarrierSlot) {
-				return nil, err
-			}
+			ready = ready[end:]
 		}
 	}
 	if len(eligible) == 0 {
@@ -302,6 +349,9 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		}
 		// Count both provisioning and queued requests so a burst does not
 		// concentrate its Carrier starts on one compatible worker.
+		if err := req.fence(ctx); err != nil {
+			return nil, err
+		}
 		p.coldMu.Lock()
 		pick := eligible[0]
 		for _, cand := range eligible {
@@ -330,6 +380,25 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 	return nil, retErr
 }
 
+// Share overlapping eligibility reads during ranking. Each selected pull
+// worker gets a fresh check after its offer and before reserving the Carrier.
+func (p *PlacementEngine) previewNode(ctx context.Context, id string) (bool, error) {
+	result := p.nodeReads.DoChan(id, func() (any, error) {
+		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		return p.coldAllocator.NodeAvailable(readCtx, id)
+	})
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case r := <-result:
+		if r.Err != nil {
+			return false, r.Err
+		}
+		return r.Val.(bool), nil
+	}
+}
+
 // A failed node query excludes that candidate. Errors reacquiring the lifecycle
 // lock belong to the placement itself and must stop all attempts to reserve.
 func (req PlacementRequest) probeLocalPages(ctx context.Context, node protocol.NodeHeartbeat, wait placementWait) (bool, error) {
@@ -354,4 +423,24 @@ func memoryHeadroomScore(n protocol.NodeHeartbeat) float64 {
 		return -1 // Keep unknown capacity behind measured nodes at the same snapshot locality.
 	}
 	return (float64(n.FreeMemBytes) / float64(n.TotalMemBytes)) * 100.0
+}
+
+func (req PlacementRequest) fence(ctx context.Context) error {
+	if req.beforeClaim != nil {
+		return req.beforeClaim(ctx)
+	}
+	return nil
+}
+
+func (n scoredNode) sameLocality(other scoredNode) bool {
+	if n.pinned && other.pinned {
+		return true
+	}
+	return n.pinned == other.pinned && n.origin == other.origin
+}
+
+func (req PlacementRequest) unlock() {
+	if req.release != nil {
+		req.release()
+	}
 }

@@ -106,7 +106,11 @@ func (s *Server) sandbox(ctx context.Context, id string) (*store.SandboxRecord, 
 }
 
 func (s *Server) template(ctx context.Context, id string) (*store.TemplateRecord, error) {
-	t, err := s.cfg.Meta.GetTemplate(ctx, id)
+	return visibleTemplate(ctx, s.cfg.Meta, id)
+}
+
+func visibleTemplate(ctx context.Context, sources store.SandboxSources, id string) (*store.TemplateRecord, error) {
+	t, err := sources.GetTemplate(ctx, id)
 	if err == nil && !visible(ctx, t.TenantID) {
 		return nil, errOtherTenant
 	}

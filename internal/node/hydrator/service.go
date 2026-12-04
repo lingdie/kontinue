@@ -75,27 +75,35 @@ type activeSlotState struct {
 }
 
 type ServiceConfig struct {
-	Carriers      runtimeapi.RuntimeServiceClient
-	NodeID        string
-	NodeIP        string
-	NodeGRPCAddr  string
-	ScratchDir    string
-	VolumeRootDir string
-	ShimAdminURL  string
-	Fingerprint   protocol.CompatibilityFingerprint
-	Arena         *arena.Manager
-	Driver        RuntimeDriver
-	Routes        RoutePublisher
-	KtdClient     *protocol.KtdClient
+	PreparedSnapshotID     string
+	PreparedManifestDigest string
+	PreparedGuests         int
+	ActivationConcurrency  int
+	Carriers               runtimeapi.RuntimeServiceClient
+	NodeID                 string
+	NodeIP                 string
+	NodeGRPCAddr           string
+	ScratchDir             string
+	VolumeRootDir          string
+	ShimAdminURL           string
+	Fingerprint            protocol.CompatibilityFingerprint
+	Arena                  *arena.Manager
+	Driver                 RuntimeDriver
+	Routes                 RoutePublisher
+	KtdClient              *protocol.KtdClient
 	// CarrierWatcher is optional; when set, ResyncIdleCarriers forces an immediate idle-pool sync.
 	CarrierWatcher *CarrierPodWatcher
 }
 
 // Service implements protocol.NodeControlServer on each worker node (kontinued).
 type Service struct {
-	cfg           ServiceConfig
-	journal       ownershipJournal
-	recoveryLimit *semaphore.Weighted
+	prepared       *preparedGuestPool
+	shimClient     http.Client
+	shimMappingURL string
+	activations    *semaphore.Weighted
+	cfg            ServiceConfig
+	journal        ownershipJournal
+	recoveryLimit  *semaphore.Weighted
 
 	mu          sync.Mutex
 	pendingCkpt map[string]*protocol.PrepareCheckpointRequest // keyed by verified runtime container ID
@@ -105,6 +113,9 @@ type Service struct {
 }
 
 func NewService(cfg ServiceConfig) *Service {
+	if cfg.ActivationConcurrency <= 0 {
+		cfg.ActivationConcurrency = DefaultActivationConcurrency
+	}
 	if cfg.KtdClient == nil {
 		cfg.KtdClient = protocol.NewKtdClient(15 * time.Second)
 	}
@@ -115,8 +126,22 @@ func NewService(cfg ServiceConfig) *Service {
 		cfg.VolumeRootDir = "/var/lib/kontinue-volumes"
 	}
 	_ = os.MkdirAll(cfg.ScratchDir, 0o700)
-	return &Service{
-		cfg:           cfg,
+	client := http.Client{Timeout: 2 * time.Second}
+	mappingURL := cfg.ShimAdminURL + "/v1/shim/map-slot"
+	if filepath.IsAbs(cfg.ShimAdminURL) {
+		client.Transport = &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", cfg.ShimAdminURL)
+			},
+			MaxIdleConnsPerHost: cfg.ActivationConcurrency,
+			IdleConnTimeout:     30 * time.Second,
+		}
+		mappingURL = "http://unix/v1/shim/map-slot"
+	}
+	svc := &Service{
+		shimClient: client, shimMappingURL: mappingURL,
+		activations: semaphore.NewWeighted(int64(cfg.ActivationConcurrency)), cfg: cfg,
 		recoveryLimit: semaphore.NewWeighted(4),
 		journal:       ownershipJournal(filepath.Join(cfg.ScratchDir, "ownership")),
 		pendingCkpt:   make(map[string]*protocol.PrepareCheckpointRequest),
@@ -124,6 +149,10 @@ func NewService(cfg ServiceConfig) *Service {
 		byContainer:   make(map[string]*activeSlotState),
 		results:       make(map[string]*checkpointReceipt),
 	}
+	if cfg.PreparedGuests > 0 {
+		svc.prepared = newPreparedGuestPool(svc, cfg.PreparedGuests)
+	}
+	return svc
 }
 
 func (s *Service) ActiveCount() int {
@@ -401,6 +430,14 @@ func (s *Service) ExecuteCheckpoint(ctx context.Context, req *protocol.ExecuteCh
 }
 
 func (s *Service) ActivateSlot(ctx context.Context, req *protocol.ActivateSlotRequest) (*protocol.ActivateSlotResponse, error) {
+	if err := s.activations.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	defer s.activations.Release(1)
+	return s.activateSlot(ctx, req)
+}
+
+func (s *Service) activateSlot(ctx context.Context, req *protocol.ActivateSlotRequest) (*protocol.ActivateSlotResponse, error) {
 	if len(req.Volumes) > 0 {
 		var storeID string
 		if driver, ok := s.cfg.Driver.(*GVisorSandboxDriver); ok && driver.cfg.VolumeStore != nil {
@@ -428,6 +465,10 @@ func (s *Service) ActivateSlot(ctx context.Context, req *protocol.ActivateSlotRe
 // hydrateSlot starts the guest, performs HeldInit and records the fenced result.
 func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotRequest) (_ *protocol.ActivateSlotResponse, retErr error) {
 	start := time.Now()
+	if s.prepared != nil {
+		s.prepared.foreground.Add(1)
+		defer s.prepared.finishActivation()
+	}
 	ctx, span := telemetry.StartSpan(ctx, "kontinued", "hydrator.hydrate_slot",
 		attribute.String(telemetry.AttrSandboxID, req.SandboxID),
 		attribute.String(telemetry.AttrSnapshotID, req.SnapshotID),
@@ -543,15 +584,92 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 		}
 		return nil, status.Error(codes.FailedPrecondition, "execution was already released")
 	}
-	syncTimes, err := s.journal.writeMeasured(st.ownership, true)
-	if err != nil {
-		s.mu.Unlock()
-		return nil, fmt.Errorf("claim slot %s: %w", req.Slot.SlotID, err)
-	}
+	// Publish the in-memory reservation under the index lock. Operations on this
+	// slot wait on releaseMu while the claim becomes durable. Other slots can
+	// persist their own claims concurrently.
 	s.activeSlots[req.Slot.SlotID] = st
 	claimHeld := time.Since(claimAcquired)
 	s.mu.Unlock()
-	// Record successful claims outside the lock. Both sync calls are part of claimHeld.
+	dropReservation := func() {
+		s.mu.Lock()
+		delete(s.activeSlots, req.Slot.SlotID)
+		s.mu.Unlock()
+	}
+	var guest *preparedGuest
+	if s.prepared != nil {
+		guest, err = s.prepared.take(ctx, req.Slot.SlotID)
+		if err != nil {
+			dropReservation()
+			return nil, err
+		}
+		if guest != nil && !guest.matches(req, restoreMode) {
+			if err = s.discardPreparedGuest(ctx, guest); err != nil {
+				s.prepared.putBack(guest, true)
+				dropReservation()
+				return nil, err
+			}
+			guest = nil
+		}
+	}
+	if guest != nil {
+		st.ContainerID = guest.record.ContainerID
+		span.SetAttributes(attribute.Bool("hydrator.prepared_guest", true))
+	}
+	if mf != nil && restoreMode == protocol.RestoreModeMemory {
+		if bootstrapToken == "" {
+			bootstrapToken = mf.BootstrapToken
+		}
+		if baseImage == "" {
+			baseImage = mf.BaseImage
+		}
+		if guest != nil {
+			viewDir, st.View = guest.record.ViewPath, guest.record.View
+		} else if isStandalone {
+			viewDir, st.View, err = s.cfg.Arena.StagePinnedActivation(ctx, mf)
+			if err != nil {
+				dropReservation()
+				return nil, fmt.Errorf("stage pinned activation: %w", err)
+			}
+		}
+	}
+	if bootstrapToken == "" {
+		bootstrapToken = "kontinue-default-bootstrap-token"
+	}
+	st.BootstrapToken = bootstrapToken
+	stageReply := func() *protocol.ActivateSlotResponse {
+		reply := &protocol.ActivateSlotResponse{RestoreViewCopiedBytes: &copiedBytes,
+			SandboxID: req.SandboxID, ExecutionID: req.ExecutionID, ArenaTier: arenaTier, RestoreMode: restoreMode}
+		if isStandalone {
+			st.KtdEndpoint = carrierGuestEndpoint(req.Slot.PodIP)
+			reply.ContainerID, reply.PodIP = st.ContainerID, st.KtdEndpoint
+			st.Activation = reply
+		}
+		return reply
+	}
+	pinnedClaim := viewDir != ""
+	var activation *protocol.ActivateSlotResponse
+	if pinnedClaim {
+		// Nothing can launch before the single exclusive claim containing the
+		// verified view, container ID and recovery reply has reached disk.
+		st.ViewID, st.ViewPath = filepath.Base(viewDir), viewDir
+		arenaTier = arena.TierL1Tmpfs
+		activation = stageReply()
+	}
+	syncTimes, err := s.journal.writeMeasured(st.ownership, true)
+	if err != nil {
+		if !syncTimes.published {
+			if guest != nil {
+				s.prepared.putBack(guest, false)
+			} else if pinnedClaim {
+				err = errors.Join(err, s.cfg.Arena.ReleaseView(viewDir))
+			}
+			dropReservation()
+		}
+		if syncTimes.published && guest != nil {
+			guest.closeNetwork()
+		}
+		return nil, fmt.Errorf("claim slot %s: %w", req.Slot.SlotID, err)
+	}
 	span.SetAttributes(
 		attribute.Int64("hydrator.claim_lock_wait_ns", claimAcquired.Sub(waitStart).Nanoseconds()),
 		attribute.Int64("hydrator.claim_lock_hold_ns", claimHeld.Nanoseconds()),
@@ -569,8 +687,17 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 			pinned, err = egress.Install(ctx, req.Slot.NetNSPath, req.Slot.PodIP, rules, standalone.cfg.UseHostNsenter)
 		}
 		if err != nil {
-			// No restore view or container exists yet. Release this attempt so
-			// the same reservation can retry after the worker is repaired.
+			// Stop any frozen guest before releasing its private view and claim.
+			if guest != nil {
+				defer guest.closeNetwork()
+				if cleanErr := s.discardPreparedGuest(ctx, guest); cleanErr != nil {
+					return nil, errors.Join(err, cleanErr)
+				}
+			} else if pinnedClaim {
+				if releaseErr := s.cfg.Arena.ReleaseView(viewDir); releaseErr != nil {
+					return nil, errors.Join(err, releaseErr)
+				}
+			}
 			s.mu.Lock()
 			removeErr := s.journal.remove(st.Slot.SlotID)
 			if removeErr == nil {
@@ -584,7 +711,7 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 		}
 		defer pinned.Close()
 	}
-	if req.SnapshotID != "" && restoreMode == protocol.RestoreModeMemory {
+	if !pinnedClaim && req.SnapshotID != "" && restoreMode == protocol.RestoreModeMemory {
 		viewDir, arenaTier, copiedBytes, err = s.cfg.Arena.PrepareRestoreView(ctx, mf, st.ViewID)
 		if err == nil {
 			st.ViewPath = viewDir
@@ -601,12 +728,7 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 			retErr = fmt.Errorf("prepare restore view: %w", err)
 			return nil, retErr
 		}
-		if bootstrapToken == "" && mf.BootstrapToken != "" {
-			bootstrapToken = mf.BootstrapToken
-		}
-		if baseImage == "" && mf.BaseImage != "" {
-			baseImage = mf.BaseImage
-		}
+
 	} else if req.SnapshotID != "" && restoreMode == protocol.RestoreModeFilesystemOnly {
 		st.FilesystemRootfsDir = filepath.Join(s.cfg.ScratchDir, "rootfs-"+st.ContainerID)
 		// Record the directory before extraction so a replacement daemon can clean it.
@@ -619,16 +741,14 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 			return nil, retErr
 		}
 	}
-	if bootstrapToken == "" {
-		bootstrapToken = "kontinue-default-bootstrap-token"
+	if !pinnedClaim {
+		activation = stageReply()
+		if err := s.journal.write(st.ownership, false); err != nil {
+			return nil, err
+		}
 	}
 
-	st.BootstrapToken = bootstrapToken
-	if err := s.journal.write(st.ownership, false); err != nil {
-		return nil, err
-	}
-
-	newCID, ktdEndpoint, err := s.cfg.Driver.SwapAndStartSandboxContainer(ctx, SwapContainerOptions{
+	opts := SwapContainerOptions{
 		pinnedNetwork:   pinned,
 		ContainerID:     st.ContainerID,
 		ExecutionID:     req.ExecutionID,
@@ -645,7 +765,14 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 		RootfsLayerPath: rootfsLayerPath,
 		Volumes:         req.Volumes,
 		VolumeRootDir:   s.cfg.VolumeRootDir,
-	})
+	}
+	var newCID, ktdEndpoint string
+	if guest != nil {
+		newCID, ktdEndpoint, err = standalone.bindPreparedGuest(guest, opts)
+		guest.closeNetwork()
+	} else {
+		newCID, ktdEndpoint, err = s.cfg.Driver.SwapAndStartSandboxContainer(ctx, opts)
+	}
 	if err != nil {
 		if errors.Is(err, errVolumeMountUnavailable) {
 			st.Phase = retryingVolumeMount
@@ -658,19 +785,16 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 		return nil, retErr
 	}
 
-	st.ContainerID = newCID
 	if ktdEndpoint == "" && req.Slot.PodIP != "" {
-		ktdEndpoint = net.JoinHostPort(req.Slot.PodIP, fmt.Sprint(protocol.DefaultKtdPort))
+		ktdEndpoint = carrierGuestEndpoint(req.Slot.PodIP)
 	}
-	st.KtdEndpoint = ktdEndpoint
-	// Persist the reply fields before HeldInit can complete. The preparing phase
-	// keeps this reply provisional until the guest confirms its new identity.
-	st.Activation = &protocol.ActivateSlotResponse{RestoreViewCopiedBytes: &copiedBytes,
-		SandboxID: req.SandboxID, ExecutionID: req.ExecutionID, PodIP: ktdEndpoint,
-		ContainerID: newCID, ArenaTier: arenaTier, RestoreMode: restoreMode,
-	}
-	if err := s.journal.write(st.ownership, false); err != nil {
-		return nil, err
+	if st.Activation == nil || newCID != st.ContainerID || ktdEndpoint != st.KtdEndpoint {
+		st.ContainerID, st.KtdEndpoint = newCID, ktdEndpoint
+		activation.ContainerID, activation.PodIP = newCID, ktdEndpoint
+		st.Activation = activation
+		if err := s.journal.write(st.ownership, false); err != nil {
+			return nil, err
+		}
 	}
 	// Notify kontinue-cri-shim so Kubelet PLEG sees expected io.kubernetes.container.hash!
 	if err := s.mapSlot(ctx, st); err != nil {
@@ -723,6 +847,10 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 
 	span.SetAttributes(attribute.String(telemetry.AttrArenaTier, arenaTier))
 	return st.Activation, nil
+}
+
+func carrierGuestEndpoint(ip string) string {
+	return net.JoinHostPort(ip, fmt.Sprint(protocol.DefaultKtdPort))
 }
 
 func (s *Service) commitActivation(st *activeSlotState, result *protocol.ActivateSlotResponse) error {
@@ -881,6 +1009,11 @@ func (s *Service) releaseExecutionResources(ctx context.Context, st *activeSlotS
 			return err
 		}
 	}
+	if strings.HasPrefix(st.ContainerID, preparedIDPrefix) {
+		if err := s.forgetPreparedGuest(st.ContainerID); err != nil {
+			return err
+		}
+	}
 	if st.FilesystemRootfsDir != "" {
 		if err := os.RemoveAll(st.FilesystemRootfsDir); err != nil {
 			return err
@@ -983,6 +1116,10 @@ func (s *Service) SetCarrierWatcher(w *CarrierPodWatcher) {
 	}
 	_, standalone := s.cfg.Driver.(*GVisorSandboxDriver)
 	w.cfg.ColdNetworkOnly = standalone && s.cfg.Carriers != nil
+	if s.prepared != nil {
+		w.cfg.Withdrawn = s.prepared.withdrawn
+		w.cfg.PreparedSlot = s.prepared.lookupSlot
+	}
 	s.cfg.CarrierWatcher = w
 }
 
@@ -1027,29 +1164,12 @@ func (s *Service) mapSlot(ctx context.Context, st *activeSlotState) error {
 	}
 	slot := st.Slot
 	raw, _ := json.Marshal(crishim.SlotMapping{PodSandboxID: slot.PodSandboxID, PodNamespace: slot.PodNamespace, PodName: slot.PodName, PlaceholderID: slot.PlaceholderID, ActiveContainerID: st.ContainerID, ExpectedContainerHash: slot.ExpectedContainerHash, LogPath: slot.LogPath})
-	var client *http.Client
-	urlStr := s.cfg.ShimAdminURL + "/v1/shim/map-slot"
-	if filepath.IsAbs(s.cfg.ShimAdminURL) {
-		sock := s.cfg.ShimAdminURL
-		client = &http.Client{
-			Timeout: 2 * time.Second,
-			Transport: &http.Transport{
-				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					var d net.Dialer
-					return d.DialContext(ctx, "unix", sock)
-				},
-			},
-		}
-		urlStr = "http://unix/v1/shim/map-slot"
-	} else {
-		client = &http.Client{Timeout: 2 * time.Second}
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.shimMappingURL, bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
+	resp, err := s.shimClient.Do(req)
 	if err != nil {
 		return err
 	}

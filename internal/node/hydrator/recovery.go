@@ -139,6 +139,18 @@ func (s *Service) Recover(ctx context.Context) (<-chan struct{}, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.recoverPreparedGuests(ctx, claims); err != nil {
+		return nil, err
+	}
+	if s.cfg.Arena != nil {
+		claimed := make(map[string]bool, len(claims))
+		for _, claim := range claims {
+			claimed[claim.ViewID] = true
+		}
+		if err := s.cfg.Arena.RecoverActivationPins(claimed); err != nil {
+			return nil, fmt.Errorf("recover activation pins: %w", err)
+		}
+	}
 	var pending []*activeSlotState
 	for _, o := range claims {
 		st := &activeSlotState{ownership: o, restored: true}

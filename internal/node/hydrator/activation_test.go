@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -18,7 +19,9 @@ import (
 	"time"
 
 	"github.com/kontinue-sh/kontinue/internal/config"
+	"github.com/kontinue-sh/kontinue/internal/crishim"
 	"github.com/kontinue-sh/kontinue/internal/egress"
+	"github.com/kontinue-sh/kontinue/internal/node/arena"
 	"github.com/kontinue-sh/kontinue/internal/store"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"google.golang.org/grpc"
@@ -259,5 +262,99 @@ func TestRecoverInterruptedActivation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSlotMappingsReuseNodeSocket(t *testing.T) {
+	// The socket name must fit sockaddr_un even with long platform test paths.
+	dir, err := os.MkdirTemp("/tmp", "kt-shim-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "admin")
+	socket, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapper := crishim.NewMapper()
+	server := httptest.NewUnstartedServer(mapper.HTTPHandler())
+	server.Listener.Close()
+	server.Listener = socket
+	var connections atomic.Int32
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+	service := NewService(ServiceConfig{ScratchDir: t.TempDir(), ShimAdminURL: path})
+	defer service.shimClient.CloseIdleConnections()
+	for i := range 32 {
+		pod, container := fmt.Sprintf("pod-%d", i), fmt.Sprintf("kt-%d", i)
+		st := &activeSlotState{ownership: ownership{ContainerID: container, Slot: protocol.CarrierSlot{PodSandboxID: pod}}}
+		if err := service.mapSlot(t.Context(), st); err != nil {
+			t.Fatal(err)
+		}
+		if mapping, ok := mapper.LookupActive(container); !ok || mapping.PodSandboxID != pod {
+			t.Fatal("missing mapping for", pod)
+		}
+	}
+	if got := connections.Load(); got != 1 {
+		t.Fatalf("32 sequential slot mappings opened %d sockets", got)
+	}
+}
+
+func TestPinnedClaimIsRecoverableBeforeRuntimeStarts(t *testing.T) {
+	ctx := t.Context()
+	cfg := arena.ManagerConfig{L1TmpfsDir: t.TempDir(), L2CASDir: t.TempDir(), ViewsDir: t.TempDir()}
+	manager, err := arena.NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	raw := t.TempDir()
+	for _, name := range []string{protocol.GVisorCheckpointImg, protocol.GVisorPagesMetaImg, protocol.GVisorPagesImg} {
+		if err := os.WriteFile(filepath.Join(raw, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fp := protocol.CompatibilityFingerprint{Architecture: "amd64", CPUProfileHash: "cpu", RunscVersion: "runsc version test"}
+	mf, _, err := manager.IngestRawCheckpoint(ctx, arena.IngestOptions{SnapshotID: "pinned", Kind: protocol.SnapshotKindGoldenTemplate, RawCheckpointDir: raw, Fingerprint: fp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.PrewarmToL1Tmpfs(ctx, mf); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := mf.CheckpointDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewService(ServiceConfig{ScratchDir: t.TempDir(), NodeID: "node", Arena: manager, Fingerprint: fp, Driver: &GVisorSandboxDriver{}})
+	req := &protocol.ActivateSlotRequest{Slot: protocol.CarrierSlot{SlotID: "slot", NodeID: "node", PodIP: "10.0.0.1"}, SandboxID: "box", ExecutionID: 1, LifecycleID: "life", SnapshotID: mf.SnapshotID, ManifestDigest: digest, BootstrapToken: "boot"}
+	// The empty base image stops the real standalone driver before it creates a bundle.
+	if _, err := s.ActivateSlot(ctx, req); err == nil || !strings.Contains(err.Error(), "baseImage is empty") {
+		t.Fatalf("unexpected launch result: %v", err)
+	}
+	claims, err := s.journal.load("node")
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("committed claims: %d, %v", len(claims), err)
+	}
+	c := claims[0]
+	if c.Phase != preparing || c.Activation == nil || c.Activation.ContainerID != c.ContainerID || c.Activation.ArenaTier != arena.TierL1Tmpfs || c.Activation.PodIP != carrierGuestEndpoint(req.Slot.PodIP) || c.BootstrapToken != req.BootstrapToken || c.View == nil {
+		t.Fatal("incomplete pre-launch ownership record")
+	}
+	replacement, err := arena.NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Close()
+	if err := replacement.RecoverActivationPins(map[string]bool{c.ViewID: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := replacement.AdoptView(c.ViewID, c.ViewPath, c.View); err != nil {
+		t.Fatal(err)
 	}
 }

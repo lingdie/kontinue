@@ -35,11 +35,12 @@ func main() {
 		allowMemory     = flag.Bool("allow-in-memory-stores", false, "Allow process-local stores when endpoints are absent for local development")
 		redisAddr       = config.EnvString(flag.CommandLine, "redis-addr", "Redis host:port or connection URL (REDIS_URL, REDIS_ADDR)", "REDIS_URL", "REDIS_ADDR")
 		namespace       = flag.String("carrier-namespace", "default", "Namespace hosting pre-warmed Carrier Pods")
-		carrierImg      = flag.String("carrier-image", "kontinue/carrier:dev", "Placeholder container image for Carrier Pods")
+		carrierImg      = flag.String("carrier-image", apiserver.DefaultCarrierImage, "Placeholder container image for Carrier Pods")
 		maxForkChildren = flag.Int("max-fork-children", apiserver.DefaultMaxForkChildren, "Maximum children in a newly accepted fork")
 		forkParallelism = flag.Int("fork-parallelism", apiserver.DefaultForkParallelism, "Concurrent branch activations across fork requests per API replica")
 		minIdleSlots    = flag.Int("min-idle-slots", 4, "Minimum pre-warmed Carrier Pods maintained per node")
 		idleBurstBuffer = flag.Int("idle-burst-buffer", 2, "Extra idle Carrier Pods above min-idle maintained asynchronously")
+		refillLimit     = flag.Int("active-refill-limit", apiserver.DefaultActiveRefillLimit, "Maximum starting spare Carrier Pods per node during foreground activation")
 		coldBurstExtra  = flag.Int("cold-burst-extra", 1, "Extra Carrier Pods created on each cold allocate")
 		kubeletInsec    = flag.Bool("kubelet-insecure-tls", false, "Skip Kubelet :10250 TLS cert verification in dev/Kind clusters")
 		kubeletCA       = flag.String("kubelet-ca-file", os.Getenv("KUBELET_CA_FILE"), "Trusted PEM CA bundle for kubelet serving certificates")
@@ -50,6 +51,9 @@ func main() {
 	serverTLS, err := config.HTTPServerTLS(*httpCert, *httpKey)
 	if err != nil {
 		log.Fatalf("configure HTTPS listener: %v", err)
+	}
+	if *refillLimit < 1 {
+		log.Fatal("active-refill-limit must be positive")
 	}
 	if *maxForkChildren < 1 || *forkParallelism < 1 {
 		log.Fatal("fork limits must be positive")
@@ -129,12 +133,13 @@ func main() {
 	}
 
 	replenisher := apiserver.NewCarrierPoolReplenisher(kubeClient, catalog, apiserver.ReplenisherConfig{
-		Namespace:       *namespace,
-		CarrierImage:    *carrierImg,
-		Leader:          metaStore,
-		MinIdlePerNode:  *minIdleSlots,
-		IdleBurstBuffer: *idleBurstBuffer,
-		ColdBurstExtra:  *coldBurstExtra,
+		Namespace:         *namespace,
+		CarrierImage:      *carrierImg,
+		Leader:            metaStore,
+		MinIdlePerNode:    *minIdleSlots,
+		IdleBurstBuffer:   *idleBurstBuffer,
+		ColdBurstExtra:    *coldBurstExtra,
+		ActiveRefillLimit: *refillLimit,
 	})
 	replenisher.Start(ctx)
 

@@ -14,6 +14,7 @@ import (
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
 	"go.opentelemetry.io/otel/attribute"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
@@ -24,6 +25,11 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
+const DefaultActiveRefillLimit = 2
+
+// DefaultCarrierImage is shared by the server flag and the Carrier pool.
+const DefaultCarrierImage = "ghcr.io/lingdie/kontinue/carrier:dev"
+
 type ReplenisherConfig struct {
 	Namespace        string
 	CarrierImage     string
@@ -31,6 +37,8 @@ type ReplenisherConfig struct {
 	// Leader lets only one apiserver replica top up the pool.
 	Leader         store.MetadataStore
 	MinIdlePerNode int
+	// ActiveRefillLimit bounds spare Pods starting across all tiers on a node with a foreground activation.
+	ActiveRefillLimit int
 	// IdleBurstBuffer is extra idle capacity above MinIdlePerNode used as the
 	// asynchronous top-up target (TargetIdle = MinIdle + IdleBurstBuffer).
 	IdleBurstBuffer int
@@ -48,6 +56,7 @@ type CarrierPoolReplenisher struct {
 	cfg     ReplenisherConfig
 	// createSem bounds concurrent Pod creates so cold-burst storms do not stall CNI/PLEG.
 	createSem chan struct{}
+	refillMu  sync.Mutex
 }
 
 func NewCarrierPoolReplenisher(kube kubernetes.Interface, catalog store.RuntimeCatalog, cfg ReplenisherConfig) *CarrierPoolReplenisher {
@@ -55,13 +64,16 @@ func NewCarrierPoolReplenisher(kube kubernetes.Interface, catalog store.RuntimeC
 		cfg.Namespace = "default"
 	}
 	if cfg.CarrierImage == "" {
-		cfg.CarrierImage = "kontinue/carrier:dev"
+		cfg.CarrierImage = DefaultCarrierImage
 	}
 	if cfg.RuntimeClassName == "" {
 		cfg.RuntimeClassName = protocol.RuntimeClassName
 	}
 	if cfg.MinIdlePerNode <= 0 {
 		cfg.MinIdlePerNode = 4
+	}
+	if cfg.ActiveRefillLimit <= 0 {
+		cfg.ActiveRefillLimit = DefaultActiveRefillLimit
 	}
 	if cfg.IdleBurstBuffer < 0 {
 		cfg.IdleBurstBuffer = 0
@@ -137,42 +149,109 @@ func (r *CarrierPoolReplenisher) Start(ctx context.Context) {
 }
 
 func (r *CarrierPoolReplenisher) reconcilePoolWatermarks(ctx context.Context) {
-	if r.cfg.Leader != nil {
-		release, ok, err := r.cfg.Leader.TryLeader(ctx, protocol.LeaderReplenisher)
-		if err != nil || !ok {
-			return
-		}
-		defer release()
+	release, ok := r.tryRefill(ctx)
+	if !ok {
+		return
 	}
+	defer release()
 	nodes, err := r.catalog.ListHealthyNodes(ctx)
 	if err != nil {
 		return
 	}
-	target := r.TargetIdlePerNode()
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 16)
+	nodeScans := make(chan struct{}, 16)
 	for _, n := range nodes {
 		idle, err := r.catalog.CountIdleSlots(ctx, n.NodeID, protocol.DefaultCarrierTier)
-		if err != nil || idle >= target {
+		if err != nil || idle >= r.TargetIdlePerNode() {
 			continue
 		}
-		available, err := r.NodeAvailable(ctx, n.NodeID)
-		if err != nil || !available {
-			continue
-		}
-		deficit := target - idle
-		for i := 0; i < deficit; i++ {
-			nodeID := n.NodeID
-			wg.Add(1)
-			sem <- struct{}{}
-			go func() {
-				defer wg.Done()
-				defer func() { <-sem }()
-				_, _ = r.createDirectBoundPod(ctx, nodeID, protocol.DefaultCarrierTier, "")
-			}()
-		}
+		nodeScans <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-nodeScans }()
+			r.createSpares(ctx, n.NodeID, protocol.DefaultCarrierTier, r.TargetIdlePerNode()-idle, true)
+		})
 	}
 	wg.Wait()
+}
+
+// A single writer admits speculative Pods, including extras for cold requests.
+// A new leader reconstructs the in-flight count from Kubernetes.
+func (r *CarrierPoolReplenisher) tryRefill(ctx context.Context) (func(), bool) {
+	if !r.refillMu.TryLock() {
+		return nil, false
+	}
+	if r.cfg.Leader == nil {
+		return r.refillMu.Unlock, true
+	}
+	release, ok, err := r.cfg.Leader.TryLeader(ctx, protocol.LeaderReplenisher)
+	if err != nil || !ok {
+		r.refillMu.Unlock()
+		return nil, false
+	}
+	return func() {
+		release()
+		r.refillMu.Unlock()
+	}, true
+}
+
+func (r *CarrierPoolReplenisher) createSpares(ctx context.Context, node, tier string, count int, watermarks bool) {
+	pods, err := r.kube.CoreV1().Pods(r.cfg.Namespace).List(ctx, metav1.ListOptions{
+		FieldSelector: "spec.nodeName=" + node,
+		LabelSelector: protocol.LabelRole + "=" + protocol.RoleCarrierPod + ",!" + protocol.LabelColdLifecycle,
+	})
+	if err != nil {
+		return
+	}
+	starting := 0
+	for _, pod := range pods.Items {
+		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		ready := false
+		for _, condition := range pod.Status.Conditions {
+			if condition.Type == corev1.PodReady {
+				ready = condition.Status == corev1.ConditionTrue
+				break
+			}
+		}
+		if !ready {
+			starting++
+			if watermarks && pod.Labels[protocol.LabelCarrierTier] == tier {
+				count--
+			}
+		}
+	}
+	for count > 0 && ctx.Err() == nil {
+		// Recheck between small batches: an idle node can start serving a burst
+		// while Kubernetes is accepting Pod creates from this same sweep.
+		batch := min(count, r.cfg.ActiveRefillLimit)
+		if r.cfg.Leader != nil {
+			active, err := r.cfg.Leader.NodeActivating(ctx, node)
+			if err != nil {
+				return
+			}
+			if active {
+				batch = min(batch, r.cfg.ActiveRefillLimit-starting)
+			}
+		}
+		if batch <= 0 {
+			return
+		}
+		var creates errgroup.Group
+		for range batch {
+			creates.Go(func() error {
+				_, err := r.createDirectBoundPod(ctx, node, tier, "")
+				return err
+			})
+		}
+		// A node may have been cordoned, or a create may have an ambiguous
+		// result. Rebuild the count from Kubernetes on the next sweep.
+		if err := creates.Wait(); err != nil {
+			return
+		}
+		starting += batch
+		count -= batch
+	}
 }
 
 // NodeAvailable checks the Kubernetes scheduling decision before a fresh sandbox
@@ -246,22 +325,19 @@ func (r *CarrierPoolReplenisher) AllocateColdCarrierSlot(ctx context.Context, no
 	defer func() { telemetry.EndSpan(span, retErr) }()
 
 	if !pending {
-		toCreate := 1 + r.cfg.ColdBurstExtra
-		var createWG sync.WaitGroup
-		errs := make([]error, toCreate)
-		for i := range toCreate {
-			createWG.Go(func() {
-				life := ""
-				if i == 0 {
-					life = lifecycleID
-				}
-				_, errs[i] = r.createDirectBoundPod(ctx, node.NodeID, tier, life)
-			})
+		if _, err := r.createDirectBoundPod(ctx, node.NodeID, tier, lifecycleID); err != nil {
+			retErr = err
+			return nil, err
 		}
-		createWG.Wait()
-		if errs[0] != nil {
-			retErr = errs[0]
-			return nil, retErr
+		if r.cfg.ColdBurstExtra > 0 {
+			go func() {
+				release, ok := r.tryRefill(ctx)
+				if !ok {
+					return
+				}
+				defer release()
+				r.createSpares(ctx, node.NodeID, tier, r.cfg.ColdBurstExtra, false)
+			}()
 		}
 	}
 
@@ -420,7 +496,7 @@ func newCarrierPod(namespace, image, nodeID, tier string) *corev1.Pod {
 		tier = protocol.DefaultCarrierTier
 	}
 	if image == "" {
-		image = "kontinue/carrier:dev"
+		image = DefaultCarrierImage
 	}
 	suffixBytes := make([]byte, 4)
 	_, _ = rand.Read(suffixBytes)

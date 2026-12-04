@@ -188,11 +188,14 @@ type beforeSandboxInsert struct {
 	before func(context.Context) error
 }
 
-func (m beforeSandboxInsert) CreateSandbox(ctx context.Context, sb *store.SandboxRecord) error {
-	if err := m.before(ctx); err != nil {
-		return err
-	}
-	return m.MetadataStore.CreateSandbox(ctx, sb)
+func (m beforeSandboxInsert) CreateSandboxFromSnapshot(ctx context.Context, build store.SandboxIntentBuilder) error {
+	return m.MetadataStore.CreateSandboxFromSnapshot(ctx, func(sources store.SandboxSources) (*store.SandboxRecord, error) {
+		sb, err := build(sources)
+		if err != nil {
+			return nil, err
+		}
+		return sb, m.before(ctx)
+	})
 }
 
 func TestRestorePinsSnapshotBeforeGCRechecksReachability(t *testing.T) {

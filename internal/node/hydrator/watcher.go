@@ -17,6 +17,8 @@ import (
 )
 
 type WatcherConfig struct {
+	Withdrawn       func(protocol.CarrierSlot)
+	PreparedSlot    func(id, uid string) (protocol.CarrierSlot, bool)
 	IsClaimed       func(slotID, podUID string) bool
 	NodeID          string
 	NodeIP          string
@@ -167,6 +169,9 @@ func (w *CarrierPodWatcher) syncOnce(ctx context.Context) {
 			log.Printf("withdraw stale Carrier %s: %v", slot.SlotID, err)
 			continue
 		}
+		if w.cfg.Withdrawn != nil {
+			w.cfg.Withdrawn(slot)
+		}
 		w.mu.Lock()
 		delete(w.seen, id)
 		w.mu.Unlock()
@@ -219,6 +224,18 @@ func (w *CarrierPodWatcher) registerCarrier(ctx context.Context, sb *runtimeapi.
 			}
 			// Keep it discoverable. If the reservation is cancelled before
 			// activation, the fully started Pod can later join the idle pool.
+			return
+		}
+	}
+	// Re-publish an unassigned prepared Carrier after a Redis writer change.
+	// Its guest is intentionally listening and ownership remains with this node.
+	if w.cfg.PreparedSlot != nil {
+		if prepared, ok := w.cfg.PreparedSlot(slot.SlotID, slot.PodUID); ok && prepared.PodSandboxID == sb.Id && prepared.PodIP == podIP && prepared.NetNSPath == netnsPath {
+			if published, err := w.catalog.RegisterColdCarrier(ctx, prepared, life, writer); err == nil && published {
+				w.mu.Lock()
+				w.seen[sb.Id] = prepared
+				w.mu.Unlock()
+			}
 			return
 		}
 	}

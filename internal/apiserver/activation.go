@@ -18,13 +18,12 @@ import (
 var errActivationAdvanced = errors.New("execution advanced during placement")
 
 // Bind activation to the durable sandbox owner, including on reconciliation.
-func hydrateAssignedSlot(ctx context.Context, node *protocol.NodeControlClient, req *protocol.ActivateSlotRequest, owner string, required bool) (*protocol.ActivateSlotResponse, error) {
+func bindActivationOwner(req *protocol.ActivateSlotRequest, owner string, required bool) {
 	if owner == "" {
 		owner = localTenant
 	}
 	req.EgressTenant = owner
 	req.RequireEgressPolicy = required
-	return node.ActivateSlot(ctx, req)
 }
 
 type activationLock struct {
@@ -46,8 +45,7 @@ func (s *Server) lockActivation(ctx context.Context, sandboxID string) (*activat
 	return &activationLock{release: release}, nil
 }
 
-// A concurrent waiter or the reconciler can process the same readiness
-// notification first. Wait for its lock while respecting the Carrier deadline.
+// A concurrent caller or reconciler can finish the same operation first.
 func (s *Server) relockActivation(ctx context.Context, id string, lock *activationLock) (retErr error) {
 	ctx, span := telemetry.StartSpan(ctx, "kontinue-apiserver", "apiserver.reacquire_activation_lock")
 	defer func() { telemetry.EndSpan(span, retErr) }()
@@ -115,13 +113,20 @@ func (s *Server) recordActivationFailure(ctx context.Context, sb *store.SandboxR
 	return err
 }
 
-// Keep the lifecycle lock for metadata writes, slot claims and guest activation.
-// Release it for local page checks and cold Pod readiness. A concurrent delete
-// can cancel placement and a stale result must recheck its execution fence.
+// Keep the lifecycle lock for placement and publication. Recheck the durable
+// assignment after waiting for a Carrier or for the worker to activate it.
 func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord, lock *activationLock) (*store.SandboxRecord, error) {
+	return s.advanceWithSnapshot(ctx, sb, lock, nil)
+}
+
+func (s *Server) advanceWithSnapshot(ctx context.Context, sb *store.SandboxRecord, lock *activationLock, snapshot *store.SnapshotRecord) (*store.SandboxRecord, error) {
 	if sb.State != store.SandboxStateCreating && sb.State != store.SandboxStateResuming {
 		return nil, store.ErrTransitionLocked
 	}
+	if sb.PendingPlacement == nil {
+		lock.close()
+	}
+	var claimed *activationWorker
 	mounts, err := s.runtimeVolumeMounts(ctx, sb)
 	if err != nil {
 		return nil, err
@@ -130,8 +135,7 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 	if len(mounts) != 0 {
 		volumeStoreID = s.cfg.VolumeStoreID
 	}
-	var snapshot *store.SnapshotRecord
-	if sb.ActiveSnapshotID != "" {
+	if sb.ActiveSnapshotID != "" && snapshot == nil {
 		snapshot, err = s.cfg.Meta.GetSnapshot(ctx, sb.ActiveSnapshotID)
 		if err != nil {
 			return nil, err
@@ -153,10 +157,11 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 				}
 			}
 		}
-		wait := func(waitCtx context.Context, ready func(context.Context) error) error {
-			lock.close()
-			if err := ready(waitCtx); err != nil {
-				return err
+		request.pull = s.requestWorker
+		request.release = lock.close
+		request.beforeClaim = func(waitCtx context.Context) error {
+			if lock.release != nil {
+				return nil
 			}
 			if err := s.relockActivation(waitCtx, sb.SandboxID, lock); err != nil {
 				return err
@@ -180,8 +185,28 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 			}
 			return nil
 		}
+		wait := func(waitCtx context.Context, ready func(context.Context) error) error {
+			lock.close()
+			if err := ready(waitCtx); err != nil {
+				return err
+			}
+			return request.beforeClaim(waitCtx)
+		}
 		dec, err := s.cfg.Placement.selectAndClaimSlot(ctx, request, wait)
+		if dec != nil && dec.worker != nil {
+			claimed = dec.worker
+			defer claimed.cancel()
+		}
+		if err == nil || errors.Is(err, errMemoryCheckpointUnavailable) {
+			if checkErr := request.beforeClaim(ctx); checkErr != nil {
+				err = checkErr
+			}
+		}
 		if errors.Is(err, errActivationAdvanced) {
+			if claimed != nil {
+				claimed.cancel()
+				claimed = nil
+			}
 			if sb.State == store.SandboxStateRunning {
 				return s.replaySandbox(ctx, sb)
 			}
@@ -192,7 +217,9 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 		} else {
 			slot := dec.Slot
 			slot.NodeID, slot.NodeIP, slot.NodeGRPCAddr = dec.Node.NodeID, dec.Node.NodeIP, dec.Node.GRPCAddr
-			sb.PendingPlacement = &store.ActivationPlacement{Slot: slot, RestoreMode: dec.RestoreMode, RequireEgressPolicy: request.RequireEgressPolicy}
+			// Record the intent to hydrate with the assignment. If we crash before
+			// the RPC, deletion fences an unstarted slot using this same identity.
+			sb.PendingPlacement = &store.ActivationPlacement{Slot: slot, RestoreMode: dec.RestoreMode, RequireEgressPolicy: request.RequireEgressPolicy, HydrationStarted: true}
 			sb.CurrentNodeID, sb.CurrentSlotID = slot.NodeID, slot.SlotID
 			// Persist the reservation's writer before activation can admit traffic.
 			// A repaired route on a later writer can have lost active requests.
@@ -219,24 +246,54 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 			return nil, err
 		}
 	}
-	node, err := s.nodeClient(ctx, p.Slot.NodeID, p.Slot.NodeGRPCAddr)
-	if err != nil {
-		return nil, err
-	}
 	req := &protocol.ActivateSlotRequest{VolumeStoreID: volumeStoreID, EgressPolicy: sb.EgressPolicy, Slot: p.Slot, SandboxID: sb.SandboxID, ExecutionID: sb.ExecutionID, LifecycleID: sb.LifecycleID,
 		TemplateID: sb.TemplateID, SnapshotID: sb.ActiveSnapshotID, RestoreMode: p.RestoreMode,
 		BaseImage: sb.BaseImage, BootstrapToken: sb.BootstrapToken, AccessToken: sb.AccessToken, EnvVars: sb.EnvVars, Volumes: mounts, CPUMillis: sb.CPUMillis, MemoryBytes: sb.MemoryBytes, DeferRoutePublication: true}
 	if snapshot != nil {
 		req.ManifestDigest = snapshot.ManifestDigest
 	}
-	result, err := hydrateAssignedSlot(ctx, node, req, sb.TenantID, p.RequireEgressPolicy)
-	if err != nil {
-		if status.Code(err) == codes.FailedPrecondition {
-			return nil, s.recordActivationFailure(ctx, sb, err, status.Convert(err).Message())
+	// Release the session before the RPC. Retries use the same durable
+	// assignment and the worker serializes activation and release on the slot.
+	lock.close()
+	bindActivationOwner(req, sb.TenantID, p.RequireEgressPolicy)
+	var result *protocol.ActivateSlotResponse
+	var hydrateErr error
+	if claimed != nil {
+		result, hydrateErr = claimed.pull.Activate(req)
+		claimed.cancel()
+	} else {
+		node, err := s.nodeClient(ctx, p.Slot.NodeID, p.Slot.NodeGRPCAddr)
+		if err != nil {
+			return nil, err
 		}
-		// A lost reply can follow a successful start. Keep the assignment so
-		// the next reconciliation contacts the same slot with the same request.
+		result, hydrateErr = node.ActivateSlot(ctx, req)
+	}
+	if hydrateErr != nil && status.Code(hydrateErr) != codes.FailedPrecondition {
+		return nil, hydrateErr // An ambiguous start can replay on the same slot.
+	}
+	if err := s.relockActivation(ctx, sb.SandboxID, lock); err != nil {
 		return nil, err
+	}
+	current, err := s.cfg.Meta.GetSandbox(ctx, sb.SandboxID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, store.ErrStaleExecutionFence
+	}
+	if err != nil {
+		return nil, err
+	}
+	if current.ExecutionID != sb.ExecutionID || current.LifecycleID != sb.LifecycleID ||
+		current.CurrentNodeID != sb.CurrentNodeID || current.CurrentSlotID != sb.CurrentSlotID {
+		return nil, store.ErrStaleExecutionFence
+	}
+	if current.State == store.SandboxStateRunning {
+		return s.replaySandbox(ctx, current)
+	}
+	if current.State != sb.State || current.PendingPlacement == nil || *current.PendingPlacement != *p {
+		return nil, store.ErrStaleExecutionFence
+	}
+	sb = current
+	if hydrateErr != nil {
+		return nil, s.recordActivationFailure(ctx, sb, hydrateErr, status.Convert(hydrateErr).Message())
 	}
 	if result.ExecutionID != sb.ExecutionID || result.SandboxID != sb.SandboxID || result.PodIP == "" {
 		return nil, fmt.Errorf("unexpected activation result for slot %s", p.Slot.SlotID)

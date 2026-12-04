@@ -38,6 +38,13 @@ spec:
           resources: {{- toYaml .Values.worker.resources | nindent 12 }}
           args:
             - {{ printf "--volume-store-id=%s" .Values.worker.volumeStoreID | quote }}
+            {{- with .Values.worker.preparedGuests }}
+            {{- if gt (int .count) 0 }}
+            - {{ printf "--prepared-guests-per-node=%d" (int .count) | quote }}
+            - {{ printf "--prepared-snapshot=%s" (required "prepared guests require worker.preparedGuests.snapshotID" .snapshotID) | quote }}
+            - {{ printf "--prepared-manifest-digest=%s" (required "prepared guests require worker.preparedGuests.manifestDigest" .manifestDigest) | quote }}
+            {{- end }}
+            {{- end }}
             - --arenafs-socket=/run/kontinue/arenafs/pages.sock
             - --egress-policy-file=/etc/kontinue/egress/policy.json
             - {{ printf "--volume-root-dir=%s" .Values.worker.sharedVolumeRoot | quote }}

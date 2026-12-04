@@ -55,6 +55,7 @@ type ownership struct {
 type ownershipJournal string
 
 type journalSyncTimes struct {
+	published bool // The final name exists even if its directory sync failed.
 	file      time.Duration
 	directory time.Duration
 }
@@ -126,6 +127,7 @@ func (j ownershipJournal) persistMeasured(path string, value any, create bool) (
 	if err != nil {
 		return times, err
 	}
+	times.published = true
 	times.directory, err = measureDirectorySync(string(j))
 	return times, err
 }

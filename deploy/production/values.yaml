@@ -43,6 +43,10 @@ worker:
   pageServerResources:
     requests: {cpu: 100m, memory: 128Mi}
   volumeStoreID: ""
+  preparedGuests:
+    count: 0
+    snapshotID: ""
+    manifestDigest: ""
   sharedVolumeRoot: /var/lib/kontinue-volumes
   egressPolicy:
     allow: []

@@ -20,13 +20,18 @@ import (
 	"github.com/kontinue-sh/kontinue/internal/egress"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
+	"golang.org/x/sync/semaphore"
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
+const DefaultNativeRestoreConcurrency = 4
+
 type GVisorDriverConfig struct {
+	NativeRestoreConcurrency int
+
 	Images          imagesapi.ImagesClient
 	VolumeStore     *VolumeStore
 	EgressPolicy    *config.ProjectedFile[egress.Profiles]
@@ -44,6 +49,7 @@ type GVisorDriverConfig struct {
 type GVisorSandboxDriver struct {
 	cfg         GVisorDriverConfig
 	rootfsLoads singleflight.Group
+	restores    *semaphore.Weighted
 }
 
 func NewGVisorSandboxDriver(cfg GVisorDriverConfig) *GVisorSandboxDriver {
@@ -71,7 +77,10 @@ func NewGVisorSandboxDriver(cfg GVisorDriverConfig) *GVisorSandboxDriver {
 	_ = os.MkdirAll(cfg.RunscStateRoot, 0o700)
 	_ = os.MkdirAll(cfg.BundlesDir, 0o700)
 	_ = os.MkdirAll(cfg.BaseRootfsCache, 0o700)
-	return &GVisorSandboxDriver{cfg: cfg}
+	if cfg.NativeRestoreConcurrency <= 0 {
+		cfg.NativeRestoreConcurrency = DefaultNativeRestoreConcurrency
+	}
+	return &GVisorSandboxDriver{cfg: cfg, restores: semaphore.NewWeighted(int64(cfg.NativeRestoreConcurrency))}
 }
 
 // RunscVersion queries the wrapper in the same mount namespace used for checkpoint and restore.
@@ -147,6 +156,19 @@ func (d *GVisorSandboxDriver) hostCommand(ctx context.Context, bin string, args 
 	return exec.CommandContext(ctx, "nsenter", nsArgs...)
 }
 
+// Limit the native restore command independently of view preparation and
+// guest initialization. Both can progress while other restores are running.
+func (d *GVisorSandboxDriver) runNativeRestore(ctx context.Context, logPath, bin string, args ...string) error {
+	ctx, span := telemetry.StartSpan(ctx, "kontinued", "hydrator.wait_native_restore")
+	err := d.restores.Acquire(ctx, 1)
+	telemetry.EndSpan(span, err)
+	if err != nil {
+		return err
+	}
+	defer d.restores.Release(1)
+	return d.runHostCmdWithFileLog(ctx, logPath, bin, args...)
+}
+
 func (d *GVisorSandboxDriver) SwapAndStartSandboxContainer(ctx context.Context, opts SwapContainerOptions) (string, string, error) {
 	if opts.RestoreMode == protocol.RestoreModeFilesystemOnly && opts.RootfsLayerPath == "" {
 		return "", "", fmt.Errorf("filesystem restore requires a verified rootfs layer")
@@ -187,8 +209,7 @@ func (d *GVisorSandboxDriver) SwapAndStartSandboxContainer(ctx context.Context, 
 		rootfsDir = isolatedRootfs
 	}
 
-	// The wrapper strips control-plane annotations before runsc compares OCI
-	// specs during restore. Keep ownership outside the checkpointed spec.
+	// Keep ownership outside the OCI spec shared by checkpoint and restore.
 	instance := bundleIdentity{ContainerID: cid, SlotID: opts.Slot.SlotID, PodUID: opts.Slot.PodUID,
 		SandboxID: opts.SandboxID, ExecutionID: opts.ExecutionID, LifecycleID: opts.LifecycleID, ViewPath: opts.RestoreViewDir}
 	rawOwner, err := json.Marshal(instance)
@@ -199,13 +220,6 @@ func (d *GVisorSandboxDriver) SwapAndStartSandboxContainer(ctx context.Context, 
 		return "", "", err
 	}
 
-	annotations := telemetry.InjectAnnotations(ctx, map[string]string{
-		protocol.AnnotationSandboxID: opts.SandboxID,
-	})
-	if opts.RestoreViewDir != "" && opts.RestoreMode == protocol.RestoreModeMemory {
-		annotations[protocol.GVisorAnnotationRestoreHostPath] = opts.RestoreViewDir
-		annotations[protocol.GVisorAnnotationRestoreDirect] = "false"
-	}
 	mounts := []map[string]any{
 		{"destination": "/proc", "type": "proc", "source": "proc"},
 		{"destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": []string{"nosuid", "strictatime", "mode=755"}},
@@ -309,7 +323,10 @@ func (d *GVisorSandboxDriver) SwapAndStartSandboxContainer(ctx context.Context, 
 		"linux": map[string]any{
 			"namespaces": namespaces,
 		},
-		"annotations": annotations,
+	}
+	restoreFromView := opts.RestoreMode == protocol.RestoreModeMemory && opts.RestoreViewDir != ""
+	if !restoreFromView {
+		spec["annotations"] = telemetry.InjectAnnotations(ctx, map[string]string{protocol.AnnotationSandboxID: opts.SandboxID})
 	}
 
 	rawSpec, err := json.MarshalIndent(spec, "", "  ")
@@ -330,15 +347,21 @@ func (d *GVisorSandboxDriver) SwapAndStartSandboxContainer(ctx context.Context, 
 		args = append(args, "--", runscBin)
 		runscBin, runscArgs = "unshare", append(args, runscArgs...)
 	}
-	if err := d.runHostCmdWithFileLog(ctx, filepath.Join(bundleDir, "create.log"), runscBin,
+	args := []string{"start", cid}
+	if restoreFromView {
+		// runsc restore creates the instance from this bundle if it does not
+		// exist. Keep the pinned network and volume namespace for the whole call.
+		args = []string{"restore", "--bundle", bundleDir, "--image-path=" + opts.RestoreViewDir, "--detach", cid}
+	} else if err := d.runHostCmdWithFileLog(ctx, filepath.Join(bundleDir, "create.log"), runscBin,
 		append(runscArgs, "create", "--bundle", bundleDir, cid)...,
 	); err != nil {
 		return "", "", fmt.Errorf("kontinue-runsc create %s failed: %w", cid, err)
 	}
-
-	if err := d.runHostCmdWithFileLog(ctx, filepath.Join(bundleDir, "start.log"), runscBin,
-		append(runscArgs, "start", cid)...,
-	); err != nil {
+	start := d.runHostCmdWithFileLog
+	if restoreFromView {
+		start = d.runNativeRestore
+	}
+	if err := start(ctx, filepath.Join(bundleDir, "start.log"), runscBin, append(runscArgs, args...)...); err != nil {
 		_ = d.StopSandboxContainer(context.Background(), opts.Slot, cid)
 		return "", "", fmt.Errorf("kontinue-runsc start/restore %s failed: %w", cid, err)
 	}
@@ -347,7 +370,7 @@ func (d *GVisorSandboxDriver) SwapAndStartSandboxContainer(ctx context.Context, 
 		return "", "", err
 	}
 
-	return cid, fmt.Sprintf("%s:%d", opts.Slot.PodIP, protocol.DefaultKtdPort), nil
+	return cid, carrierGuestEndpoint(opts.Slot.PodIP), nil
 }
 
 func (d *GVisorSandboxDriver) copyRootfs(ctx context.Context, source, target string) error {

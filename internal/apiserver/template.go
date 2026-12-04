@@ -185,7 +185,8 @@ func (s *Server) advanceTemplateBuild(ctx context.Context, t *store.TemplateReco
 				return nil, err
 			}
 			req := &protocol.ActivateSlotRequest{Slot: b.Slot, SandboxID: "builder-" + t.TemplateID, ExecutionID: 1, LifecycleID: b.LifecycleID, TemplateID: t.TemplateID, BaseImage: t.BaseImage, RestoreMode: protocol.RestoreModeCold, BootstrapToken: b.BootstrapToken, AccessToken: b.AccessToken, DeferRoutePublication: true}
-			res, err := hydrateAssignedSlot(ctx, nc, req, t.TenantID, b.RequireEgressPolicy)
+			bindActivationOwner(req, t.TenantID, b.RequireEgressPolicy)
+			res, err := nc.ActivateSlot(ctx, req)
 			if status.Code(err) == codes.FailedPrecondition {
 				b.Failed = true
 				t.StatusMessage = "template builder activation failed"

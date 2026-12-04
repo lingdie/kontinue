@@ -38,6 +38,11 @@ import (
 const defaultContainerdSocket = "/run/containerd/containerd.sock"
 
 func main() {
+	preparedGuests := flag.Int("prepared-guests-per-node", 0, "Number of idle Carriers to prepare from the configured golden snapshot")
+	preparedSnapshot := flag.String("prepared-snapshot", "", "Published golden memory snapshot for prepared Carriers")
+	preparedDigest := flag.String("prepared-manifest-digest", "", "Publication digest of the prepared golden snapshot")
+	activationConcurrency := flag.Int("activation-concurrency", hydrator.DefaultActivationConcurrency, "Maximum simultaneous sandbox activations on this worker")
+	nativeRestoreConcurrency := flag.Int("native-restore-concurrency", hydrator.DefaultNativeRestoreConcurrency, "Maximum simultaneous native memory restores on this worker")
 	var (
 		rpcInsecure   = flag.Bool("node-rpc-insecure", false, "Use plaintext node RPC for local development")
 		nodeID        = flag.String("node-id", os.Getenv("NODE_NAME"), "Kubernetes Node name")
@@ -65,6 +70,15 @@ func main() {
 		localCASRoot  = flag.String("local-cas-fallback", "/var/lib/kontinue-arena/remote-cas", "Fallback shared CAS directory")
 	)
 	flag.Parse()
+	if *preparedGuests < 0 || (*preparedGuests > 0 && (!protocol.ValidSnapshotID(*preparedSnapshot) || !protocol.ValidChunkHash(*preparedDigest) || *egressFile == "")) {
+		log.Fatal("prepared guests require a published snapshot ID, its digest and an egress policy file")
+	}
+	if *activationConcurrency < 1 {
+		log.Fatal("activation-concurrency must be positive")
+	}
+	if *nativeRestoreConcurrency < 1 {
+		log.Fatal("native-restore-concurrency must be positive")
+	}
 	if *nodeID == "" {
 		h, _ := os.Hostname()
 		*nodeID = h
@@ -155,6 +169,11 @@ func main() {
 		log.Fatalf("arena manager: %v", err)
 	}
 	defer arenaMgr.Shutdown()
+	go func() {
+		if err := arenaMgr.RestorePinnedIndex(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("recover L1 template index: %v", err)
+		}
+	}()
 	go maintainCheckpointStorage(ctx, arenaMgr, scratch)
 
 	criConn, err := grpc.NewClient("unix://"+*criSock, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -193,6 +212,8 @@ func main() {
 		images = imagesapi.NewImagesClient(criConn)
 	}
 	driver := hydrator.NewGVisorSandboxDriver(hydrator.GVisorDriverConfig{
+		NativeRestoreConcurrency: *nativeRestoreConcurrency,
+
 		Images:          images,
 		VolumeStore:     volumeStore,
 		RunscWrapperBin: *runscWrapper,
@@ -211,6 +232,8 @@ func main() {
 		log.Fatalf("probe worker hardware: %v", err)
 	}
 	svc := hydrator.NewService(hydrator.ServiceConfig{
+		ActivationConcurrency: *activationConcurrency,
+		PreparedGuests:        *preparedGuests, PreparedSnapshotID: *preparedSnapshot, PreparedManifestDigest: *preparedDigest,
 		Carriers:      criRT,
 		NodeID:        *nodeID,
 		NodeIP:        *nodeIP,
@@ -236,6 +259,7 @@ func main() {
 	}
 	defer func() { <-recovered }()
 	watcher.Start(ctx)
+	svc.StartPreparedGuests(ctx)
 
 	rpcOptions := append(nodeRPC.ServerOptions(),
 		grpc.UnaryInterceptor(telemetry.UnaryServerInterceptor("kontinued")),
@@ -296,6 +320,8 @@ func main() {
 				availableVolumeStore = *volumeStoreID
 			}
 			_ = catalog.UpsertNodeHeartbeat(ctx, protocol.NodeHeartbeat{
+				ActivationConcurrency: *activationConcurrency,
+
 				RemoteMemoryRestore: pagerErr == nil,
 				VolumeStoreID:       availableVolumeStore,
 				CarrierEgress:       carrierEgress,

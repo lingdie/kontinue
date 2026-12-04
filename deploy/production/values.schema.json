@@ -214,6 +214,16 @@
         "sharedVolumeRoot": {
           "$ref": "#/definitions/path"
         },
+        "preparedGuests": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["count", "snapshotID", "manifestDigest"],
+          "properties": {
+            "count": {"type": "integer", "minimum": 0},
+            "snapshotID": {"type": "string", "maxLength": 255},
+            "manifestDigest": {"type": "string", "pattern": "^(|[a-f0-9]{64})$"}
+          }
+        },
         "egressPolicy": {
           "type": "object"
         },

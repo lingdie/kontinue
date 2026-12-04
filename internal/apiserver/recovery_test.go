@@ -70,6 +70,92 @@ type activationReplayNode struct {
 	releases atomic.Int32
 }
 
+type delayedActivationNode struct {
+	activationReplayNode
+	started chan struct{}
+	resume  chan struct{}
+	result  error
+}
+
+func (n *delayedActivationNode) ActivateSlot(ctx context.Context, req *protocol.ActivateSlotRequest) (*protocol.ActivateSlotResponse, error) {
+	close(n.started)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-n.resume:
+	}
+	if n.result != nil {
+		return nil, n.result
+	}
+	return n.activationReplayNode.ActivateSlot(ctx, req)
+}
+
+// A delayed worker reply must not publish or fail a sandbox that replaced the
+// one being activated. Deletion must be able to take the lock during the RPC.
+func TestActivationDropsLockAndFencesDelayedReply(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{{"success", nil}, {"failure", status.Error(codes.FailedPrecondition, "old execution failed")}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			meta := store.NewMemoryMetadataStore()
+			catalog := store.NewMemoryRuntimeCatalog()
+			server := NewServer(ServerConfig{Meta: meta, Catalog: catalog})
+			defer server.Close()
+			node := &delayedActivationNode{started: make(chan struct{}), resume: make(chan struct{}), result: tc.err}
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker := grpc.NewServer()
+			protocol.RegisterNodeControlServer(worker, node)
+			go func() { _ = worker.Serve(lis) }()
+			defer worker.Stop()
+			slot := protocol.CarrierSlot{SlotID: "slot", NodeID: "node", NodeGRPCAddr: lis.Addr().String(), PodIP: "10.0.0.2", PodUID: "pod"}
+			box := &store.SandboxRecord{SandboxID: "box", State: store.SandboxStateCreating, ExecutionID: 1, LifecycleID: "old",
+				CurrentNodeID: slot.NodeID, CurrentSlotID: slot.SlotID, PendingPlacement: &store.ActivationPlacement{
+					Slot: slot, RestoreMode: protocol.RestoreModeCold, HydrationStarted: true,
+				}}
+			if err := meta.CreateSandbox(ctx, box); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := server.resumePending(ctx, box)
+				done <- err
+			}()
+			select {
+			case <-node.started:
+			case err := <-done:
+				t.Fatalf("activation returned before worker call: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if err := server.DeleteSandbox(ctx, box.SandboxID); err != nil {
+				t.Fatalf("delete during worker RPC: %v", err)
+			}
+			replacement := *box
+			replacement.LifecycleID = "new"
+			if err := meta.CreateSandbox(ctx, &replacement); err != nil {
+				t.Fatal(err)
+			}
+			close(node.resume)
+			if err := <-done; !errors.Is(err, store.ErrStaleExecutionFence) {
+				t.Fatalf("delayed reply returned %v", err)
+			}
+			got, err := meta.GetSandbox(ctx, box.SandboxID)
+			if err != nil || got.State != store.SandboxStateCreating || got.LifecycleID != replacement.LifecycleID {
+				t.Fatalf("delayed reply modified replacement: %+v, %v", got, err)
+			}
+			if _, err := catalog.GetRoute(ctx, box.SandboxID); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("unexpected route after delayed reply: %v", err)
+			}
+		})
+	}
+}
+
 func (n *activationReplayNode) ActivateSlot(_ context.Context, req *protocol.ActivateSlotRequest) (*protocol.ActivateSlotResponse, error) {
 	return &protocol.ActivateSlotResponse{SandboxID: req.SandboxID, ExecutionID: req.ExecutionID, PodIP: req.Slot.PodIP, ContainerID: "kt-active"}, nil
 }

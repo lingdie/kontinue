@@ -62,6 +62,8 @@ type RouteRecord struct {
 
 // NodeHeartbeat is published periodically by kontinued into Redis for Best-of-K placement.
 type NodeHeartbeat struct {
+	ActivationConcurrency int `json:"activationConcurrency,omitempty"`
+
 	RemoteMemoryRestore bool                     `json:"remoteMemoryRestore"`
 	VolumeStoreID       string                   `json:"volumeStoreId,omitempty"`
 	CarrierEgress       bool                     `json:"carrierEgress,omitempty"`
@@ -265,6 +267,7 @@ var NodeControlServiceDesc = grpc.ServiceDesc{
 		{MethodName: "GetLatestSnapshotResult", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/GetLatestSnapshotResult", NodeControlServer.GetLatestSnapshotResult)},
 		{MethodName: "ResyncIdleCarriers", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/ResyncIdleCarriers", NodeControlServer.ResyncIdleCarriers)},
 	},
+	Streams:  []grpc.StreamDesc{pullActivationStream},
 	Metadata: "kontinue/node_control.json",
 }
 

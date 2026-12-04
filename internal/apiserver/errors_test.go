@@ -58,6 +58,10 @@ func TestLifecycleRoutingErrorsKeepHTTPStatusAndChallenge(t *testing.T) {
 	}
 }
 
+func (m lifecycleErrorStore) CreateSandbox(context.Context, *store.SandboxRecord) error {
+	return m.err
+}
+
 func (m lifecycleErrorStore) GetSandbox(context.Context, string) (*store.SandboxRecord, error) {
 	return nil, m.err
 }
