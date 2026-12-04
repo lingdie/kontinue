@@ -35,25 +35,25 @@ type CompatibilityFingerprint struct {
 	CPUFeatures      []string `json:"cpuFeatures,omitempty"`
 	RunscVersion     string   `json:"runscVersion"`
 	KernelRelease    string   `json:"kernelRelease,omitempty"`
-	Arm64NoPauth     bool     `json:"arm64NoPauth,omitempty"`
+	Arm64NoPauth     *bool    `json:"arm64NoPauth,omitempty"`
 	GPUDriverVersion string   `json:"gpuDriverVersion,omitempty"`
 }
 
-// CompatibleWith verifies whether a target worker node can safely memory-restore a snapshot with fp.
+// SameArchitecture is the minimum requirement for applying a snapshot's filesystem layer.
+func (fp CompatibilityFingerprint) SameArchitecture(node CompatibilityFingerprint) bool {
+	return fp.Architecture != "" && fp.Architecture == node.Architecture
+}
+
+// CompatibleWith requires positive evidence from both the checkpoint and the target worker.
 func (fp CompatibilityFingerprint) CompatibleWith(node CompatibilityFingerprint) bool {
-	if fp.Architecture != "" && node.Architecture != "" && fp.Architecture != node.Architecture {
+	if !fp.SameArchitecture(node) || fp.CPUProfileHash == "" || fp.CPUProfileHash != node.CPUProfileHash {
 		return false
 	}
-	if fp.CPUProfileHash != "" && node.CPUProfileHash != "" && fp.CPUProfileHash != node.CPUProfileHash {
+	if fp.RunscVersion == "" || fp.RunscVersion == "runsc-unknown" || fp.RunscVersion != node.RunscVersion {
 		return false
 	}
-	if fp.RunscVersion != "" && node.RunscVersion != "" && fp.RunscVersion != node.RunscVersion {
-		return false
-	}
-	if node.Architecture == "arm64" && !node.Arm64NoPauth && fp.Arm64NoPauth {
-		return false
-	}
-	return true
+	return fp.Architecture != "arm64" ||
+		(fp.Arm64NoPauth != nil && node.Arm64NoPauth != nil && *fp.Arm64NoPauth == *node.Arm64NoPauth)
 }
 
 // ChunkRef maps a 2 MiB slice of pages.img to a content-addressed Blake3 chunk in CAS or a parent snapshot layer.

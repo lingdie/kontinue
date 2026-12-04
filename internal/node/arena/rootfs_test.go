@@ -43,7 +43,7 @@ func TestStageFilesystemLayerChecksTheCompleteArtifact(t *testing.T) {
 				t.Fatal(err)
 			}
 			dir := filepath.Join(t.TempDir(), "rootfs")
-			path, err := m.StageFilesystemLayer(ctx, tc.name, dir)
+			path, err := m.StageFilesystemLayer(ctx, mf, dir)
 			if tc.valid {
 				if err != nil {
 					t.Fatal(err)

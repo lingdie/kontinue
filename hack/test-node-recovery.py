@@ -16,7 +16,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cluster", required=True, help="dedicated recovery test Kind cluster")
 parser.add_argument("--kubeconfig", required=True)
 parser.add_argument("--base-image", required=True, help="preloaded image with Python and ktd")
-parser.add_argument("--case", choices=["all", "live", "views", "missing", "arenafs", "large", "core", "cordon", "paging", "pager-loss", "pager-offline", "pager-placement", "pager-cancel"], default="all")
+parser.add_argument("--case", choices=["all", "live", "views", "missing", "arenafs", "large", "core", "cordon", "paging", "pager-loss", "pager-offline", "pager-placement", "pager-cancel", "fingerprint"], default="all")
 args = parser.parse_args()
 
 
@@ -603,6 +603,64 @@ def pager_placement():
         eventually(lambda: http("/v1/sandboxes/" + sb_id, "DELETE", expect=[204, 404]))
 
 
+def fingerprint():
+    workers = nodes - {control}
+    for node in workers:
+        assert kubectl("get", "node", node, "-o", "jsonpath={.spec.unschedulable}") != "true"
+    sb = create()
+    sb_id = sb["sandboxId"]
+    assert re.fullmatch(r"restart-[a-f0-9]+", sb_id)
+    origin = sb["currentNodeId"]
+    destination, = workers - {origin}
+    try:
+        marker = start_marker(sb, 32)
+        snap = api(sb, "/suspend", "POST")
+        snap_id, fp = snap["snapshotId"], snap["fingerprint"]
+        assert re.fullmatch(r"[a-zA-Z0-9_-]+", snap_id)
+        profile = fp["cpuProfileHash"]
+        assert re.fullmatch(r"[a-f0-9]{64}", profile)
+        path = f"/var/lib/kontinue-arena/cas/snapshots/{snap_id}/kontinue-manifest.json"
+        assert json.loads(node_exec(origin, "jq", "-c", ".fingerprint", path)) == fp
+        where = f"WHERE snapshot_id='{snap_id}'"
+        assert json.loads(sql(f"SELECT fingerprint_json FROM kt_snapshots {where}")) == fp
+        for node in workers:
+            hb = json.loads(redis("GET", "kt:node:status:" + node))["fingerprint"]
+            version = node_exec(node, "/usr/local/bin/kontinue-runsc", "--version").splitlines()[0]
+            assert hb == fp and version.startswith("runsc version ") and version == fp["runscVersion"]
+            arch = kubectl("get", "node", node, "-o", "jsonpath={.status.nodeInfo.architecture}")
+            assert arch == fp["architecture"]
+            if arch == "arm64":
+                assert isinstance(fp.get("arm64NoPauth"), bool)
+
+        kubectl("cordon", origin)
+        try:
+            sql(f"UPDATE kt_snapshots SET fingerprint_json=fingerprint_json-'cpuProfileHash' {where}")
+            try:
+                http(f"/v1/sandboxes/{sb_id}/resume", "POST", expect=[503])
+                waiting = api(sb)
+                assert waiting["state"] == "RESUMING" and not waiting.get("currentNodeId")
+                life, assigned = sql(f"SELECT payload_json->>'lifecycleId', payload_json ? 'pendingPlacement' "
+                                     f"FROM kt_sandboxes WHERE sandbox_id='{sb_id}'").split("|")
+                assert life and assigned == "f" and not redis("GET", "kt:placement:" + life)
+                assert not redis("GET", "kt:route:" + sb_id)
+            finally:
+                sql(f"UPDATE kt_snapshots SET fingerprint_json=jsonb_set(fingerprint_json, "
+                    f"'{{cpuProfileHash}}', to_jsonb('{profile}'::text)) {where}")
+            def resumed():
+                row = api(sb)
+                assert row["state"] == "RUNNING" and row["executionId"] == waiting["executionId"]
+                assert row["currentNodeId"] == destination and row["restoreMode"] == "memory"
+            eventually(resumed)
+            assert read_marker(sb) == marker
+            print(f"{fp['runscVersion']} matched the worker heartbeats and checkpoint; "
+                  "missing CPU identity held placement until the same execution restored 32 MiB on its peer",
+                  flush=True)
+        finally:
+            kubectl("uncordon", origin)
+    finally:
+        eventually(lambda: http(f"/v1/sandboxes/{sb_id}", "DELETE", expect=[204, 404]))
+
+
 def pager_cancel():
     sb = create()
     sb_id = sb["sandboxId"]
@@ -745,7 +803,7 @@ trace_token = base64.b64decode(kubectl("-n", "kontinue-system", "get", "secret",
 cases = {"live": live, "views": views, "missing": missing, "arenafs": lambda: cross_node(8, True),
          "large": lambda: cross_node(1024, False), "core": lambda: cross_node(8, False, damage_core=True),
          "cordon": cordon, "paging": paging, "pager-loss": lambda: paging(True), "pager-offline": pager_offline,
-         "pager-placement": pager_placement, "pager-cancel": pager_cancel}
+         "pager-placement": pager_placement, "pager-cancel": pager_cancel, "fingerprint": fingerprint}
 for name, test_case in cases.items():
     if args.case in ("all", name):
         print(f"Testing {name}", flush=True)

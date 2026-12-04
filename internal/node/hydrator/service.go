@@ -282,6 +282,11 @@ func (s *Service) ExecuteCheckpoint(ctx context.Context, req *protocol.ExecuteCh
 	if active.StagedCheckpoint != nil {
 		return nil, fmt.Errorf("another checkpoint is awaiting publication: %w", store.ErrTransitionLocked)
 	}
+	// A replacement controller can adopt a running guest after its runtime
+	// changes. Capture may only label new bytes with the launch identity.
+	if !active.Fingerprint.CompatibleWith(s.cfg.Fingerprint) {
+		return nil, status.Error(codes.FailedPrecondition, "worker fingerprint does not match the running execution")
+	}
 	if exists, err := s.cfg.Arena.CheckpointManifestExists(ctx, prep.TargetSnapshotID); err != nil {
 		return nil, err
 	} else if exists {
@@ -346,7 +351,7 @@ func (s *Service) ExecuteCheckpoint(ctx context.Context, req *protocol.ExecuteCh
 		KubeletTarPath:   req.KubeletLocation,
 		PinInL1Tmpfs:     prep.Kind == protocol.SnapshotKindGoldenTemplate,
 		TraceHotPages:    prep.TraceHotPages,
-		Fingerprint:      s.cfg.Fingerprint,
+		Fingerprint:      active.Fingerprint,
 		BeforePublish: func(manifest *protocol.SnapshotManifest, uri string) error {
 			next := active.ownership
 			next.StagedCheckpoint = &checkpointReceipt{RequestHash: checkpointRequestHash(prep), Result: protocol.ExecuteCheckpointResponse{
@@ -425,8 +430,8 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 			return nil, status.Error(codes.InvalidArgument, "cold start cannot restore a snapshot")
 		}
 	case protocol.RestoreModeMemory, protocol.RestoreModeFilesystemOnly:
-		if req.SnapshotID == "" {
-			return nil, status.Error(codes.InvalidArgument, "restore requires a snapshot ID")
+		if !protocol.ValidSnapshotID(req.SnapshotID) {
+			return nil, status.Error(codes.InvalidArgument, "restore requires a valid snapshot ID")
 		}
 	default:
 		return nil, status.Error(codes.InvalidArgument, "unknown restore mode")
@@ -444,7 +449,7 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 	requestHash := fmt.Sprintf("%x", sha256.Sum256(raw))
 	standalone, isStandalone := s.cfg.Driver.(*GVisorSandboxDriver)
 	protected := isStandalone && standalone.cfg.EgressPolicy != nil
-	if req.Slot.NetworkReadyOnly || protected {
+	if req.Slot.NetworkReadyOnly || protected || req.SnapshotID != "" {
 		// A replay can already have a terminal result, including loss of this Carrier.
 		s.mu.Lock()
 		previous := s.activeSlots[req.Slot.SlotID]
@@ -452,6 +457,8 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 		if previous != nil {
 			return s.replayHydration(ctx, previous, requestHash)
 		}
+	}
+	if req.Slot.NetworkReadyOnly || protected {
 		if !isStandalone || s.cfg.Carriers == nil {
 			return nil, status.Error(codes.FailedPrecondition, "network-only Carrier requires the standalone driver and CRI")
 		}
@@ -459,7 +466,26 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 			return nil, fmt.Errorf("confirm Carrier network: %w", err)
 		}
 	}
-	st := &activeSlotState{ownership: ownership{RequestHash: requestHash,
+	// An assignment can outlive the heartbeat or a runtime upgrade. Check the
+	// manifest that will supply the artifacts before journaling a new owner.
+	var mf *protocol.SnapshotManifest
+	if req.SnapshotID != "" {
+		mf, err = s.cfg.Arena.ResolveManifest(ctx, req.SnapshotID)
+		if err != nil {
+			return nil, status.Errorf(codes.Unavailable, "resolve restore manifest: %v", err)
+		}
+		switch restoreMode {
+		case protocol.RestoreModeMemory:
+			if !mf.IncludeMemory || !mf.Fingerprint.CompatibleWith(s.cfg.Fingerprint) {
+				return nil, status.Error(codes.FailedPrecondition, "snapshot does not contain a compatible memory checkpoint for this worker")
+			}
+		case protocol.RestoreModeFilesystemOnly:
+			if !mf.Fingerprint.SameArchitecture(s.cfg.Fingerprint) || !mf.HasFilesystemLayer() {
+				return nil, status.Error(codes.FailedPrecondition, "snapshot does not contain a same-architecture filesystem layer for this worker")
+			}
+		}
+	}
+	st := &activeSlotState{ownership: ownership{RequestHash: requestHash, Fingerprint: s.cfg.Fingerprint,
 		Version: 1, Phase: preparing, Slot: req.Slot, SandboxID: req.SandboxID,
 		ExecutionID: req.ExecutionID, LifecycleID: req.LifecycleID, ContainerID: "kt-" + rand.Text(),
 	}}
@@ -521,10 +547,7 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 		defer pinned.Close()
 	}
 	if req.SnapshotID != "" && restoreMode == protocol.RestoreModeMemory {
-		viewID := st.ViewID
-		var mf *protocol.SnapshotManifest
-		var err error
-		viewDir, arenaTier, mf, copiedBytes, err = s.cfg.Arena.PrepareRestoreView(ctx, req.SnapshotID, viewID)
+		viewDir, arenaTier, copiedBytes, err = s.cfg.Arena.PrepareRestoreView(ctx, mf, st.ViewID)
 		if err == nil {
 			st.ViewPath = viewDir
 			st.View, err = s.cfg.Arena.DescribeView(viewDir)
@@ -552,7 +575,7 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 		if err := s.journal.write(st.ownership, false); err != nil {
 			return nil, err
 		}
-		rootfsLayerPath, err = s.cfg.Arena.StageFilesystemLayer(ctx, req.SnapshotID, st.FilesystemRootfsDir)
+		rootfsLayerPath, err = s.cfg.Arena.StageFilesystemLayer(ctx, mf, st.FilesystemRootfsDir)
 		if err != nil {
 			retErr = fmt.Errorf("prepare filesystem restore: %w", err)
 			return nil, retErr

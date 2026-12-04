@@ -75,6 +75,8 @@ Compare each DaemonSet's desired and ready counts with the number of prepared no
 
 The `kontinued` and `kontinue-arenafs` DaemonSets use `OnDelete`. A Helm upgrade stages both templates. The pager holds the FUSE connections for all cold-restored guests on its node. A controller restart preserves ongoing page reads. A pager restart during background loading can cost a guest its execution. [Node recovery behavior](../../docs/NODE_RECOVERY.md)
 
+Keep the current runtime installed until its guests have been suspended. Each controller measures the host wrapper version at startup. A memory restore needs matching architecture, CPU profile, runsc version and, on ARM64, an explicit matching pointer authentication state. The CPU profile includes the host page size. Plan capacity on workers with the source fingerprint for snapshots that must retain memory. A snapshot with an unknown version or incomplete fingerprint needs a fresh capture on a verified worker to qualify for memory restore. An opted-in filesystem restore requires a verified layer and matching architecture.
+
 Cordon one worker and allow pending creates, forks, restores and template builds to settle. Suspend its running sandboxes. Resume them on another compatible worker when continued service is needed and confirm guest commands and shared volume access there. Check the source for execution claims, pager registrations and live mounts before replacing its Pods. Resolve any remaining owners before continuing the upgrade.
 
 ```sh

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
@@ -37,7 +38,7 @@ func TestOwnershipClaimSurvivesServiceReplacement(t *testing.T) {
 		t.Fatalf("journal permissions: %v (%v)", info, err)
 	}
 	var got ownership
-	if err := json.NewDecoder(f).Decode(&got); err != nil || got != owner {
+	if err := json.NewDecoder(f).Decode(&got); err != nil || !reflect.DeepEqual(got, owner) {
 		t.Fatalf("got %+v, err %v", got, err)
 	}
 	if err := j.remove(owner.Slot.SlotID); err != nil {

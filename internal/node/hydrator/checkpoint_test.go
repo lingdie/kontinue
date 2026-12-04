@@ -167,10 +167,12 @@ func TestPublishedCheckpointRecoversBeforeReceiptCommit(t *testing.T) {
 			}
 			defer manager.Close()
 			driver := &checkpointRecordingDriver{}
-			cfg := ServiceConfig{ScratchDir: t.TempDir(), NodeID: "worker", Driver: driver, Arena: manager}
+			launch := protocol.CompatibilityFingerprint{Architecture: "amd64", CPUProfileHash: "cpu", RunscVersion: "runsc version original"}
+			cfg := ServiceConfig{ScratchDir: t.TempDir(), NodeID: "worker", Driver: driver, Arena: manager, Fingerprint: launch}
+			cfg.Fingerprint.RunscVersion = "runsc version replacement"
 			s := NewService(cfg)
 			prep := protocol.PrepareCheckpointRequest{TargetSnapshotID: "snap", SandboxID: "box", SlotID: "slot", ExecutionID: 2, LifecycleID: "life", Kind: protocol.SnapshotKindLiveFork, LeaveRunning: true}
-			claim := ownership{Version: 1, Phase: activeExecution, Slot: protocol.CarrierSlot{NodeID: cfg.NodeID, SlotID: prep.SlotID}, ContainerID: "kt-original", SandboxID: prep.SandboxID, ExecutionID: prep.ExecutionID, LifecycleID: prep.LifecycleID, KtdEndpoint: strings.TrimPrefix(guest.URL, "http://")}
+			claim := ownership{Version: 1, Fingerprint: launch, Phase: activeExecution, Slot: protocol.CarrierSlot{NodeID: cfg.NodeID, SlotID: prep.SlotID}, ContainerID: "kt-original", SandboxID: prep.SandboxID, ExecutionID: prep.ExecutionID, LifecycleID: prep.LifecycleID, KtdEndpoint: strings.TrimPrefix(guest.URL, "http://")}
 			if err := s.journal.write(claim, true); err != nil {
 				t.Fatal(err)
 			}
@@ -181,12 +183,28 @@ func TestPublishedCheckpointRecoversBeforeReceiptCommit(t *testing.T) {
 				t.Fatal(err)
 			}
 			execute := protocol.ExecuteCheckpointRequest{ContainerID: claim.ContainerID}
+			if _, err := s.ExecuteCheckpoint(ctx, &execute); status.Code(err) != codes.FailedPrecondition || driver.captures != 0 {
+				t.Fatalf("checkpoint on a replacement runtime: captures=%d err=%v", driver.captures, err)
+			}
+			// Restart the controller with the launch runtime. The same request
+			// must now capture once, even when its publication is interrupted.
+			cfg.Fingerprint = launch
+			s = NewService(cfg)
+			if err := recoverAndWait(ctx, s); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.PrepareCheckpoint(ctx, &prep); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := s.ExecuteCheckpoint(ctx, &execute); !errors.Is(err, errCheckpointInterrupted) {
 				t.Fatalf("interrupt after manifest publication: %v", err)
 			}
 			published, err := backend.GetManifest(ctx, prep.TargetSnapshotID)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if !published.Fingerprint.CompatibleWith(launch) {
+				t.Fatal("manifest did not retain the launch fingerprint")
 			}
 			claims, err := s.journal.load(cfg.NodeID)
 			if err != nil || len(claims) != 1 || claims[0].StagedCheckpoint == nil || claims[0].LastCheckpoint != nil {

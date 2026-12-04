@@ -513,7 +513,9 @@ func (s *PostgresMetadataStore) GetSnapshot(ctx context.Context, snapshotID stri
 		return nil, err
 	}
 	snap.Kind = toSnapshotKind(kindStr)
-	_ = json.Unmarshal(fpRaw, &snap.Fingerprint)
+	if err := json.Unmarshal(fpRaw, &snap.Fingerprint); err != nil {
+		return nil, fmt.Errorf("decode snapshot %s fingerprint: %w", snap.SnapshotID, err)
+	}
 	return &snap, nil
 }
 
@@ -551,7 +553,9 @@ func (s *PostgresMetadataStore) ListGCandidateSnapshots(ctx context.Context) ([]
 			return nil, err
 		}
 		snap.Kind = toSnapshotKind(kindStr)
-		_ = json.Unmarshal(fpRaw, &snap.Fingerprint)
+		if err := json.Unmarshal(fpRaw, &snap.Fingerprint); err != nil {
+			return nil, fmt.Errorf("decode snapshot %s fingerprint: %w", snap.SnapshotID, err)
+		}
 		out = append(out, snap)
 	}
 	return out, rows.Err()
@@ -602,7 +606,9 @@ func (s *PostgresMetadataStore) ListAllSnapshots(ctx context.Context) ([]Snapsho
 			return nil, err
 		}
 		snap.Kind = toSnapshotKind(kindStr)
-		_ = json.Unmarshal(fpRaw, &snap.Fingerprint)
+		if err := json.Unmarshal(fpRaw, &snap.Fingerprint); err != nil {
+			return nil, fmt.Errorf("decode snapshot %s fingerprint: %w", snap.SnapshotID, err)
+		}
 		out = append(out, snap)
 	}
 	return out, rows.Err()

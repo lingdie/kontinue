@@ -104,7 +104,7 @@ PGSERVICE=kontinue-destination pg_restore --single-transaction --exit-on-error \
 ktctl verify-snapshots --concurrency 4
 ```
 
-The command holds the shared snapshot publication lock, excluding physical garbage collection during verification. It checks manifests for all enumerated PostgreSQL snapshot rows, validates page layout and reads each referenced checkpoint artifact and distinct nonzero memory chunk. It verifies the declared length and BLAKE3 digest. The reported byte count covers those objects. A missing object, unreadable manifest or digest mismatch exits with an error identifying the failed snapshot. Compare the reported snapshot count with the captured inventory. Shared volumes, application secrets, database completeness and guest execution have separate acceptance checks.
+The command holds the shared snapshot publication lock, excluding physical garbage collection during verification. It checks manifests for all enumerated PostgreSQL snapshot rows. It compares the memory restore fingerprints in the catalog and manifest, or their architectures for a filesystem-only snapshot. It then validates page layout and reads each referenced checkpoint artifact and distinct nonzero memory chunk. It verifies the declared length and BLAKE3 digest. The reported byte count covers those objects. A missing object, unreadable manifest or digest mismatch exits with an error identifying the failed snapshot. Compare the reported snapshot count with the captured inventory. Shared volumes, application secrets, database completeness and guest execution have separate acceptance checks.
 
 ## Exercise a guest before and after backup
 

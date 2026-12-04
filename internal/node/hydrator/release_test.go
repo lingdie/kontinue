@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/kontinue-sh/kontinue/internal/store"
@@ -193,7 +194,7 @@ func TestReleaseRetryFinishesClaimAfterReceiptWasPersisted(t *testing.T) {
 		t.Fatalf("retry with reused slot: response=%v err=%v stops=%v", response, err, driver.stopped)
 	}
 	claims, err := restarted.journal.load(cfg.NodeID)
-	if err != nil || len(claims) != 1 || claims[0] != replacement || restarted.activeSlots[req.SlotID] != current || restarted.byContainer[replacement.ContainerID] != current {
+	if err != nil || len(claims) != 1 || !reflect.DeepEqual(claims[0], replacement) || restarted.activeSlots[req.SlotID] != current || restarted.byContainer[replacement.ContainerID] != current {
 		t.Fatalf("replacement claim lost: claims=%v err=%v", claims, err)
 	}
 }

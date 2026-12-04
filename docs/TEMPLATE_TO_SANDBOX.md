@@ -168,7 +168,7 @@ Fork and resume use the same `ActivateSlot` path. Only the snapshot id and execu
 ## 7. Invariants
 
 1. **Warm-pool activation reuses a Carrier.** Carrier replenishment runs in the background. On release, the API keeps the old assignment until it receives a UID-fenced deletion acknowledgement or confirms the old Pod is gone.
-2. **Hardware is a hard filter.** An incompatible CPU or `runsc` version is rejected unless the caller opts into the standalone gVisor filesystem-only rootfs path.
+2. **Hardware is a hard filter.** A memory restore needs the source architecture, CPU profile and runsc version. When the stored page image size is zero, placement reads the manifest to distinguish an empty memory checkpoint from a filesystem-only capture. A filesystem-only capture requires `allowFilesystemOnlyFallback`, a matching architecture and a declared rootfs layer, including on the worker that produced it. A memory-only request for that capture receives HTTP 409 with code `memory_checkpoint_unavailable`.
 3. **Secrets are injected after restore.** They are not in the template `pages.img`.
 4. **`ExecutionID` fences routes, deletes, and `ktd` init.** A stale restore cannot overwrite a newer one.
 5. **Shared reads, private writes.** Instances share L1 and L2 pages. Rootfs writes go to `overlay2=root:self`.

@@ -13,6 +13,10 @@ import (
 	"google.golang.org/grpc"
 )
 
+func pagingFingerprint() protocol.CompatibilityFingerprint {
+	return protocol.CompatibilityFingerprint{Architecture: "amd64", CPUProfileHash: "cpu", RunscVersion: "runsc version fixture"}
+}
+
 func TestMemoryPlacementDuringPagerOutage(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -29,9 +33,9 @@ func TestMemoryPlacementDuringPagerOutage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			cat := store.NewMemoryRuntimeCatalog()
-			nodes := []protocol.NodeHeartbeat{{NodeID: "origin", L2Snapshots: []string{"snap"}}}
+			nodes := []protocol.NodeHeartbeat{{NodeID: "origin", Fingerprint: pagingFingerprint(), L2Snapshots: []string{"snap"}}}
 			if tc.healthy {
-				nodes = append(nodes, protocol.NodeHeartbeat{NodeID: "target", RemoteMemoryRestore: true})
+				nodes = append(nodes, protocol.NodeHeartbeat{NodeID: "target", Fingerprint: pagingFingerprint(), RemoteMemoryRestore: true})
 			}
 			for _, node := range nodes {
 				if err := cat.UpsertNodeHeartbeat(ctx, node, time.Minute); err != nil {
@@ -42,7 +46,7 @@ func TestMemoryPlacementDuringPagerOutage(t *testing.T) {
 				}
 			}
 			probes := 0
-			req := PlacementRequest{SnapshotID: "snap", OriginNodeID: "origin", LifecycleID: "restore",
+			req := PlacementRequest{RequiredFingerprint: pagingFingerprint(), SnapshotID: "snap", OriginNodeID: "origin", LifecycleID: "restore",
 				checkLocalRestore: func(_ context.Context, n protocol.NodeHeartbeat, snapshot string) (bool, error) {
 					probes++
 					if n.NodeID != "origin" || snapshot != "snap" {
@@ -104,7 +108,7 @@ func TestDeleteDuringLocalRestoreProbe(t *testing.T) {
 		cat := store.NewMemoryRuntimeCatalog()
 		server := NewServer(ServerConfig{Meta: meta, Catalog: cat})
 		defer server.Close()
-		if err := cat.UpsertNodeHeartbeat(ctx, protocol.NodeHeartbeat{NodeID: "worker", GRPCAddr: lis.Addr().String()}, time.Minute); err != nil {
+		if err := cat.UpsertNodeHeartbeat(ctx, protocol.NodeHeartbeat{NodeID: "worker", Fingerprint: pagingFingerprint(), GRPCAddr: lis.Addr().String()}, time.Minute); err != nil {
 			t.Fatal(err)
 		}
 		slot := protocol.CarrierSlot{SlotID: "slot", NodeID: "worker"}
@@ -112,7 +116,7 @@ func TestDeleteDuringLocalRestoreProbe(t *testing.T) {
 			t.Fatal(err)
 		}
 		id := "local-check-" + randHex(6)
-		if err := meta.CreateSnapshot(ctx, &store.SnapshotRecord{SnapshotID: id, TenantID: localTenant, Kind: protocol.SnapshotKindPersistent}); err != nil {
+		if err := meta.CreateSnapshot(ctx, &store.SnapshotRecord{SnapshotID: id, TenantID: localTenant, Kind: protocol.SnapshotKindPersistent, TotalMemoryBytes: 4096, Fingerprint: pagingFingerprint()}); err != nil {
 			t.Fatal(err)
 		}
 		defer meta.DeleteSnapshot(context.Background(), id)
@@ -158,7 +162,7 @@ func TestDeleteDuringLocalRestoreProbe(t *testing.T) {
 func TestLocalRestoreOnWarmOnlyPool(t *testing.T) {
 	ctx := t.Context()
 	cat := store.NewMemoryRuntimeCatalog()
-	for _, hb := range []protocol.NodeHeartbeat{{NodeID: "warm"}, {NodeID: "no-slot", RemoteMemoryRestore: true}} {
+	for _, hb := range []protocol.NodeHeartbeat{{NodeID: "warm", Fingerprint: pagingFingerprint()}, {NodeID: "no-slot", Fingerprint: pagingFingerprint(), RemoteMemoryRestore: true}} {
 		if err := cat.UpsertNodeHeartbeat(ctx, hb, time.Minute); err != nil {
 			t.Fatal(err)
 		}
@@ -167,7 +171,7 @@ func TestLocalRestoreOnWarmOnlyPool(t *testing.T) {
 		t.Fatal(err)
 	}
 	probes := 0
-	req := PlacementRequest{SnapshotID: "snap", LifecycleID: "life", checkLocalRestore: func(context.Context, protocol.NodeHeartbeat, string) (bool, error) {
+	req := PlacementRequest{RequiredFingerprint: pagingFingerprint(), SnapshotID: "snap", LifecycleID: "life", checkLocalRestore: func(context.Context, protocol.NodeHeartbeat, string) (bool, error) {
 		probes++
 		return true, nil
 	}}

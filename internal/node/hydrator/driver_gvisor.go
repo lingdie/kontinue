@@ -69,6 +69,25 @@ func NewGVisorSandboxDriver(cfg GVisorDriverConfig) *GVisorSandboxDriver {
 	return &GVisorSandboxDriver{cfg: cfg}
 }
 
+// RunscVersion queries the wrapper in the same mount namespace used for checkpoint and restore.
+func (d *GVisorSandboxDriver) RunscVersion(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := d.hostCommand(ctx, d.cfg.RunscWrapperBin, "--version")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("query %s --version: %w", d.cfg.RunscWrapperBin, err)
+	}
+	line, _, _ := strings.Cut(string(out), "\n")
+	line = strings.TrimSpace(line)
+	version, ok := strings.CutPrefix(line, "runsc version ")
+	if !ok || strings.TrimSpace(version) == "" {
+		return "", errors.New("runsc did not report a version")
+	}
+	return line, nil
+}
+
 func (d *GVisorSandboxDriver) runHostCmdWithFileLog(ctx context.Context, logPath, bin string, args ...string) error {
 	devNull, err := os.Open(os.DevNull)
 	if err != nil {

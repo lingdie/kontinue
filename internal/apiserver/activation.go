@@ -105,6 +105,16 @@ func (s *Server) checkLocalRestore(ctx context.Context, node protocol.NodeHeartb
 	return result.Available, nil
 }
 
+// Called under the execution lock for a permanent failure of this activation.
+func (s *Server) recordActivationFailure(ctx context.Context, sb *store.SandboxRecord, err error, reason string) error {
+	sb.State, sb.FailureReason = store.SandboxStateFailed, reason
+	log.Printf("sandbox activation failed sandbox=%q execution=%d detail=%q", sb.SandboxID, sb.ExecutionID, err)
+	if saveErr := s.cfg.Meta.SaveSandbox(ctx, sb); saveErr != nil {
+		return errors.Join(err, saveErr)
+	}
+	return err
+}
+
 // Keep the lifecycle lock for metadata writes, slot claims and guest activation.
 // Release it for local page checks and cold Pod readiness. A concurrent delete
 // can cancel placement and a stale result must recheck its execution fence.
@@ -127,7 +137,8 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 			if err != nil {
 				return nil, err
 			}
-			request.RequiredFingerprint = &snapshot.Fingerprint
+			request.RequiredFingerprint = snapshot.Fingerprint
+			request.emptyPageImage = snapshot.TotalMemoryBytes == 0
 			request.checkLocalRestore = s.checkLocalRestore
 			if s.cfg.CAS != nil {
 				request.getManifest = s.cfg.CAS.GetManifest
@@ -165,6 +176,8 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 			if sb.State == store.SandboxStateRunning {
 				return s.replaySandbox(ctx, sb)
 			}
+		} else if errors.Is(err, errMemoryCheckpointUnavailable) {
+			return nil, s.recordActivationFailure(ctx, sb, err, err.Error())
 		} else if err != nil {
 			return nil, err
 		} else {
@@ -207,12 +220,7 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 	result, err := hydrateAssignedSlot(ctx, node, req, sb.TenantID, p.RequireEgressPolicy)
 	if err != nil {
 		if status.Code(err) == codes.FailedPrecondition {
-			sb.State = store.SandboxStateFailed
-			sb.FailureReason = status.Convert(err).Message()
-			log.Printf("sandbox activation failed sandbox=%q execution=%d detail=%q", sb.SandboxID, sb.ExecutionID, err)
-			if saveErr := s.cfg.Meta.SaveSandbox(ctx, sb); saveErr != nil {
-				return nil, errors.Join(err, saveErr)
-			}
+			return nil, s.recordActivationFailure(ctx, sb, err, status.Convert(err).Message())
 		}
 		// A lost reply can follow a successful start. Keep the assignment so
 		// the next reconciliation contacts the same slot with the same request.

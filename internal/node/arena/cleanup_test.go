@@ -56,7 +56,11 @@ func TestPrepareRestoreViewCleansPartialViewOnFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, _, _, _, err := m.PrepareRestoreView(context.Background(), manifest.SnapshotID, "view-1"); err == nil {
+	mf, err := m.ResolveManifest(t.Context(), manifest.SnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := m.PrepareRestoreView(t.Context(), mf, "view-1"); err == nil {
 		t.Fatal("restore unexpectedly succeeded without checkpoint artifact")
 	}
 	if _, err := os.Stat(filepath.Join(root, "views", "view-1")); !os.IsNotExist(err) {

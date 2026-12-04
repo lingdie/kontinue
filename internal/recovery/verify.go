@@ -51,6 +51,14 @@ func VerifySnapshots(ctx context.Context, meta store.MetadataStore, cas storage.
 			mf.DirtyChunkCount != snap.DirtyChunks || mf.ReusedChunkCount != snap.ReusedChunks {
 			return result, fmt.Errorf("snapshot %s manifest and metadata disagree", snap.SnapshotID)
 		}
+		// Restore placement reads PostgreSQL while the worker reads the CAS
+		// manifest. Verify the identity each will use before reading page data.
+		if mf.IncludeMemory && !mf.Fingerprint.CompatibleWith(snap.Fingerprint) {
+			return result, fmt.Errorf("snapshot %s has missing or conflicting memory restore fingerprints", snap.SnapshotID)
+		}
+		if !mf.IncludeMemory && !mf.Fingerprint.SameArchitecture(snap.Fingerprint) {
+			return result, fmt.Errorf("snapshot %s has missing or conflicting filesystem architectures", snap.SnapshotID)
+		}
 		if err := verifyManifest(ctx, cas, mf, workers, seen, &result); err != nil {
 			return result, fmt.Errorf("verify snapshot %s: %w", snap.SnapshotID, err)
 		}

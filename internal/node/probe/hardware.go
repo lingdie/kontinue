@@ -3,8 +3,9 @@ package probe
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"os"
-	"os/exec"
 	"runtime"
 	"slices"
 	"strings"
@@ -13,50 +14,22 @@ import (
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 )
 
-// DetectNodeFingerprint inspects host CPU architecture, instruction-set features, runsc version,
-// and ARM64 PAC status (`arm64.nopauth`) so incompatible cross-node memory restores are prevented.
-func DetectNodeFingerprint(runscBinary string) protocol.CompatibilityFingerprint {
+// DetectNodeFingerprint binds the version reported by the runtime to the CPU
+// feature set and page size of the worker that will checkpoint or restore.
+func DetectNodeFingerprint(runscVersion string) (protocol.CompatibilityFingerprint, error) {
 	features := cpuid.CPU.FeatureSet()
+	if len(features) == 0 {
+		return protocol.CompatibilityFingerprint{}, errors.New("worker CPU features unavailable")
+	}
 	slices.Sort(features)
-
-	sum := sha256.Sum256([]byte(runtime.GOARCH + ":" + strings.Join(features, ",")))
-	profileHash := hex.EncodeToString(sum[:8])
-
-	runscVer := "runsc-unknown"
-	if runscBinary != "" {
-		if out, err := exec.Command(runscBinary, "--version").Output(); err == nil {
-			firstLine := strings.TrimSpace(strings.Split(string(out), "\n")[0])
-			if firstLine != "" {
-				runscVer = firstLine
-			}
-		}
+	platform, noPauth, err := architectureCapabilities()
+	if err != nil {
+		return protocol.CompatibilityFingerprint{}, err
 	}
-
-	noPauth := true
-	if runtime.GOARCH == "arm64" && runtime.GOOS == "linux" {
-		noPauth = checkLinuxArm64NoPauth()
-	}
-
+	profile := fmt.Sprintf("%s:%d:%s:%s", runtime.GOARCH, os.Getpagesize(), strings.Join(features, ","), platform)
+	sum := sha256.Sum256([]byte(profile))
 	return protocol.CompatibilityFingerprint{
-		Architecture:   runtime.GOARCH,
-		CPUProfileHash: profileHash,
-		CPUFeatures:    features,
-		RunscVersion:   runscVer,
-		Arm64NoPauth:   noPauth,
-	}
-}
-
-func checkLinuxArm64NoPauth() bool {
-	if cmdline, err := os.ReadFile("/proc/cmdline"); err == nil {
-		if strings.Contains(string(cmdline), "arm64.nopauth") {
-			return true
-		}
-	}
-	if cpuinfo, err := os.ReadFile("/proc/cpuinfo"); err == nil {
-		txt := string(cpuinfo)
-		if strings.Contains(txt, " paca") || strings.Contains(txt, " pacg") {
-			return false
-		}
-	}
-	return true
+		Architecture: runtime.GOARCH, CPUProfileHash: hex.EncodeToString(sum[:]),
+		CPUFeatures: features, RunscVersion: runscVersion, Arm64NoPauth: noPauth,
+	}, nil
 }

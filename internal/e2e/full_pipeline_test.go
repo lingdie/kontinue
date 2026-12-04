@@ -338,7 +338,7 @@ func TestFullPolyglotPipeline_GoldenTemplate_Clone_Fork_Suspend_CrossNodeP2PResu
 		Architecture:   "arm64",
 		CPUProfileHash: "apple-m-systrap",
 		RunscVersion:   "runsc-20261005",
-		Arm64NoPauth:   true,
+		Arm64NoPauth:   new(true),
 	}
 
 	driver := newRealRustKtdDriver(t, ktdBin)

@@ -57,13 +57,16 @@ func writeLifecycleError(w http.ResponseWriter, r *http.Request, err error) {
 
 var errInvalidForkOptions = errors.New("invalid fork options")
 var errInvalidSnapshotID = errors.New("invalid snapshot ID")
-var errNoFilesystemLayer = errors.New("snapshot has no declared filesystem layer")
+var errMemoryCheckpointUnavailable = errors.New("snapshot does not contain a memory checkpoint")
+var errNoFilesystemLayer = errors.New("snapshot has no compatible filesystem layer")
 
 func lifecycleErrorProblem(err error) lifecycleProblem {
 	var forkLimit forkLimitError
 	switch {
 	case errors.Is(err, errOtherTenant), errors.Is(err, store.ErrNotFound):
 		return resourceNotFound
+	case errors.Is(err, errMemoryCheckpointUnavailable):
+		return lifecycleProblem{http.StatusConflict, publicError{"memory_checkpoint_unavailable", "the snapshot contains no memory checkpoint"}}
 	case errors.Is(err, errNoFilesystemLayer):
 		return lifecycleProblem{http.StatusConflict, publicError{"filesystem_layer_unavailable", "the snapshot has no filesystem layer for this worker"}}
 	case errors.Is(err, protocol.ErrInvalidEgressPolicy):

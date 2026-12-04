@@ -175,7 +175,6 @@ func main() {
 		}
 		go storageProbe.run(ctx, volumeStore.Check)
 	}
-	fp := probe.DetectNodeFingerprint(*runscWrapper)
 	criRT := runtimeapi.NewRuntimeServiceClient(criConn)
 	driver := hydrator.NewGVisorSandboxDriver(hydrator.GVisorDriverConfig{
 		VolumeStore:     volumeStore,
@@ -186,6 +185,14 @@ func main() {
 		BaseRootfsCache: "/var/lib/kontinue-arena/base-rootfs",
 		VolumeRootDir:   *volumeRoot,
 	})
+	runscVersion, err := driver.RunscVersion(ctx)
+	if err != nil {
+		log.Fatalf("probe worker runtime: %v", err)
+	}
+	fp, err := probe.DetectNodeFingerprint(runscVersion)
+	if err != nil {
+		log.Fatalf("probe worker hardware: %v", err)
+	}
 	svc := hydrator.NewService(hydrator.ServiceConfig{
 		Carriers:      criRT,
 		NodeID:        *nodeID,

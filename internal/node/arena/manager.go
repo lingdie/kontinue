@@ -614,11 +614,15 @@ func (m *Manager) hasLocalPages(ctx context.Context, mf *protocol.SnapshotManife
 	return true, nil
 }
 
-// PrepareRestoreView selects the fastest Arena Tier available for restoring `snapshotID`:
+// PrepareRestoreView selects the fastest Arena Tier available for restoring a resolved manifest:
 // 1. L1_TMPFS: zero-copy hardlink view into host RAM tmpfs;
 // 2. L2_NVME: local CAS materialization when all chunks exist on local NVMe;
 // 3. L3_ARENAFS: instant FUSE mount backed by LazyPageReader (P2P + S3 Range + Hot-Page Prefetcher)!
-func (m *Manager) PrepareRestoreView(ctx context.Context, snapshotID, viewID string) (viewPath string, tier string, mf *protocol.SnapshotManifest, copiedBytes int64, err error) {
+func (m *Manager) PrepareRestoreView(ctx context.Context, mf *protocol.SnapshotManifest, viewID string) (viewPath string, tier string, copiedBytes int64, err error) {
+	if mf == nil || !protocol.ValidSnapshotID(mf.SnapshotID) {
+		return "", "", 0, errors.New("invalid restore manifest")
+	}
+	snapshotID := mf.SnapshotID
 	ctx, span := telemetry.StartSpan(ctx, "kontinue-arena", "arena.prepare_restore_view",
 		attribute.String(telemetry.AttrSnapshotID, snapshotID),
 		attribute.String("view.id", viewID),
@@ -638,22 +642,17 @@ func (m *Manager) PrepareRestoreView(ctx context.Context, snapshotID, viewID str
 		}
 	}()
 
-	mf, err = m.ResolveManifest(ctx, snapshotID)
-	if err != nil {
-		return "", "", nil, 0, err
-	}
-
 	if !filepath.IsLocal(viewID) || filepath.Base(viewID) != viewID || viewID == "." {
-		return "", "", nil, 0, fmt.Errorf("invalid view ID %q", viewID)
+		return "", "", 0, fmt.Errorf("invalid view ID %q", viewID)
 	}
 	pin := pinPath(m.cfg.L1TmpfsDir, mf)
 	if info, statErr := os.Stat(pin); statErr == nil && info.IsDir() {
 		viewDir := filepath.Join(m.cfg.L1TmpfsDir, ".views", viewID)
 		if err := os.MkdirAll(filepath.Dir(viewDir), 0700); err != nil {
-			return "", "", nil, 0, err
+			return "", "", 0, err
 		}
 		if err := os.Mkdir(viewDir, 0700); err != nil {
-			return "", "", nil, 0, err
+			return "", "", 0, err
 		}
 		createdViewPath = viewDir
 		if linkErr := cloneDirHardlinks(pin, viewDir); linkErr == nil && verifyPinnedCore(viewDir, mf) == nil {
@@ -662,21 +661,21 @@ func (m *Manager) PrepareRestoreView(ctx context.Context, snapshotID, viewID str
 			m.mu.Lock()
 			m.l1Pinned[snapshotID] = pin
 			m.mu.Unlock()
-			return viewDir, TierL1Tmpfs, mf, 0, nil
+			return viewDir, TierL1Tmpfs, 0, nil
 		}
 		if err := os.RemoveAll(viewDir); err != nil {
-			return "", "", nil, 0, err
+			return "", "", 0, err
 		}
 	}
 	viewDir := filepath.Join(m.cfg.ViewsDir, viewID)
 	if err = os.Mkdir(viewDir, 0700); err != nil {
-		return "", "", nil, 0, err
+		return "", "", 0, err
 	}
 	createdViewPath = viewDir
 
 	allLocal, err := m.hasLocalPages(ctx, mf)
 	if err != nil {
-		return "", "", nil, 0, err
+		return "", "", 0, err
 	}
 
 	peer := m.originPeer(ctx, mf)
@@ -685,24 +684,24 @@ func (m *Manager) PrepareRestoreView(ctx context.Context, snapshotID, viewID str
 		// whose caller disappeared. Its request record fences late RPCs.
 		identity, err := m.registerPageRequest(viewID, viewDir, snapshotID)
 		if err != nil {
-			return "", "", nil, 0, err
+			return "", "", 0, err
 		}
 		retainedView = true
 		result, err := m.pages.prepare(ctx, viewID, pageRequest{Manifest: mf, Peer: peer, Mountpoint: identity})
 		if err != nil {
-			return "", "", nil, 0, fmt.Errorf("%w: %v", ErrPageServerUnavailable, err)
+			return "", "", 0, fmt.Errorf("%w: %v", ErrPageServerUnavailable, err)
 		}
 		h := &servedView{client: m.pages, id: viewID, identity: result.Identity}
 		m.trackView(viewDir, h)
-		return viewDir, TierL3ArenaFS, mf, result.Copied, nil
+		return viewDir, TierL3ArenaFS, result.Copied, nil
 	}
 
 	tier, copiedBytes, err = m.preparePages(ctx, mf, viewDir, peer, allLocal, false)
 	if err != nil {
-		return "", "", nil, 0, err
+		return "", "", 0, err
 	}
 	retainedView = true
-	return viewDir, tier, mf, copiedBytes, nil
+	return viewDir, tier, copiedBytes, nil
 }
 
 func (m *Manager) preparePages(ctx context.Context, mf *protocol.SnapshotManifest, viewDir, peer string, allLocal, requireFUSE bool) (string, int64, error) {
@@ -889,18 +888,18 @@ func (m *Manager) loadCoreArtifact(ctx context.Context, mf *protocol.SnapshotMan
 }
 
 // StageFilesystemLayer verifies the artifact before the runtime applies it to its private rootfs.
-func (m *Manager) StageFilesystemLayer(ctx context.Context, snapshotID, targetDir string) (string, error) {
-	mf, err := m.ResolveManifest(ctx, snapshotID)
-	if err != nil {
-		return "", err
+func (m *Manager) StageFilesystemLayer(ctx context.Context, mf *protocol.SnapshotManifest, targetDir string) (string, error) {
+	if mf == nil || !protocol.ValidSnapshotID(mf.SnapshotID) {
+		return "", errors.New("invalid filesystem manifest")
 	}
+	snapshotID := mf.SnapshotID
 	if !mf.HasFilesystemLayer() {
 		return "", fmt.Errorf("snapshot %s does not contain a filesystem layer", snapshotID)
 	}
 
 	key := storage.ArtifactKey(snapshotID, protocol.RootfsUpperTar)
-	var source io.ReadCloser
-	source, err = os.Open(filepath.Join(m.cfg.L2CASDir, key))
+	local, err := os.Open(filepath.Join(m.cfg.L2CASDir, key))
+	var source io.ReadCloser = local
 	if errors.Is(err, os.ErrNotExist) && m.cfg.RemoteStore != nil {
 		source, err = storage.OpenBlob(ctx, m.cfg.RemoteStore, key)
 	}

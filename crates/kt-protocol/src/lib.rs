@@ -78,8 +78,8 @@ pub struct CompatibilityFingerprint {
     pub runsc_version: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kernel_release: String,
-    #[serde(default)]
-    pub arm64_no_pauth: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arm64_no_pauth: Option<bool>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub gpu_driver_version: String,
 }

@@ -22,8 +22,9 @@ type PlacementRequest struct {
 	Tier                        string
 	SnapshotID                  string
 	OriginNodeID                string
-	RequiredFingerprint         *protocol.CompatibilityFingerprint
+	RequiredFingerprint         protocol.CompatibilityFingerprint
 	AllowFilesystemOnlyFallback bool
+	emptyPageImage              bool
 	checkLocalRestore           func(context.Context, protocol.NodeHeartbeat, string) (bool, error)
 	getManifest                 func(context.Context, string) (*protocol.SnapshotManifest, error)
 }
@@ -45,6 +46,13 @@ type ColdSlotAllocator interface {
 
 // The waiter releases the lifecycle lock for read-only work, then rechecks the execution before placement can mutate the catalog.
 type placementWait func(context.Context, func(context.Context) error) error
+
+func (wait placementWait) read(ctx context.Context, read func(context.Context) error) error {
+	if wait == nil {
+		return read(ctx)
+	}
+	return wait(ctx, read)
+}
 
 type PlacementEngine struct {
 	catalog       store.RuntimeCatalog
@@ -91,6 +99,23 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		return nil, retErr
 	}
 
+	// A zero-byte page image can be an empty memory checkpoint or a pure
+	// filesystem capture. Resolve the manifest once for the whole placement.
+	restoreManifest := sync.OnceValues(func() (*protocol.SnapshotManifest, error) {
+		if req.getManifest == nil {
+			return nil, errors.New("restore requires access to the snapshot manifest")
+		}
+		var mf *protocol.SnapshotManifest
+		err := wait.read(ctx, func(ctx context.Context) error {
+			var err error
+			mf, err = req.getManifest(ctx, req.SnapshotID)
+			if err == nil && (mf == nil || mf.SnapshotID != req.SnapshotID) {
+				return errors.New("restore manifest snapshot ID mismatch")
+			}
+			return err
+		})
+		return mf, err
+	})
 	type scoredNode struct {
 		hb    protocol.NodeHeartbeat
 		score float64
@@ -106,15 +131,29 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		if req.RequireEgressPolicy && !n.CarrierEgress {
 			continue
 		}
-		mode := protocol.RestoreModeMemory
-		if req.SnapshotID == "" {
-			mode = protocol.RestoreModeCold
-		}
-		if req.RequiredFingerprint != nil && req.SnapshotID != "" && !req.RequiredFingerprint.CompatibleWith(n.Fingerprint) {
-			if !req.AllowFilesystemOnlyFallback || !n.FilesystemRestore || n.Fingerprint.Architecture == "" || req.RequiredFingerprint.Architecture != n.Fingerprint.Architecture {
-				continue
+		mode := protocol.RestoreModeCold
+		if req.SnapshotID != "" {
+			mode = protocol.RestoreModeMemory
+			compatible := req.RequiredFingerprint.CompatibleWith(n.Fingerprint)
+			if req.emptyPageImage {
+				mf, err := restoreManifest()
+				if err != nil {
+					return nil, err
+				}
+				if mf.PagesImgTotalSize != 0 {
+					return nil, errors.New("restore manifest disagrees with the recorded page image size")
+				}
+				if !mf.IncludeMemory && !req.AllowFilesystemOnlyFallback {
+					return nil, errMemoryCheckpointUnavailable
+				}
+				compatible = compatible && mf.IncludeMemory && mf.Fingerprint.CompatibleWith(n.Fingerprint)
 			}
-			mode = protocol.RestoreModeFilesystemOnly
+			if !compatible {
+				if !req.AllowFilesystemOnlyFallback || !n.FilesystemRestore || !req.RequiredFingerprint.SameArchitecture(n.Fingerprint) {
+					continue
+				}
+				mode = protocol.RestoreModeFilesystemOnly
+			}
 		}
 		// Add small jitter (0..1.0) so equal-score nodes balance burst traffic evenly instead ofherd-piling node 0!
 		score := memoryHeadroomScore(n) + rand.Float64()
@@ -139,19 +178,16 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		}
 	}
 
-	checkLayer := sync.OnceValue(func() error {
-		if req.getManifest == nil {
-			return errors.New("filesystem restore requires access to the snapshot manifest")
-		}
-		mf, err := req.getManifest(ctx, req.SnapshotID)
+	checkLayer := func() error {
+		mf, err := restoreManifest()
 		if err != nil {
 			return err
 		}
-		if !mf.HasFilesystemLayer() || mf.SnapshotID != req.SnapshotID {
+		if !mf.HasFilesystemLayer() || !req.RequiredFingerprint.SameArchitecture(mf.Fingerprint) {
 			return errNoFilesystemLayer
 		}
 		return nil
-	})
+	}
 	// A reservation can predate a newly healthy memory-compatible worker.
 	// Keep its original node on replay while preferring full restore for new work.
 	decision := func(reservation *store.SlotReservation) (*PlacementDecision, error) {
@@ -312,12 +348,7 @@ func (req PlacementRequest) probeLocalPages(ctx context.Context, node protocol.N
 		available = err == nil && ok
 		return ctx.Err()
 	}
-	var err error
-	if wait == nil {
-		err = probe(ctx)
-	} else {
-		err = wait(ctx, probe)
-	}
+	err := wait.read(ctx, probe)
 	return available, err
 }
 

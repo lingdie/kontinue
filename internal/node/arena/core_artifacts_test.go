@@ -45,7 +45,7 @@ func TestRestoreRepairsCoreCacheOnlyFromVerifiedObjects(t *testing.T) {
 	}
 	for _, bad := range [][]byte{meta[:2], bytes.Repeat([]byte{'x'}, len(meta)), append(bytes.Clone(meta), 'x')} {
 		put(protocol.GVisorPagesMetaImg, bad)
-		if _, _, _, _, err := m.PrepareRestoreView(ctx, mf.SnapshotID, "view-bad"); err == nil {
+		if _, _, _, err := m.PrepareRestoreView(ctx, mf, "view-bad"); err == nil {
 			t.Fatal("restored inconsistent page metadata")
 		}
 		for _, path := range []string{filepath.Join(filepath.Dir(local), protocol.GVisorPagesMetaImg), filepath.Join(root, "views", "view-bad")} {
@@ -55,7 +55,7 @@ func TestRestoreRepairsCoreCacheOnlyFromVerifiedObjects(t *testing.T) {
 		}
 	}
 	put(protocol.GVisorPagesMetaImg, meta)
-	path, _, _, _, err := m.PrepareRestoreView(ctx, mf.SnapshotID, "view-good")
+	path, _, _, err := m.PrepareRestoreView(ctx, mf, "view-good")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestRestoreRepairsCoreCacheOnlyFromVerifiedObjects(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(pin, protocol.GVisorPagesMetaImg), bytes.Repeat([]byte{'x'}, len(meta)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	recovered, tier, _, _, err := m.PrepareRestoreView(ctx, mf.SnapshotID, "bad-pin")
+	recovered, tier, _, err := m.PrepareRestoreView(ctx, mf, "bad-pin")
 	if err != nil || tier != TierL2NVMe {
 		t.Fatalf("corrupt pin fallback: %s, %v", tier, err)
 	}
@@ -84,7 +84,7 @@ func TestRestoreRepairsCoreCacheOnlyFromVerifiedObjects(t *testing.T) {
 	if _, err := m.PrewarmToL1Tmpfs(ctx, mf); err != nil {
 		t.Fatal(err)
 	}
-	warm, tier, _, copied, err := m.PrepareRestoreView(ctx, mf.SnapshotID, "repaired-pin")
+	warm, tier, copied, err := m.PrepareRestoreView(ctx, mf, "repaired-pin")
 	if err != nil || tier != TierL1Tmpfs || copied != 0 {
 		t.Fatalf("rebuilt pin: %s, %d, %v", tier, copied, err)
 	}
