@@ -4,6 +4,14 @@ Each worker and its host runsc process must see the same shared filesystem at th
 
 A sandbox can mount a volume read/write or read-only. Multiple sandboxes in a tenant can mount it at the same time. The API retains the volume while a sandbox or pending fork references it. A new volume with a reused public ID gets a new backing directory. Deleting a volume removes its metadata and leaves its old backing directory for operator reclamation. Shared volume contents are captured separately from the guest memory checkpoint. [Cold backup and recovery](./DISASTER_RECOVERY.md)
 
+## Verify the mounted store
+
+Set the same `--volume-store-id` on the API and each worker. The production chart supplies it from `worker.volumeStoreID`. Provision `.kontinue-volume-store` in the existing shared volume root. Its contents must exactly match the identifier, optionally followed by a newline. Preserve both the marker and the backing directories when restoring a backup. Keep the marker on the mounted filesystem only. During startup the API records the first configured store ID in PostgreSQL under the schema migration lock. Subsequent replicas must supply that same ID. Keep the database, marker and volume data together through recovery.
+
+The worker compares the marker and the directory visible to the host runtime. It withdraws its store identity from the catalog on a failed check or when a blocked check expires. A worker can still serve existing guests and start guests without volumes. Volume-backed placement requires a worker reporting the expected store. Before running gVisor, the worker pins each verified backing directory and checks that the bind mount in the runtime's private mount namespace refers to that same directory. This also covers a host remount between placement and guest startup. Check the mount in both namespaces if worker readiness fails. Restore the original filesystem and wait for the next healthy heartbeat before retrying.
+
+The Linux mount-race regression runs the same bind and identity check in a private mount namespace. Run `KONTINUE_TEST_VOLUME_MOUNTS=1 go test -count=1 -run TestPinnedVolumeMountNamespace ./internal/node/hydrator` on Linux with util-linux and CAP_SYS_ADMIN.
+
 ## Cross-node workload
 
 Run from a client that can reach both services. Set `KONTINUE_TENANT_TOKEN` and use a guest image containing Python and ktd. The script creates a private test volume, two writers and a third read-only guest. It checks that deleting the mounted volume returns HTTP 409.
@@ -33,3 +41,13 @@ Two arm64 Kind workers in the same Linux VM mounted the same export from a separ
 The read-only guest verified every publication in all three runs. In an additional run, the NFS server process was paused for five seconds after the seventeenth file became visible. Both original writers completed all 2,048 publications of 64 KiB each, totaling 128 MiB in 15.03 seconds including the pause. The independent read-only scan passed. A suspended guest also resumed with its original RAM checksum, PID, volume file contents and signed download intact.
 
 **NFSv4.1 compatibility remains open for this server/client pair.** On the same Linux 7.2.12 client with directory delegations enabled and the same Ganesha release, guest rename returned remote I/O error. The server recorded `NFS4ERR_OP_ILLEGAL` for `GET_DIR_DELEGATION` during that run. NFSv4.0 passed the workload on these workers. Independent physical failure domains, other NFS server versions and CSI implementations require a separate qualification.
+
+## Mount loss and worker upgrade verification
+
+In a two-worker arm64 Kind cluster, replacing the target worker’s host mount with tmpfs made it unready even when the replacement contained the expected store identifier. With the healthy source cordoned, a volume-backed resume returned HTTP 503. A guest without volumes ran on the affected worker and the replacement root retained only the test marker. Restoring the original mount let the pending guest resume on that worker. Its PID, 8 MiB memory checksum, 64 KiB file, owner, permissions and signed download matched the original receipt.
+
+A second drill held guest startup after the worker opened the backing directory. The replacement filesystem contained both a matching marker and a directory with the same backing name. The runtime refused the bind, the API returned 503, Redis had no published route and the fallback file stayed untouched. After remounting the original filesystem, the same sandbox ID completed and wrote to its original backing directory. In a separate PostgreSQL startup check, new API Pods with a different or missing store ID both exited and the database retained the original binding.
+
+The volume tree and marker were copied to a root-squashed NFSv4.0 export. Two independent NFS clients completed 64 fsynced renames and peer reads totaling 4 MiB in 0.49 seconds, followed by a third guest’s read-only verification. A separate guest resumed on the other worker with its memory and NFS file intact. Both workers ran in the same Linux VM.
+
+Replacing a daemon with a live L3 restore failed that guest when its ArenaFS serving process exited. With the chart’s `OnDelete` strategy, staging an updated worker image preserved both Pod UIDs and the L3 guest. Cordoning its node, checkpointing the guest and waking it on the other worker preserved the original PID, memory, NFS volume contents, permissions and signed link. Both drained workers subsequently reached the staged image digest. [Worker upgrade procedure](../deploy/production/README.md#upgrade-workers-with-active-guests)

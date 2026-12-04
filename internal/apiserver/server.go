@@ -34,6 +34,7 @@ import (
 )
 
 type ServerConfig struct {
+	VolumeStoreID       string
 	RequireEgressPolicy bool
 	MaxForkChildren     int
 	ForkParallelism     int

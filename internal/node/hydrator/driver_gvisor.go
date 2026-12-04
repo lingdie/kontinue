@@ -23,6 +23,7 @@ import (
 )
 
 type GVisorDriverConfig struct {
+	VolumeStore     *VolumeStore
 	EgressPolicy    *config.ProjectedFile[egress.Profiles]
 	RunscWrapperBin string
 	RunscStateRoot  string
@@ -65,7 +66,6 @@ func NewGVisorSandboxDriver(cfg GVisorDriverConfig) *GVisorSandboxDriver {
 	_ = os.MkdirAll(cfg.RunscStateRoot, 0o700)
 	_ = os.MkdirAll(cfg.BundlesDir, 0o700)
 	_ = os.MkdirAll(cfg.BaseRootfsCache, 0o700)
-	_ = os.MkdirAll(cfg.VolumeRootDir, 0o700)
 	return &GVisorSandboxDriver{cfg: cfg}
 }
 
@@ -93,6 +93,10 @@ func (d *GVisorSandboxDriver) runHostCmdWithFileLog(ctx context.Context, logPath
 	_ = logFile.Close()
 	if runErr != nil {
 		out, _ := os.ReadFile(logPath)
+		var exit *exec.ExitError
+		if bin == "unshare" && errors.As(runErr, &exit) && exit.ExitCode() == 75 {
+			return fmt.Errorf("%w: %s", errVolumeMountUnavailable, out)
+		}
 		return fmt.Errorf("%w (%s)", runErr, string(out))
 	}
 	return nil
@@ -187,8 +191,35 @@ func (d *GVisorSandboxDriver) SwapAndStartSandboxContainer(ctx context.Context, 
 	if volumeRoot == "" {
 		volumeRoot = d.cfg.VolumeRootDir
 	}
-	for _, volume := range opts.Volumes {
-		hostPath, err := prepareVolume(volumeRoot, volume)
+	var storeRoot *os.File
+	var bindSources []string
+	bindDir := filepath.Join(bundleDir, "volume-sources")
+	if len(opts.Volumes) > 0 && d.cfg.VolumeStore != nil {
+		storeRoot, err = d.cfg.VolumeStore.openRoot()
+		if err != nil {
+			return "", "", fmt.Errorf("%w: %v", errVolumeMountUnavailable, err)
+		}
+		defer storeRoot.Close()
+		if err := os.Mkdir(bindDir, 0o700); err != nil {
+			return "", "", err
+		}
+	}
+	for i, volume := range opts.Volumes {
+		var hostPath string
+		if storeRoot == nil {
+			hostPath, err = prepareVolume(volumeRoot, volume)
+		} else {
+			// Keep the verified directory pinned until runsc has opened all
+			// bind sources, even if the host remounts the export during create.
+			var dir *os.File
+			dir, err = openVolumeDirectory(storeRoot, volume)
+			if err != nil {
+				return "", "", fmt.Errorf("%w: %v", errVolumeMountUnavailable, err)
+			}
+			defer dir.Close()
+			hostPath = filepath.Join(bindDir, strconv.Itoa(i))
+			bindSources = append(bindSources, dir.Name(), fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), dir.Fd()), hostPath)
+		}
 		if err != nil {
 			return "", "", err
 		}
@@ -264,13 +295,23 @@ func (d *GVisorSandboxDriver) SwapAndStartSandboxContainer(ctx context.Context, 
 		return "", "", err
 	}
 
-	if err := d.runHostCmdWithFileLog(ctx, filepath.Join(bundleDir, "create.log"), d.cfg.RunscWrapperBin,
+	runscBin := d.cfg.RunscWrapperBin
+	if len(bindSources) > 0 {
+		// The gofer has its own procfs. Present ordinary bind sources in a
+		// private mount namespace for create and for start (which may restore).
+		// Mounts disappear with the runtime and never cover host bundle files.
+		args := []string{"--mount", "--propagation", "private", "--", "sh", "-ec", mountPinnedVolumes, "sh", bindDir}
+		args = append(args, bindSources...)
+		args = append(args, "--", runscBin)
+		runscBin, runscArgs = "unshare", append(args, runscArgs...)
+	}
+	if err := d.runHostCmdWithFileLog(ctx, filepath.Join(bundleDir, "create.log"), runscBin,
 		append(runscArgs, "create", "--bundle", bundleDir, cid)...,
 	); err != nil {
 		return "", "", fmt.Errorf("kontinue-runsc create %s failed: %w", cid, err)
 	}
 
-	if err := d.runHostCmdWithFileLog(ctx, filepath.Join(bundleDir, "start.log"), d.cfg.RunscWrapperBin,
+	if err := d.runHostCmdWithFileLog(ctx, filepath.Join(bundleDir, "start.log"), runscBin,
 		append(runscArgs, "start", cid)...,
 	); err != nil {
 		_ = d.StopSandboxContainer(context.Background(), opts.Slot, cid)

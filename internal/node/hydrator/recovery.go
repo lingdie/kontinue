@@ -21,6 +21,7 @@ import (
 )
 
 const lost ownershipPhase = "lost"
+const retryingVolumeMount ownershipPhase = "retrying-volume-mount"
 const interruptedActivationRecoveryTimeout = 30 * time.Second
 
 var errInstanceLost = errors.New("runsc instance is unavailable")
@@ -169,6 +170,9 @@ func (s *Service) reconcile(ctx context.Context, st *activeSlotState) error {
 	if !current {
 		return nil
 	}
+	if st.Phase == retryingVolumeMount {
+		return s.retryVolumeMount(ctx, st)
+	}
 	if st.Phase == lost {
 		return s.report(ctx, st, store.OwnerFailed)
 	}
@@ -213,6 +217,39 @@ func (s *Service) reconcile(ctx context.Context, st *activeSlotState) error {
 		return err
 	}
 	log.Printf("adopted slot %s sandbox %s generation %d runsc %s", st.Slot.SlotID, st.SandboxID, st.ExecutionID, st.ContainerID)
+	return nil
+}
+
+// The runtime refused the bind before HeldInit. Persist the cleanup intent and
+// release only this attempt. The API still owns the Carrier reservation.
+func (s *Service) retryVolumeMount(ctx context.Context, st *activeSlotState) error {
+	s.mu.Lock()
+	current := s.activeSlots[st.Slot.SlotID] == st
+	s.mu.Unlock()
+	if !current {
+		return nil
+	}
+	if err := s.journal.write(st.ownership, false); err != nil {
+		return err
+	}
+	if st.restored {
+		inspector, ok := s.cfg.Driver.(runtimeInspector)
+		if !ok {
+			return errors.New("cannot verify volume activation ownership")
+		}
+		if err := inspector.inspectInstance(ctx, st.ownership); err != nil && !errors.Is(err, errInstanceLost) {
+			return err
+		}
+	}
+	if err := s.releaseExecutionResources(ctx, st); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.journal.remove(st.Slot.SlotID); err != nil {
+		return err
+	}
+	delete(s.activeSlots, st.Slot.SlotID)
 	return nil
 }
 

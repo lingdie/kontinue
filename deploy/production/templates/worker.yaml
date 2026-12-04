@@ -11,6 +11,8 @@ kind: DaemonSet
 metadata:
   name: kontinued
 spec:
+  updateStrategy:
+    type: OnDelete
   selector:
     matchLabels: {{- include "kontinue.labels" $labels | nindent 6 }}
   template:
@@ -35,6 +37,7 @@ spec:
           securityContext: {privileged: true}
           resources: {{- toYaml .Values.worker.resources | nindent 12 }}
           args:
+            - {{ printf "--volume-store-id=%s" .Values.worker.volumeStoreID | quote }}
             - --egress-policy-file=/etc/kontinue/egress/policy.json
             - {{ printf "--volume-root-dir=%s" .Values.worker.sharedVolumeRoot | quote }}
           env:

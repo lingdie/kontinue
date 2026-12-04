@@ -368,6 +368,15 @@ func (s *Service) ExecuteCheckpoint(ctx context.Context, req *protocol.ExecuteCh
 }
 
 func (s *Service) ActivateSlot(ctx context.Context, req *protocol.ActivateSlotRequest) (*protocol.ActivateSlotResponse, error) {
+	if len(req.Volumes) > 0 {
+		var storeID string
+		if driver, ok := s.cfg.Driver.(*GVisorSandboxDriver); ok && driver.cfg.VolumeStore != nil {
+			storeID = driver.cfg.VolumeStore.id
+		}
+		if storeID != req.VolumeStoreID {
+			return nil, status.Error(codes.Unavailable, "requested volume store is unavailable on this worker")
+		}
+	}
 	if err := req.EgressPolicy.Validate(); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -567,6 +576,13 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 		VolumeRootDir:   s.cfg.VolumeRootDir,
 	})
 	if err != nil {
+		if errors.Is(err, errVolumeMountUnavailable) {
+			st.Phase = retryingVolumeMount
+			if cleanupErr := s.retryVolumeMount(ctx, st); cleanupErr != nil {
+				return nil, fmt.Errorf("release failed volume activation: %w", cleanupErr)
+			}
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
 		retErr = fmt.Errorf("swap carrier container: %w", err)
 		return nil, retErr
 	}
@@ -652,6 +668,12 @@ func (s *Service) replayHydration(ctx context.Context, st *activeSlotState, requ
 	defer st.releaseMu.Unlock()
 	if st.RequestHash != requestHash || st.Phase == releasing {
 		return nil, status.Error(codes.FailedPrecondition, "slot ownership conflicts with activation")
+	}
+	if st.Phase == retryingVolumeMount {
+		if err := s.retryVolumeMount(ctx, st); err != nil {
+			return nil, err
+		}
+		return nil, status.Error(codes.Unavailable, "retry verified volume activation")
 	}
 	if st.Phase == lost {
 		return nil, status.Errorf(codes.FailedPrecondition, "activation failed: %s", st.FailureReason)
@@ -772,23 +794,30 @@ func (s *Service) finishReleaseAttempt(ctx context.Context, st *activeSlotState,
 	return s.finishRelease(st, response)
 }
 
-func (s *Service) persistReleaseReceipt(ctx context.Context, st *activeSlotState, receiptPath string) (*protocol.ReleaseSlotResponse, error) {
+func (s *Service) releaseExecutionResources(ctx context.Context, st *activeSlotState) error {
 	if err := s.cfg.Driver.StopSandboxContainer(ctx, st.Slot, st.ContainerID); err != nil {
-		return nil, err
+		return err
 	}
 	if st.ViewID != "" && (st.restored || st.ViewPath == "") {
 		if err := s.cfg.Arena.ConfirmReleaseView(st.ViewID, st.ViewPath, st.View); err != nil {
-			return nil, err
+			return err
 		}
 	} else if st.ViewPath != "" {
 		if err := s.cfg.Arena.ReleaseView(st.ViewPath); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if st.FilesystemRootfsDir != "" {
 		if err := os.RemoveAll(st.FilesystemRootfsDir); err != nil {
-			return nil, err
+			return err
 		}
+	}
+	return nil
+}
+
+func (s *Service) persistReleaseReceipt(ctx context.Context, st *activeSlotState, receiptPath string) (*protocol.ReleaseSlotResponse, error) {
+	if err := s.releaseExecutionResources(ctx, st); err != nil {
+		return nil, err
 	}
 	response := &protocol.ReleaseSlotResponse{Released: true, Tainted: st.ReleaseTainted, PodUID: st.Slot.PodUID}
 	if err := s.journal.recordRelease(receiptPath, response); err != nil {

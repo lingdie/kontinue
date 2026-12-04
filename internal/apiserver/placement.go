@@ -15,6 +15,7 @@ import (
 )
 
 type PlacementRequest struct {
+	VolumeStoreID               string
 	RequireEgressPolicy         bool
 	LifecycleID                 string
 	Tier                        string
@@ -97,6 +98,9 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 	byNode := make(map[string]scoredNode, len(nodes))
 	var candidates, fallback []scoredNode
 	for _, n := range nodes {
+		if req.VolumeStoreID != "" && req.VolumeStoreID != n.VolumeStoreID {
+			continue
+		}
 		if req.RequireEgressPolicy && !n.CarrierEgress {
 			continue
 		}

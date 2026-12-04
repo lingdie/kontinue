@@ -49,6 +49,7 @@ func main() {
 		l2Dir         = flag.String("l2-cas-dir", "/var/lib/kontinue-arena/cas", "L2 NVMe CAS chunk directory")
 		viewsDir      = flag.String("views-dir", "/var/lib/kontinue-arena/views", "Restore views & ArenaFS mount root")
 		egressFile    = flag.String("egress-policy-file", os.Getenv("KONTINUE_EGRESS_POLICY_FILE"), "Operator outbound network policy for new Carrier executions")
+		volumeStoreID = flag.String("volume-store-id", "", "Expected identity in the shared root .kontinue-volume-store file")
 		volumeRoot    = flag.String("volume-root-dir", "/var/lib/kontinue-volumes", "Persistent volume root shared by sandbox executions")
 		arenaHelper   = flag.String("arena-helper", "/usr/local/bin/kontinue-arena-helper", "Path to Rust kontinue-arena-helper binary")
 		runscWrapper  = flag.String("runsc-bin", "/usr/local/bin/kontinue-runsc", "Path to Rust kontinue-runsc wrapper")
@@ -152,9 +153,19 @@ func main() {
 			log.Fatalf("load Carrier egress policy: %v", err)
 		}
 	}
+	var volumeStore *hydrator.VolumeStore
+	var storageProbe volumeStoreProbe
+	if *volumeStoreID != "" {
+		volumeStore, err = hydrator.NewVolumeStore(*volumeRoot, *volumeStoreID, os.Getenv("KONTINUE_HOST_NSENTER") == "true")
+		if err != nil {
+			log.Fatal(err)
+		}
+		go storageProbe.run(ctx, volumeStore.Check)
+	}
 	fp := probe.DetectNodeFingerprint(*runscWrapper)
 	criRT := runtimeapi.NewRuntimeServiceClient(criConn)
 	driver := hydrator.NewGVisorSandboxDriver(hydrator.GVisorDriverConfig{
+		VolumeStore:     volumeStore,
 		RunscWrapperBin: *runscWrapper,
 		EgressPolicy:    policy,
 		RunscStateRoot:  "/run/kontinue/runsc",
@@ -197,6 +208,14 @@ func main() {
 
 	mux := http.NewServeMux()
 	checks := []func(context.Context) error{catalog.Ping}
+	if volumeStore != nil {
+		checks = append(checks, func(context.Context) error {
+			if !storageProbe.ready() {
+				return errors.New("shared volume store unavailable")
+			}
+			return nil
+		})
+	}
 	var runtimeProbe carrierEgressProbe
 	if policy != nil {
 		checks = append(checks, func(context.Context) error {
@@ -233,7 +252,12 @@ func main() {
 				_, err := policy.Get()
 				carrierEgress = err == nil
 			}
+			var availableVolumeStore string
+			if storageProbe.ready() {
+				availableVolumeStore = *volumeStoreID
+			}
 			_ = catalog.UpsertNodeHeartbeat(ctx, protocol.NodeHeartbeat{
+				VolumeStoreID:     availableVolumeStore,
 				CarrierEgress:     carrierEgress,
 				NodeID:            *nodeID,
 				NodeIP:            *nodeIP,

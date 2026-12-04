@@ -48,6 +48,7 @@ spec:
             - --carrier-namespace=kontinue-sandboxes
             - {{ printf "--carrier-image=%s" $.Values.images.carrier | quote }}
             - --require-egress-policy=true
+            - {{ printf "--volume-store-id=%s" $.Values.worker.volumeStoreID | quote }}
           {{- else }}
           args:
             - {{ printf "--base-domain=%s" $.Values.sandboxDomain | quote }}

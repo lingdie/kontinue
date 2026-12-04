@@ -69,3 +69,38 @@ func TestRecoverChecksRuntimeAndGuestBeforeCheckpointAndRelease(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoverAbortedVolumeActivation(t *testing.T) {
+	for _, foreign := range []bool{false, true} {
+		d := &inspectingDriver{inspectErr: errInstanceLost}
+		if foreign {
+			d.inspectErr = errWrongOwner
+		}
+		s := NewService(ServiceConfig{ScratchDir: t.TempDir(), Driver: d, NodeID: "worker"})
+		o := ownership{Version: 1, Phase: retryingVolumeMount, Slot: protocol.CarrierSlot{NodeID: "worker", SlotID: "slot", PodUID: "pod"}, SandboxID: "box", ExecutionID: 3, LifecycleID: "life", ContainerID: "kt-attempt"}
+		if err := s.journal.write(o, true); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		if err := s.Recover(ctx); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		cancel()
+		claims, err := s.journal.load("worker")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if foreign {
+			if len(claims) != 1 || len(d.stopped) != 0 {
+				t.Fatal("aborted activation released a different owner")
+			}
+		} else if len(claims) != 0 || len(d.stopped) != 1 || d.stopped[0] != o.ContainerID {
+			t.Fatalf("failed to clear unstarted attempt: claims=%d stops=%v", len(claims), d.stopped)
+		}
+		receipt, err := s.journal.previousRelease(&protocol.ReleaseSlotRequest{SlotID: "slot", SandboxID: "box", ExecutionID: 3, LifecycleID: "life"})
+		if err != nil || receipt.Released {
+			t.Fatalf("aborting attempt retired original activation: released=%t err=%v", receipt.Released, err)
+		}
+	}
+}

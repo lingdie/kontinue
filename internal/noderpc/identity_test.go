@@ -165,6 +165,9 @@ func TestMutualTLSAndNodeRPCRoles(t *testing.T) {
 			if _, err := control.ActivateSlot(ctx, &protocol.ActivateSlotRequest{EgressTenant: "tenant"}); status.Code(err) != tc.control {
 				t.Fatalf("protected activation: %v", err)
 			}
+			if _, err := control.ActivateSlot(ctx, &protocol.ActivateSlotRequest{VolumeStoreID: "site"}); status.Code(err) != tc.control {
+				t.Fatalf("volume activation: %v", err)
+			}
 			if _, err := control.ExecuteCheckpoint(ctx, &protocol.ExecuteCheckpointRequest{}); status.Code(err) != tc.checkpoint {
 				t.Fatalf("checkpoint: %v", err)
 			}

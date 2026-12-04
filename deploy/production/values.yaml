@@ -40,6 +40,7 @@ gateway:
 worker:
   serviceAccountName: default
   rpcIdentityDirectory: /etc/kontinue/worker-rpc
+  volumeStoreID: ""
   sharedVolumeRoot: /var/lib/kontinue-volumes
   egressPolicy:
     allow: []

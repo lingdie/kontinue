@@ -9,6 +9,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/encoding"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const JSONCodecName = "kontinue-json"
@@ -61,6 +62,7 @@ type RouteRecord struct {
 
 // NodeHeartbeat is published periodically by kontinued into Redis for Best-of-K placement.
 type NodeHeartbeat struct {
+	VolumeStoreID     string                   `json:"volumeStoreId,omitempty"`
 	CarrierEgress     bool                     `json:"carrierEgress,omitempty"`
 	FilesystemRestore bool                     `json:"filesystemRestore,omitempty"`
 	NodeID            string                   `json:"nodeId"`
@@ -116,6 +118,7 @@ type ExecuteCheckpointResponse struct {
 }
 
 type ActivateSlotRequest struct {
+	VolumeStoreID         string            `json:"volumeStoreId,omitempty"`
 	RequireEgressPolicy   bool              `json:"requireEgressPolicy,omitempty"`
 	EgressPolicy          *EgressPolicy     `json:"egressPolicy,omitempty"`
 	EgressTenant          string            `json:"egressTenant,omitempty"`
@@ -142,6 +145,9 @@ type VolumeMount struct {
 	MountPath string `json:"mountPath"`
 	ReadOnly  bool   `json:"readOnly,omitempty"`
 }
+
+// ValidVolumeStoreID matches the site label recorded in the shared root marker.
+func ValidVolumeStoreID(id string) bool { return len(validation.IsDNS1123Label(id)) == 0 }
 
 // ValidVolumeID checks that the ID names exactly one directory below the volume root.
 func ValidVolumeID(id string) bool { return validStorageID(id) }
@@ -242,6 +248,7 @@ var NodeControlServiceDesc = grpc.ServiceDesc{
 		{MethodName: "PrepareCheckpoint", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/PrepareCheckpoint", NodeControlServer.PrepareCheckpoint)},
 		{MethodName: "ExecuteCheckpoint", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/ExecuteCheckpoint", NodeControlServer.ExecuteCheckpoint)},
 		{MethodName: "ActivateSlot", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/ActivateSlot", NodeControlServer.ActivateSlot)},
+		{MethodName: "ActivateVolumeSlot", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/ActivateVolumeSlot", NodeControlServer.ActivateSlot)},
 		{MethodName: "ReleaseSlot", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/ReleaseSlot", NodeControlServer.ReleaseSlot)},
 		{MethodName: "PrewarmTemplate", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/PrewarmTemplate", NodeControlServer.PrewarmTemplate)},
 		{MethodName: "GetLatestSnapshotResult", Handler: unaryMethod("/kontinue.node.v1.NodeControlService/GetLatestSnapshotResult", NodeControlServer.GetLatestSnapshotResult)},
@@ -280,7 +287,13 @@ func (c *NodeControlClient) ExecuteCheckpoint(ctx context.Context, req *ExecuteC
 }
 
 func (c *NodeControlClient) ActivateSlot(ctx context.Context, req *ActivateSlotRequest, opts ...grpc.CallOption) (*ActivateSlotResponse, error) {
-	return invokeJSON[ActivateSlotRequest, ActivateSlotResponse](ctx, c.cc, "/kontinue.node.v1.NodeControlService/ActivateSlot", req, opts...)
+	method := "/kontinue.node.v1.NodeControlService/ActivateSlot"
+	if req.VolumeStoreID != "" {
+		// A stale reservation can outlive a worker rollout. A worker unaware
+		// of verified stores must fail before it can mount local directories.
+		method = "/kontinue.node.v1.NodeControlService/ActivateVolumeSlot"
+	}
+	return invokeJSON[ActivateSlotRequest, ActivateSlotResponse](ctx, c.cc, method, req, opts...)
 }
 
 func (c *NodeControlClient) ReleaseSlot(ctx context.Context, req *ReleaseSlotRequest, opts ...grpc.CallOption) (*ReleaseSlotResponse, error) {

@@ -17,8 +17,7 @@ import (
 
 var errActivationAdvanced = errors.New("execution advanced while waiting for its Carrier")
 
-// A capability heartbeat may outlive a worker rollout. Use a distinct method
-// so an older worker cannot ignore a required policy on an assigned slot.
+// Bind activation to the durable sandbox owner, including on reconciliation.
 func hydrateAssignedSlot(ctx context.Context, node *protocol.NodeControlClient, req *protocol.ActivateSlotRequest, owner string, required bool) (*protocol.ActivateSlotResponse, error) {
 	if owner == "" {
 		owner = localTenant
@@ -103,8 +102,12 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 	if err != nil {
 		return nil, err
 	}
+	var volumeStoreID string
+	if len(mounts) != 0 {
+		volumeStoreID = s.cfg.VolumeStoreID
+	}
 	if sb.PendingPlacement == nil {
-		request := PlacementRequest{RequireEgressPolicy: s.cfg.RequireEgressPolicy || sb.EgressPolicy != nil, LifecycleID: sb.LifecycleID, Tier: sb.Tier, SnapshotID: sb.ActiveSnapshotID, OriginNodeID: sb.OriginNodeID, AllowFilesystemOnlyFallback: sb.AllowFilesystemOnlyFallback}
+		request := PlacementRequest{VolumeStoreID: volumeStoreID, RequireEgressPolicy: s.cfg.RequireEgressPolicy || sb.EgressPolicy != nil, LifecycleID: sb.LifecycleID, Tier: sb.Tier, SnapshotID: sb.ActiveSnapshotID, OriginNodeID: sb.OriginNodeID, AllowFilesystemOnlyFallback: sb.AllowFilesystemOnlyFallback}
 		if sb.ActiveSnapshotID != "" {
 			snapshot, err := s.cfg.Meta.GetSnapshot(ctx, sb.ActiveSnapshotID)
 			if err != nil {
@@ -183,7 +186,7 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 	if err != nil {
 		return nil, err
 	}
-	req := &protocol.ActivateSlotRequest{EgressPolicy: sb.EgressPolicy, Slot: p.Slot, SandboxID: sb.SandboxID, ExecutionID: sb.ExecutionID, LifecycleID: sb.LifecycleID,
+	req := &protocol.ActivateSlotRequest{VolumeStoreID: volumeStoreID, EgressPolicy: sb.EgressPolicy, Slot: p.Slot, SandboxID: sb.SandboxID, ExecutionID: sb.ExecutionID, LifecycleID: sb.LifecycleID,
 		TemplateID: sb.TemplateID, SnapshotID: sb.ActiveSnapshotID, RestoreMode: p.RestoreMode,
 		BaseImage: sb.BaseImage, BootstrapToken: sb.BootstrapToken, AccessToken: sb.AccessToken, EnvVars: sb.EnvVars, Volumes: mounts, CPUMillis: sb.CPUMillis, MemoryBytes: sb.MemoryBytes, DeferRoutePublication: true}
 	result, err := hydrateAssignedSlot(ctx, node, req, sb.TenantID, p.RequireEgressPolicy)

@@ -15,7 +15,7 @@ Prepare each Linux sandbox worker before setting its `kontinue.sh/memory-ckpt-re
 - Install compatible versions of gVisor, the containerd runsc shim, `kontinue-cri-shim`, `/usr/local/bin/kontinue-runsc` and `/usr/local/bin/kontinue-arena-helper`. Configure containerd's `kontinue-gvisor` handler and point kubelet's CRI endpoint at `unix:///run/kontinue/cri.sock`. The shim forwards to `/run/containerd/containerd.sock` and connects to the local daemon at `127.0.0.1:9090`. Enable kubelet checkpoint support with webhook authorization. Its serving certificate needs an IP SAN for the worker address.
 - Issue a separate certificate and private key for each worker and for its CRI shim. Put the worker's `tls.crt` and `tls.key` under `worker.rpcIdentityDirectory`. Configure the host shim with its own `NODE_RPC_CA_FILE`, `NODE_RPC_CERT_FILE`, `NODE_RPC_KEY_FILE` and the Kubernetes `NODE_NAME`. The worker certificate needs both the advertised address and the loopback IP in its SANs in addition to its workload URI. [RPC identities and usages](../../README.md#worker-rpc-identities-on-kubernetes)
 - Provide `/dev/fuse`, nf_tables, conntrack, `/run/kontinue`, tmpfs at `/run/kontinue-arena/l1-tmpfs` and local storage with shared mount propagation for `/var/lib/kontinue-arena`. The daemon requires host PID and network namespaces. Restrict access to these nodes and their management ports. The node serves HTTPS health checks and operator traces on port 8082 using its worker serving certificate. Trust the node RPC CA and use an address in that certificate when collecting traces. The mutual-TLS node RPC port is 9090.
-- Mount the same read/write filesystem at `worker.sharedVolumeRoot` on every eligible node and make this mount persistent across reboots. The chart expects an existing directory at that path. Use the cross-node workload to verify guest writes, atomic rename, ownership and permissions on the chosen filesystem. [Shared volume qualification](../../docs/SHARED_VOLUMES.md)
+- Mount the same read/write filesystem at `worker.sharedVolumeRoot` on every eligible node and make this mount persistent across reboots. Provision a regular file named `.kontinue-volume-store` at the root of that filesystem. Write one unique, stable lowercase DNS label, such as a generated UUID, followed by a newline. Set `worker.volumeStoreID` to the same value. Create this marker once on the mounted storage and include it in backups. Verify the export from each worker before labeling it. The node's Linux userland must provide `unshare`, `mount` and `sh` for the private bind mounts used during guest start and restore. Use the cross-node workload to verify guest writes, atomic rename, ownership and permissions on the chosen filesystem. [Shared volume qualification](../../docs/SHARED_VOLUMES.md)
 - Publish the four release images by digest for the architectures in the cluster. The API also needs a guest base image containing `ktd` available to the worker runtime. Configure private pull credentials for chart workloads through `imagePullSecrets`. Configure Carrier image pulls on the default ServiceAccount in `kontinue-sandboxes` or through the node's registry integration. [Guest and Carrier setup](../../README.md#local-kind-cluster)
 
 Provide a writable PostgreSQL database and Redis primary with TLS. Ensure the database user can create and migrate the Kontinue schema. Set Redis ACLs for Kontinue's catalog and its writer/readiness checks. Give the API and workers access to a private S3-compatible bucket or prefix. The worker writes and reads checkpoint objects, and the API reads and collects them. [Database failover drills](../../docs/DISASTER_RECOVERY.md) · [Snapshot storage permissions](../../README.md#private-snapshot-storage-on-kubernetes)
@@ -41,7 +41,7 @@ Serving certificate replacements take effect on new TLS handshakes after kubelet
 
 ## Install and verify
 
-Set the following in a site values file. Substitute the actual 64-character hexadecimal OCI digest for each placeholder. Set `s3.region` to the bucket's signing region.
+Set the following in a site values file. Substitute the actual 64-character hexadecimal OCI digest for each placeholder. Substitute the volume store identifier written to the export. Set `s3.region` to the bucket's signing region.
 
 ```yaml
 images:
@@ -49,6 +49,8 @@ images:
   gateway: registry.example/kontinue/gateway@sha256:<digest>
   worker: registry.example/kontinue/worker@sha256:<digest>
   carrier: registry.example/kontinue/carrier@sha256:<digest>
+worker:
+  volumeStoreID: <identifier-from-the-mounted-filesystem>
 postgres:
   host: postgres-writer.example.internal
   database: kontinue
@@ -68,6 +70,33 @@ kubectl -n kontinue-system get deploy,daemonset,poddisruptionbudget,pods
 ```
 
 Compare the daemon's desired and ready counts with the number of prepared nodes. Check `/readyz` on the API at port 8081 and on the gateway at port 8080 using HTTPS and the corresponding serving CA. The default is two replicas of each. Pods prefer different hostnames and each disruption budget permits one unavailable replica. Configure external routing with HTTPS upstreams and certificate name verification. Size replica counts, resource requests, worker storage and placement for the actual workload.
+
+### Upgrade workers with active guests
+
+The worker DaemonSet uses `OnDelete`. A Helm upgrade stages the new worker template. Existing worker Pods keep serving their guests until each Pod is replaced. An active ArenaFS mount depends on the daemon serving that mount. Abruptly replacing that daemon can fail the guest. [Node recovery behavior](../../docs/NODE_RECOVERY.md)
+
+Cordon one worker to stop new placements. Allow in-flight creates, template builds, forks and restores to finish. Suspend its running sandboxes and, when continued service is needed, resume them on another compatible worker with the shared store mounted. Confirm tenant commands and volume access on the destination. Check that the source has no remaining active or pending executions before deleting its daemon Pod.
+
+```sh
+set -eu
+kubectl cordon "$NODE"
+# Complete the guest migrations above before replacing the source daemon.
+POD=$(kubectl -n kontinue-system get pod -l app=kontinued --field-selector "spec.nodeName=$NODE" -o jsonpath='{.items[0].metadata.name}')
+kubectl -n kontinue-system exec "$POD" -- sh -ec '
+  cd /var/lib/kontinue-arena/cas/scratch
+  if [ -e ownership ]; then
+    claim=$(find ownership -maxdepth 1 -type f -name "*.json" -print -quit)
+    test -z "$claim"
+  fi'
+kubectl -n kontinue-system delete pod "$POD"
+kubectl -n kontinue-system wait pod -l app=kontinued --field-selector "spec.nodeName=$NODE" --for=create --timeout=2m
+kubectl -n kontinue-system wait pod -l app=kontinued --field-selector "spec.nodeName=$NODE" --for=condition=Ready --timeout=5m
+kubectl -n kontinue-system get pod -l app=kontinued --field-selector "spec.nodeName=$NODE" -o custom-columns='POD:.metadata.name,IMAGE:.spec.containers[0].image,READY:.status.containerStatuses[0].ready'
+```
+
+Check that the replacement Pod uses the expected image digest and reports the configured volume store. Uncordon the healthy worker, then repeat for the next node. After all replacements, the DaemonSet's `status.updatedNumberScheduled` and `status.numberReady` must both equal `status.desiredNumberScheduled`. Allow spare capacity for guests during the upgrade.
+
+### Route application previews
 
 For application previews, set `sandboxDomain` to the gateway’s public DNS name, for example `sandbox.example.com`. Point both the name and its wildcard at the gateway, provision TLS coverage for the names used at each hop, and preserve the original Host header when forwarding requests. A preview address such as `https://8000-build-17.sandbox.example.com` routes to port 8000 of sandbox `build-17` with its access token. With an empty domain, clients route by sandbox ID header or authenticated WebSocket subprotocol.
 

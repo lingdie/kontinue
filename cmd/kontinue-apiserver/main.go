@@ -25,6 +25,7 @@ func main() {
 	var (
 		httpCert        = config.EnvString(flag.CommandLine, "http-cert-file", "PEM certificate chain for HTTPS", "KONTINUE_HTTP_CERT_FILE")
 		httpKey         = config.EnvString(flag.CommandLine, "http-key-file", "PEM private key for HTTPS", "KONTINUE_HTTP_KEY_FILE")
+		volumeStoreID   = flag.String("volume-store-id", "", "Shared volume store required for volume-backed placement")
 		rpcInsecure     = flag.Bool("node-rpc-insecure", false, "Use plaintext node RPC for local development")
 		requireEgress   = flag.Bool("require-egress-policy", true, "Require a worker enforcing Carrier egress on every new execution")
 		allowAnonymous  = flag.Bool("allow-unauthenticated-tenants", false, "Serve a single unauthenticated tenant for local development")
@@ -107,12 +108,12 @@ func main() {
 			log.Fatalf("connect postgres: %v", pgErr)
 		}
 		defer pgStore.Close()
+		if err := pgStore.MigrateVolumeStore(ctx, *volumeStoreID); err != nil {
+			log.Fatalf("migrate metadata store: %v", err)
+		}
 		metaStore = pgStore
 	} else {
 		metaStore = store.NewMemoryMetadataStore()
-	}
-	if err := metaStore.Migrate(ctx); err != nil {
-		log.Fatalf("migrate metadata store: %v", err)
 	}
 
 	var kubeClient kubernetes.Interface
@@ -147,6 +148,7 @@ func main() {
 		log.Fatalf("configure kubelet checkpoint TLS: %v", err)
 	}
 	srv := apiserver.NewServer(apiserver.ServerConfig{
+		VolumeStoreID:       *volumeStoreID,
 		RequireEgressPolicy: *requireEgress,
 		MaxForkChildren:     *maxForkChildren,
 		ForkParallelism:     *forkParallelism,

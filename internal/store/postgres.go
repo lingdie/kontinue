@@ -16,6 +16,11 @@ import (
 )
 
 const schemaDDL = `
+CREATE TABLE IF NOT EXISTS kt_volume_store (
+    singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    store_id TEXT NOT NULL CHECK (store_id <> '')
+);
+
 CREATE TABLE IF NOT EXISTS kt_templates (
     template_id        TEXT PRIMARY KEY,
     name               TEXT NOT NULL,
@@ -231,13 +236,43 @@ func (s *PostgresMetadataStore) Ping(ctx context.Context) error {
 }
 
 func (s *PostgresMetadataStore) Migrate(ctx context.Context) error {
+	return s.migrate(ctx, nil)
+}
+
+// MigrateVolumeStore binds the database to the site's shared filesystem before
+// an API replica can serve requests. Administrative migrations leave it intact.
+func (s *PostgresMetadataStore) MigrateVolumeStore(ctx context.Context, id string) error {
+	if id != "" && !protocol.ValidVolumeStoreID(id) {
+		return errors.New("invalid shared volume store identifier")
+	}
+	return s.migrate(ctx, &id)
+}
+
+func (s *PostgresMetadataStore) migrate(ctx context.Context, volumeStoreID *string) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		// Multiple API replicas can start against a new database together.
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryKey("kontinue:schema-migration")); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, schemaDDL)
-		return err
+		if _, err := tx.Exec(ctx, schemaDDL); err != nil {
+			return err
+		}
+		if volumeStoreID == nil {
+			return nil
+		}
+		if *volumeStoreID != "" {
+			if _, err := tx.Exec(ctx, `INSERT INTO kt_volume_store (store_id) VALUES ($1) ON CONFLICT (singleton) DO NOTHING`, *volumeStoreID); err != nil {
+				return err
+			}
+		}
+		var stored string
+		if err := tx.QueryRow(ctx, `SELECT COALESCE((SELECT store_id FROM kt_volume_store WHERE singleton), '')`).Scan(&stored); err != nil {
+			return err
+		}
+		if stored != *volumeStoreID {
+			return errors.New("configured shared volume store differs from the metadata database")
+		}
+		return nil
 	})
 }
 
