@@ -4,7 +4,9 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use kt_protocol::{
@@ -279,13 +281,23 @@ fn atomic_write(dst: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {:?}: {}", parent, e))?;
     }
-    let tmp = PathBuf::from(format!(
-        "{}.tmp.{}",
-        dst.to_string_lossy(),
-        kt_protocol::now_unix_nanos()
-    ));
-    fs::write(&tmp, data).map_err(|e| format!("write {:?}: {}", tmp, e))?;
-    fs::rename(&tmp, dst).map_err(|e| format!("rename {:?} -> {:?}: {}", tmp, dst, e))
+    static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let tmp = dst.with_file_name(format!(".chunk-{}-{}", std::process::id(), id));
+        match OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create {:?}: {}", tmp, e)),
+        }
+    };
+    let written = file.write_all(data).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = written.and_then(|_| fs::rename(&tmp, dst)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("publish {:?}: {}", dst, e));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

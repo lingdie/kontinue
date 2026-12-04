@@ -198,6 +198,25 @@ exit 1
 			t.Fatal("accepted incorrect provenance")
 		}
 	}
+	// Even an accurately labeled draft must have the promised bytes on disk.
+	data, err := json.Marshal(mf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(os.Getenv("CAPTURE_DRAFT"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.IngestRawCheckpoint(ctx, opts); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("draft without staged files: %v", err)
+	}
+	for name, body := range map[string][]byte{protocol.GVisorCheckpointImg: []byte("x"), protocol.GVisorPagesMetaImg: {}} {
+		if err := writeAtomicFile(filepath.Join(m.cfg.L2CASDir, storage.ArtifactKey(mf.SnapshotID, name)), body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := m.IngestRawCheckpoint(ctx, opts); !errors.Is(err, storage.ErrBlobIntegrity) {
+		t.Fatalf("draft with damaged staged bytes: %v", err)
+	}
 	args, err := os.ReadFile(os.Getenv("CAPTURE_ARGS"))
 	if err != nil || bytes.Contains(args, []byte(opts.BootstrapToken)) {
 		t.Fatal("helper received guest credential or failed to run")

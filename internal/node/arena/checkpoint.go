@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/kontinue-sh/kontinue/internal/durablefs"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/storage"
 	"golang.org/x/sync/errgroup"
@@ -67,6 +68,9 @@ func (m *Manager) writeCheckpointManifest(mf *protocol.SnapshotManifest) error {
 	if err := writeAtomicFile(path, raw); err != nil {
 		return err
 	}
+	if err := durablefs.SyncParents(m.cfg.L2CASDir, filepath.Dir(path)); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	m.l2Manifests[mf.SnapshotID] = mf
 	m.mu.Unlock()
@@ -109,23 +113,18 @@ func (m *Manager) RecoverCheckpoint(ctx context.Context, mf *protocol.SnapshotMa
 			if err := forEachCheckpointBlob(ctx, mf, m.ensureRemoteCheckpointBlob); err != nil {
 				return err
 			}
-			if local == nil {
-				return m.writeCheckpointManifest(mf)
+			if err := m.cfg.RemoteStore.ConfirmBlob(ctx, storage.ArtifactKey(mf.SnapshotID, protocol.ManifestFileName)); err != nil {
+				return err
 			}
-			return nil
+			return m.writeCheckpointManifest(mf)
 		}
 		if !errors.Is(err, storage.ErrObjectNotFound) {
 			return err
 		}
 	}
 	if m.cfg.RemoteStore == nil {
-		if err := forEachCheckpointBlob(ctx, mf, func(_ context.Context, blob checkpointBlob) error {
-			return verifyLocalCheckpointBlob(filepath.Join(m.cfg.L2CASDir, blob.key), blob)
-		}); err != nil {
+		if err := m.confirmStagedCheckpoint(ctx, mf); err != nil {
 			return err
-		}
-		if local != nil {
-			return nil
 		}
 	}
 
@@ -163,6 +162,19 @@ func forEachCheckpointBlob(ctx context.Context, mf *protocol.SnapshotManifest, v
 	return checks.Wait()
 }
 
+func (m *Manager) confirmStagedCheckpoint(ctx context.Context, mf *protocol.SnapshotManifest) error {
+	return forEachCheckpointBlob(ctx, mf, func(ctx context.Context, blob checkpointBlob) error {
+		path := filepath.Join(m.cfg.L2CASDir, blob.key)
+		if err := verifyLocalCheckpointBlob(path, blob); err != nil {
+			return err
+		}
+		if err := durablefs.Sync(path); err != nil {
+			return err
+		}
+		return durablefs.SyncParents(m.cfg.L2CASDir, filepath.Dir(path))
+	})
+}
+
 // A content-addressed key can survive a truncated write or a storage fault.
 // Repair only from an independently verified local copy of the same bytes.
 func (m *Manager) ensureRemoteCheckpointBlob(ctx context.Context, blob checkpointBlob) error {
@@ -179,7 +191,12 @@ func (m *Manager) ensureRemoteCheckpointBlob(ctx context.Context, blob checkpoin
 		}
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	// A prior filesystem upload may have renamed the object and then
+	// failed to persist its directory. A matching read alone cannot finish it.
+	return m.cfg.RemoteStore.ConfirmBlob(ctx, blob.key)
 }
 
 func (m *Manager) uploadCheckpointBlob(ctx context.Context, blob checkpointBlob) error {

@@ -11,9 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/aws/smithy-go/encoding/httpbinding"
+	"github.com/kontinue-sh/kontinue/internal/durablefs"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 )
 
@@ -31,6 +31,8 @@ type Backend interface {
 	GetBlob(ctx context.Context, key string) ([]byte, error)
 	GetBlobRange(ctx context.Context, key string, offset int64, length int64) ([]byte, error)
 	DeleteBlob(ctx context.Context, key string) error
+	// ConfirmBlob completes any pending durability barrier for an existing object.
+	ConfirmBlob(ctx context.Context, key string) error
 }
 
 // OpenBlob streams objects from the filesystem and HTTP backends. Third-party
@@ -65,7 +67,14 @@ type LocalFSBackend struct {
 }
 
 func NewLocalFSBackend(root string) (*LocalFSBackend, error) {
-	if err := os.MkdirAll(root, 0o700); err != nil {
+	if root == "" {
+		return nil, errors.New("empty storage root")
+	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	if err := durablefs.MakeRoot(root); err != nil {
 		return nil, fmt.Errorf("create storage root %s: %w", root, err)
 	}
 	return &LocalFSBackend{root: root}, nil
@@ -74,13 +83,11 @@ func NewLocalFSBackend(root string) (*LocalFSBackend, error) {
 func (b *LocalFSBackend) Root() string { return b.root }
 
 func (b *LocalFSBackend) safePath(key string) (string, error) {
-	cleaned := filepath.Clean("/" + key)
-	rel := strings.TrimPrefix(cleaned, "/")
-	full := filepath.Join(b.root, rel)
-	if !strings.HasPrefix(full, filepath.Clean(b.root)+string(os.PathSeparator)) && full != filepath.Clean(b.root) {
+	rel, err := filepath.Localize(key)
+	if err != nil || rel == "." {
 		return "", fmt.Errorf("invalid storage key %q", key)
 	}
-	return full, nil
+	return filepath.Join(b.root, rel), nil
 }
 
 func (b *LocalFSBackend) ManifestURI(snapshotID string) string {
@@ -127,29 +134,75 @@ func (b *LocalFSBackend) HasBlob(_ context.Context, key string) (bool, error) {
 	return false, err
 }
 
-func (b *LocalFSBackend) PutBlob(_ context.Context, key string, r io.Reader, _ int64) error {
+type blobReader struct {
+	ctx context.Context
+	src io.Reader
+}
+
+func (r blobReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.src.Read(p)
+}
+
+func (b *LocalFSBackend) PutBlob(ctx context.Context, key string, r io.Reader, size int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p, err := b.safePath(key)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	tmp := fmt.Sprintf("%s.tmp.%d", p, time.Now().UnixNano())
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(dir, ".upload-*")
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(f, r); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
+	defer os.Remove(f.Name())
+	src := blobReader{ctx: ctx, src: r}
+	if size < 0 {
+		_, err = io.Copy(f, src)
+	} else {
+		_, err = io.CopyN(f, src, size)
+		if err == nil {
+			var extra [1]byte
+			switch _, end := io.ReadFull(src, extra[:]); end {
+			case io.EOF:
+			case nil:
+				err = fmt.Errorf("blob %s exceeds declared size %d", key, size)
+			default:
+				err = end
+			}
+		}
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close(), ctx.Err()); err != nil {
 		return err
 	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
+	if err := os.Rename(f.Name(), p); err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	return durablefs.SyncParents(b.root, dir)
+}
+
+func (b *LocalFSBackend) ConfirmBlob(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	path, err := b.safePath(key)
+	if err != nil {
+		return err
+	}
+	if err := durablefs.Sync(path); err != nil {
+		return err
+	}
+	return durablefs.SyncParents(b.root, filepath.Dir(path))
 }
 
 func (b *LocalFSBackend) OpenBlob(_ context.Context, key string) (io.ReadCloser, error) {
@@ -201,16 +254,25 @@ func (b *LocalFSBackend) GetBlobRange(_ context.Context, key string, offset int6
 	return buf[:n], nil
 }
 
-func (b *LocalFSBackend) DeleteBlob(_ context.Context, key string) error {
+func (b *LocalFSBackend) DeleteBlob(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p, err := b.safePath(key)
 	if err != nil {
 		return err
 	}
-	err = os.Remove(p)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	return err
+	// A retry can see an absent name after an earlier unlink whose
+	// directory sync failed. Confirm absence on the surviving filesystem.
+	for dir := filepath.Dir(p); ; dir = filepath.Dir(dir) {
+		err := durablefs.SyncParents(b.root, dir)
+		if !errors.Is(err, os.ErrNotExist) || dir == b.root {
+			return err
+		}
+	}
 }
 
 // ListLocalChunkHashes walks cas/chunks/**/*.bin under a LocalFSBackend root.
@@ -338,6 +400,9 @@ func (h *HTTPObjectStoreBackend) PutBlob(ctx context.Context, key string, r io.R
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 	return fmt.Errorf("PUT %s failed (%d): %s", key, resp.StatusCode, string(body))
 }
+
+// Object stores make a successful PUT visible as a committed object.
+func (h *HTTPObjectStoreBackend) ConfirmBlob(ctx context.Context, _ string) error { return ctx.Err() }
 
 func (h *HTTPObjectStoreBackend) OpenBlob(ctx context.Context, key string) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.urlFor(key), nil)

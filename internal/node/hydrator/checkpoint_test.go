@@ -114,7 +114,15 @@ var errCheckpointInterrupted = errors.New("injected interruption after publishin
 
 type checkpointUploadFault struct {
 	storage.Backend
-	puts int
+	puts           int
+	unconfirmedKey string
+}
+
+func (b *checkpointUploadFault) ConfirmBlob(ctx context.Context, key string) error {
+	if key == b.unconfirmedKey {
+		return errCheckpointInterrupted
+	}
+	return b.Backend.ConfirmBlob(ctx, key)
 }
 
 func (b *checkpointUploadFault) PutManifest(ctx context.Context, id string, manifest *protocol.SnapshotManifest) (string, error) {
@@ -150,7 +158,7 @@ func (d *checkpointRecordingDriver) CheckpointSandboxContainer(ctx context.Conte
 }
 
 func TestPublishedCheckpointRecoversBeforeReceiptCommit(t *testing.T) {
-	for _, failure := range []string{"complete upload", "missing remote chunk", "changed remote chunk", "changed core artifact", "both chunks damaged", "no staged receipt"} {
+	for _, failure := range []string{"complete upload", "missing remote chunk", "changed remote chunk", "changed core artifact", "page sync failed", "manifest sync failed", "both chunks damaged", "no staged receipt"} {
 		t.Run(failure, func(t *testing.T) {
 			ctx := context.Background()
 			guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -274,9 +282,25 @@ func TestPublishedCheckpointRecoversBeforeReceiptCommit(t *testing.T) {
 					t.Fatalf("accepted a different checkpoint request: %v", err)
 				}
 			}
+			switch failure {
+			case "page sync failed":
+				fault.unconfirmedKey = storage.ChunkKey(published.Chunks[0].Blake3Hash)
+			case "manifest sync failed":
+				fault.unconfirmedKey = storage.ArtifactKey(published.SnapshotID, protocol.ManifestFileName)
+			}
+			if fault.unconfirmedKey != "" {
+				if _, err := s.GetLatestSnapshotResult(ctx, &query); !errors.Is(err, errCheckpointInterrupted) {
+					t.Fatalf("accepted visible bytes after sync failure: %v", err)
+				}
+				claims, err := s.journal.load(cfg.NodeID)
+				if err != nil || len(claims) != 1 || claims[0].LastCheckpoint != nil || claims[0].StagedCheckpoint == nil {
+					t.Fatal("uncertain durability finalized the receipt")
+				}
+				fault.unconfirmedKey = ""
+			}
 			got, err := s.GetLatestSnapshotResult(ctx, &query)
 			switch failure {
-			case "complete upload", "missing remote chunk", "changed remote chunk", "changed core artifact":
+			case "complete upload", "missing remote chunk", "changed remote chunk", "changed core artifact", "page sync failed", "manifest sync failed":
 				if err != nil || got == nil || !got.Found || !reflect.DeepEqual(got.Manifest, *published) || got.ManifestURI != backend.ManifestURI(prep.TargetSnapshotID) {
 					t.Fatalf("missing original receipt: got=%+v err=%v", got, err)
 				}

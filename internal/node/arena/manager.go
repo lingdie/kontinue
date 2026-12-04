@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/durablefs"
 	"github.com/kontinue-sh/kontinue/internal/noderpc"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/storage"
@@ -130,7 +131,12 @@ type Manager struct {
 }
 
 func NewManager(cfg ManagerConfig) (*Manager, error) {
-	for _, d := range []string{cfg.L1TmpfsDir, cfg.L2CASDir, cfg.ViewsDir} {
+	if cfg.L2CASDir != "" {
+		if err := durablefs.MakeRoot(cfg.L2CASDir); err != nil {
+			return nil, err
+		}
+	}
+	for _, d := range []string{cfg.L1TmpfsDir, cfg.ViewsDir} {
 		if d != "" {
 			if err := os.MkdirAll(d, 0o700); err != nil {
 				return nil, fmt.Errorf("mkdir %s: %w", d, err)
@@ -361,6 +367,11 @@ func (m *Manager) IngestRawCheckpoint(ctx context.Context, opts IngestOptions) (
 	manifest.BootstrapToken = opts.BootstrapToken
 	if err := manifest.ValidateCheckpoint(); err != nil {
 		retErr = err
+		return nil, "", err
+	}
+	// The journal may authorize replay immediately after BeforePublish returns.
+	// Make every referenced local object recoverable before crossing that boundary.
+	if err := m.confirmStagedCheckpoint(ctx, manifest); err != nil {
 		return nil, "", err
 	}
 	manifestURI := m.checkpointManifestURI(opts.SnapshotID)
