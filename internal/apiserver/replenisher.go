@@ -14,6 +14,8 @@ import (
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
 	"go.opentelemetry.io/otel/attribute"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -154,6 +156,10 @@ func (r *CarrierPoolReplenisher) reconcilePoolWatermarks(ctx context.Context) {
 		if err != nil || idle >= target {
 			continue
 		}
+		available, err := r.NodeAvailable(ctx, n.NodeID)
+		if err != nil || !available {
+			continue
+		}
 		deficit := target - idle
 		for i := 0; i < deficit; i++ {
 			nodeID := n.NodeID
@@ -167,6 +173,42 @@ func (r *CarrierPoolReplenisher) reconcilePoolWatermarks(ctx context.Context) {
 		}
 	}
 	wg.Wait()
+}
+
+// NodeAvailable checks the Kubernetes scheduling decision before a fresh sandbox
+// claim or direct-bound Pod creation. Existing allocations can still drain.
+func (r *CarrierPoolReplenisher) NodeAvailable(ctx context.Context, nodeID string) (bool, error) {
+	if r.kube == nil {
+		return true, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	node, err := r.kube.CoreV1().Nodes().Get(ctx, nodeID, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, status.Errorf(codes.Unavailable, "read Kubernetes worker eligibility: %v", err)
+	}
+	if node.DeletionTimestamp != nil || node.Spec.Unschedulable {
+		return false, nil
+	}
+	toleration := carrierToleration()
+	for _, taint := range node.Spec.Taints {
+		if (taint.Effect == corev1.TaintEffectNoSchedule || taint.Effect == corev1.TaintEffectNoExecute) && !toleration.ToleratesTaint(&taint) {
+			return false, nil
+		}
+	}
+	for _, condition := range node.Status.Conditions {
+		if condition.Type == corev1.NodeReady {
+			return condition.Status == corev1.ConditionTrue, nil
+		}
+	}
+	return false, nil
+}
+
+func carrierToleration() corev1.Toleration {
+	return corev1.Toleration{Key: "dedicated", Operator: corev1.TolerationOpEqual, Value: "kontinue-sandbox", Effect: corev1.TaintEffectNoSchedule}
 }
 
 func (r *CarrierPoolReplenisher) PendingColdNode(ctx context.Context, tier, life string) (string, error) {
@@ -233,7 +275,7 @@ func (r *CarrierPoolReplenisher) AllocateColdCarrierSlot(ctx context.Context, no
 				retErr = err
 				return nil, err
 			}
-			slot, err := r.catalog.ReserveIdleSlot(waitCtx, node.NodeID, tier, lifecycleID, true)
+			slot, err := r.reserveReadyCarrier(waitCtx, node.NodeID, tier, lifecycleID)
 			if !errors.Is(err, store.ErrNoIdleCarrierSlot) {
 				retErr = err
 				return slot, err
@@ -258,7 +300,7 @@ func (r *CarrierPoolReplenisher) AllocateColdCarrierSlot(ctx context.Context, no
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		slot, err := r.catalog.ReserveIdleSlot(waitCtx, node.NodeID, tier, lifecycleID, true)
+		slot, err := r.reserveReadyCarrier(waitCtx, node.NodeID, tier, lifecycleID)
 		if err == nil {
 			span.SetAttributes(attribute.String(telemetry.AttrSlotID, slot.Slot.SlotID))
 			return slot, nil
@@ -276,6 +318,32 @@ func (r *CarrierPoolReplenisher) AllocateColdCarrierSlot(ctx context.Context, no
 	}
 }
 
+// Discovery reserves an expected Pod for its lifecycle even after a cordon.
+// An older worker may publish a shared idle slot instead. Taking that slot is
+// a fresh assignment and must consult current Kubernetes node state.
+func (r *CarrierPoolReplenisher) reserveReadyCarrier(ctx context.Context, node, tier, life string) (*store.SlotReservation, error) {
+	reservation, err := r.catalog.LookupReservation(ctx, life)
+	if err != nil || reservation != nil {
+		return reservation, err
+	}
+	available, err := r.hasEligibleIdleSlot(ctx, node, tier)
+	if err != nil {
+		return nil, err
+	}
+	if !available {
+		return nil, store.ErrNoIdleCarrierSlot
+	}
+	return r.catalog.ReserveIdleSlot(ctx, node, tier, life, true)
+}
+
+func (r *CarrierPoolReplenisher) hasEligibleIdleSlot(ctx context.Context, node, tier string) (bool, error) {
+	n, err := r.catalog.CountIdleSlots(ctx, node, tier)
+	if err != nil || n == 0 {
+		return false, err
+	}
+	return r.NodeAvailable(ctx, node)
+}
+
 // Read-only so cancellation or deletion can win while no lifecycle lock is held.
 func (r *CarrierPoolReplenisher) waitForCarrier(ctx context.Context, nodeID, tier, life string) (retErr error) {
 	ctx, span := telemetry.StartSpan(ctx, "kontinue-apiserver", "replenisher.wait_slot_ready", attribute.String(telemetry.AttrNodeID, nodeID))
@@ -290,8 +358,8 @@ func (r *CarrierPoolReplenisher) waitForCarrier(ctx context.Context, nodeID, tie
 			return err
 		}
 		// During a rolling upgrade an older worker can publish to the idle pool.
-		n, err := r.catalog.CountIdleSlots(ctx, nodeID, tier)
-		if err != nil || n > 0 {
+		available, err := r.hasEligibleIdleSlot(ctx, nodeID, tier)
+		if err != nil || available {
 			return err
 		}
 		select {
@@ -319,6 +387,15 @@ func (r *CarrierPoolReplenisher) createDirectBoundPod(ctx context.Context, nodeI
 		}
 	}
 
+	available, err := r.NodeAvailable(ctx, nodeID)
+	if err != nil {
+		retErr = err
+		return nil, err
+	}
+	if !available {
+		retErr = store.ErrNoIdleCarrierSlot
+		return nil, retErr
+	}
 	pod := newCarrierPod(r.cfg.Namespace, r.cfg.CarrierImage, nodeID, tier)
 	if life != "" {
 		pod.Labels[protocol.LabelColdLifecycle] = life
@@ -365,14 +442,7 @@ func newCarrierPod(namespace, image, nodeID, tier string) *corev1.Pod {
 			NodeName:                     nodeID,
 			RestartPolicy:                corev1.RestartPolicyAlways,
 			AutomountServiceAccountToken: boolPtr(false),
-			Tolerations: []corev1.Toleration{
-				{
-					Key:      "dedicated",
-					Operator: corev1.TolerationOpEqual,
-					Value:    "kontinue-sandbox",
-					Effect:   corev1.TaintEffectNoSchedule,
-				},
-			},
+			Tolerations:                  []corev1.Toleration{carrierToleration()},
 			Containers: []corev1.Container{
 				{
 					Name:            protocol.ContainerNameSandbox,

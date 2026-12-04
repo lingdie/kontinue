@@ -12,7 +12,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cluster", required=True, help="dedicated recovery test Kind cluster")
 parser.add_argument("--kubeconfig", required=True)
 parser.add_argument("--base-image", required=True, help="preloaded image with Python and ktd")
-parser.add_argument("--case", choices=["all", "live", "views", "missing", "arenafs", "large"], default="all")
+parser.add_argument("--case", choices=["all", "live", "views", "missing", "arenafs", "large", "core", "cordon"], default="all")
 args = parser.parse_args()
 
 
@@ -260,11 +260,75 @@ def missing():
     api(sb, method="DELETE")
 
 
-def cross_node(memory_mib, lose_daemon):
+def cordon():
+    workers = nodes - {control}
+    assert len(workers) == 2
+    for node in workers:
+        assert kubectl("get", "node", node, "-o", "jsonpath={.spec.unschedulable}") != "true"
+    sb = create()
+    waiting = "maintenance-" + secrets.token_hex(6)
+    cordoned = set()
+    try:
+        marker = start_marker(sb, 32)
+        origin, _ = owner(sb)
+        destination, = workers - {origin}
+        kubectl("cordon", origin)
+        cordoned.add(origin)
+        assert read_marker(sb) == marker
+        snapshot = api(sb, "/suspend", "POST")["snapshotId"]
+        resumed = api(sb, "/resume", "POST")
+        assert resumed["currentNodeId"] == destination and resumed["arenaTier"] == "L3_ARENAFS"
+        assert read_marker(sb) == marker
+        trace = node_exec(destination, "curl", "-fsS",
+                          "http://127.0.0.1:8082/debug/traces?snapshot_id=" + snapshot + "&limit=4096")
+        hashes = {r["attributes"]["chunk.blake3"] for r in json.loads(trace)["spans"]
+                  if r.get("attributes", {}).get("chunk.source") == "p2p_peer"}
+        assert hashes, "restored guest never read the reachable origin's unique memory chunks"
+        kubectl("cordon", destination)
+        cordoned.add(destination)
+        http("/v1/sandboxes", "POST", {"sandboxId": waiting, "baseImage": args.base_image}, expect=[503])
+        assert read_marker(sb) == marker
+        kubectl("uncordon", origin)
+        cordoned.remove(origin)
+
+        def placed():
+            row = api({"sandboxId": waiting})
+            assert row["state"] == "RUNNING" and row["currentNodeId"] == origin
+        eventually(placed)
+        print(f"cordon kept the running guest available, restored 32 MiB on {destination} "
+              f"through {len(hashes)} peer chunks, then recovered the queued create on uncordon", flush=True)
+    finally:
+        for node in cordoned:
+            kubectl("uncordon", node)
+        http("/v1/sandboxes/" + waiting, "DELETE", expect=[204, 404])
+        api(sb, method="DELETE")
+
+
+def seed_damaged_core(origin, destination, snapshot):
+    assert snapshot and "/" not in snapshot
+    directory = "/var/lib/kontinue-arena/cas/snapshots/" + snapshot
+    node_exec(destination, "mkdir", directory)
+    expected = {}
+    for name in ("checkpoint.img", "pages_meta.img"):
+        path = directory + "/" + name
+        size = node_exec(origin, "stat", "-c", "%s", path)
+        assert int(size) > 0
+        expected[path] = node_exec(origin, "sha256sum", path).split()[0]
+        node_exec(destination, "truncate", "-s", size, path)
+        assert node_exec(destination, "sha256sum", path).split()[0] != expected[path]
+    return expected
+
+
+def cross_node(memory_mib, lose_daemon, damage_core=False):
     sb = create()
     marker = start_marker(sb, memory_mib)
     origin, _ = owner(sb)
-    api(sb, "/suspend", "POST")
+    snapshot = api(sb, "/suspend", "POST")["snapshotId"]
+    expected_files = {}
+    if damage_core:
+        destination, = nodes - {origin, control}
+        node_exec(destination, "mkdir", "-p", "/var/lib/kontinue-arena/cas/snapshots")
+        expected_files = seed_damaged_core(origin, destination, snapshot)
     # Evict only the daemon from this dedicated test node so the next restore
     # cannot select the origin's materialized cache.
     label = "kontinue.sh/memory-ckpt-ready"
@@ -288,6 +352,10 @@ def cross_node(memory_mib, lose_daemon):
         assert "fuse" in node_exec(node, "findmnt", "-n", "-T", rec["viewPath"], "-o", "FSTYPE")
         staging = "/var/lib/kontinue-arena/cas/staging/" + rec["viewPath"].rsplit("/", 1)[1]
         node_exec(node, "test", "-d", staging)
+        for path, digest in expected_files.items():
+            assert node_exec(node, "sha256sum", path).split()[0] == digest
+        if expected_files:
+            print("verified replacement of both damaged core cache files", flush=True)
         pid, digest = marker.split()
         print(f"{sb['sandboxId']} {origin} -> {node} guest PID {pid}, FUSE gateway wake through echo {wake_ms:.2f} ms, "
               f"through {memory_mib}MiB SHA256 {digest} {verified_ms:.2f} ms; "
@@ -318,7 +386,8 @@ tenant_token = json.loads(base64.b64decode(secret))["local"]
 trace_token = base64.b64decode(kubectl("-n", "kontinue-system", "get", "secret", "kontinue-api-credentials",
                                      "-o", "jsonpath={.data.trace-token}")).decode()
 cases = {"live": live, "views": views, "missing": missing, "arenafs": lambda: cross_node(8, True),
-         "large": lambda: cross_node(1024, False)}
+         "large": lambda: cross_node(1024, False), "core": lambda: cross_node(8, False, damage_core=True),
+         "cordon": cordon}
 for name, test_case in cases.items():
     if args.case in ("all", name):
         print(f"Testing {name}", flush=True)

@@ -3,11 +3,17 @@ package apiserver
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
@@ -26,10 +32,34 @@ type HTTPSKubeletClient struct {
 	tokenPath   string
 }
 
-func NewHTTPSKubeletClient(bearerToken string, insecureSkipVerify bool) *HTTPSKubeletClient {
+const serviceAccountDir = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+func NewHTTPSKubeletClient(bearerToken, caFile string, insecureSkipVerify bool) (*HTTPSKubeletClient, error) {
+	if insecureSkipVerify && caFile != "" {
+		return nil, errors.New("a kubelet CA file requires TLS verification")
+	}
 	tlsCfg := &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: insecureSkipVerify,
+	}
+	if !insecureSkipVerify {
+		path := caFile
+		if path == "" {
+			path = serviceAccountDir + "/ca.crt"
+		}
+		pem, err := os.ReadFile(path)
+		switch {
+		case err == nil:
+			roots := x509.NewCertPool()
+			if !roots.AppendCertsFromPEM(pem) {
+				return nil, fmt.Errorf("no trusted certificates in kubelet CA file %s", path)
+			}
+			tlsCfg.RootCAs = roots
+		case caFile == "" && errors.Is(err, os.ErrNotExist):
+			// Standalone installations without a service account use system roots.
+		default:
+			return nil, fmt.Errorf("read kubelet CA: %w", err)
+		}
 	}
 	baseTr := &http.Transport{
 		TLSClientConfig:     tlsCfg,
@@ -37,12 +67,13 @@ func NewHTTPSKubeletClient(bearerToken string, insecureSkipVerify bool) *HTTPSKu
 	}
 	return &HTTPSKubeletClient{
 		httpClient: &http.Client{
-			Timeout:   90 * time.Second,
-			Transport: telemetry.NewTracingTransport("kubelet-checkpoint-client", baseTr),
+			Timeout:       90 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			Transport:     telemetry.NewTracingTransport("kubelet-checkpoint-client", baseTr),
 		},
 		bearerToken: bearerToken,
-		tokenPath:   "/var/run/secrets/kubernetes.io/serviceaccount/token",
-	}
+		tokenPath:   serviceAccountDir + "/token",
+	}, nil
 }
 
 type kubeletCheckpointResp struct {
@@ -71,8 +102,8 @@ func (c *HTTPSKubeletClient) CheckpointContainer(
 	var retErr error
 	defer func() { telemetry.EndSpan(span, retErr) }()
 
-	urlStr := fmt.Sprintf("https://%s:%d/checkpoint/%s/%s/%s?timeout=%d",
-		nodeIP, kubeletPort, namespace, podName, containerName, timeoutSec)
+	urlStr := fmt.Sprintf("https://%s/checkpoint/%s/%s/%s?timeout=%d",
+		net.JoinHostPort(nodeIP, strconv.Itoa(kubeletPort)), url.PathEscape(namespace), url.PathEscape(podName), url.PathEscape(containerName), timeoutSec)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, nil)
 	if err != nil {
 		retErr = err
@@ -90,13 +121,24 @@ func (c *HTTPSKubeletClient) CheckpointContainer(
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
+	if err != nil {
+		retErr = err
+		return nil, err
+	}
+	if len(body) > 64<<10 {
+		retErr = errors.New("kubelet checkpoint response exceeds 64 KiB")
+		return nil, retErr
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		retErr = fmt.Errorf("kubelet checkpoint status %d: %s", resp.StatusCode, string(body))
 		return nil, retErr
 	}
 	var parsed kubeletCheckpointResp
-	_ = json.Unmarshal(body, &parsed)
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		retErr = fmt.Errorf("parse kubelet checkpoint response: %w", err)
+		return nil, retErr
+	}
 	return parsed.Items, nil
 }
 
@@ -105,7 +147,7 @@ func (c *HTTPSKubeletClient) resolveToken() string {
 		return c.bearerToken
 	}
 	if b, err := os.ReadFile(c.tokenPath); err == nil {
-		return string(b)
+		return strings.TrimSpace(string(b))
 	}
 	return ""
 }

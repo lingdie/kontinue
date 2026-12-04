@@ -12,10 +12,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/config"
 	"github.com/kontinue-sh/kontinue/internal/node/arena"
 	"github.com/kontinue-sh/kontinue/internal/node/hydrator"
 	"github.com/kontinue-sh/kontinue/internal/node/p2p"
 	"github.com/kontinue-sh/kontinue/internal/node/probe"
+	"github.com/kontinue-sh/kontinue/internal/noderpc"
 	"github.com/kontinue-sh/kontinue/internal/store"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/storage"
@@ -27,6 +29,7 @@ import (
 
 func main() {
 	var (
+		rpcInsecure   = flag.Bool("node-rpc-insecure", false, "Use plaintext node RPC for local development")
 		nodeID        = flag.String("node-id", os.Getenv("NODE_NAME"), "Kubernetes Node name")
 		nodeIP        = flag.String("node-ip", os.Getenv("NODE_IP"), "Node routable IP")
 		grpcListen    = flag.String("grpc-listen", ":9090", "NodeControl & P2P gRPC listen address")
@@ -40,8 +43,8 @@ func main() {
 		volumeRoot    = flag.String("volume-root-dir", "/var/lib/kontinue-volumes", "Persistent volume root shared by sandbox executions")
 		arenaHelper   = flag.String("arena-helper", "/usr/local/bin/kontinue-arena-helper", "Path to Rust kontinue-arena-helper binary")
 		runscWrapper  = flag.String("runsc-bin", "/usr/local/bin/kontinue-runsc", "Path to Rust kontinue-runsc wrapper")
-		redisAddr     = flag.String("redis-addr", os.Getenv("REDIS_ADDR"), "Redis address (empty uses in-memory catalog)")
-		casURL        = flag.String("cas-url", os.Getenv("CAS_HTTP_URL"), "S3/MinIO HTTP base URL (empty uses local FS CAS)")
+		redisAddr     = config.EnvString(flag.CommandLine, "redis-addr", "Redis host:port or connection URL (REDIS_URL, REDIS_ADDR)", "REDIS_URL", "REDIS_ADDR")
+		casURL        = config.EnvString(flag.CommandLine, "cas-url", "S3/MinIO HTTP base URL (empty uses local FS CAS)", "CAS_HTTP_URL")
 		localCASRoot  = flag.String("local-cas-fallback", "/var/lib/kontinue-arena/remote-cas", "Fallback shared CAS directory")
 	)
 	flag.Parse()
@@ -57,6 +60,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	nodeRPC, err := noderpc.Load(noderpc.Worker, *nodeID, *rpcInsecure)
+	if err != nil {
+		log.Fatalf("configure node RPC: %v", err)
+	}
 	prov, err := telemetry.Setup(ctx, telemetry.Config{
 		ServiceName: "kontinued",
 		NodeID:      *nodeID,
@@ -66,24 +73,28 @@ func main() {
 	}
 	defer func() { _ = prov.Shutdown(context.Background()) }()
 
-	var casBackend storage.Backend
-	if *casURL != "" {
-		casBackend = storage.NewHTTPObjectStoreBackend(*casURL, os.Getenv("CAS_AUTH_TOKEN"), nil)
-	} else {
-		casBackend, err = storage.NewLocalFSBackend(*localCASRoot)
-		if err != nil {
-			log.Fatalf("init local CAS: %v", err)
-		}
+	casBackend, err := storage.OpenBackend(ctx, *casURL, *localCASRoot)
+	if err != nil {
+		log.Fatalf("configure snapshot storage: %v", err)
 	}
 
 	var catalog store.RuntimeCatalog
 	if *redisAddr != "" {
-		catalog = store.NewRedisRuntimeCatalog(*redisAddr, os.Getenv("REDIS_PASSWORD"), 0)
+		rd, err := store.OpenRedisRuntimeCatalog(*redisAddr)
+		if err != nil {
+			log.Fatalf("configure Redis: %v", err)
+		}
+		defer rd.Close()
+		catalog = rd
 	} else {
 		catalog = store.NewMemoryRuntimeCatalog()
 	}
 
-	advertiseGRPC := *nodeIP + *grpcListen
+	_, port, err := net.SplitHostPort(*grpcListen)
+	if err != nil {
+		log.Fatalf("parse node RPC listen address: %v", err)
+	}
+	advertiseGRPC := net.JoinHostPort(*nodeIP, port)
 	scratch := filepath.Join(*l2Dir, "scratch")
 	lock, err := hydrator.LockNodeState(scratch)
 	if err != nil {
@@ -91,6 +102,7 @@ func main() {
 	}
 	defer lock.Close()
 	arenaMgr, err := arena.NewManager(arena.ManagerConfig{
+		NodeRPC:         nodeRPC,
 		NodeID:          *nodeID,
 		P2PAddr:         advertiseGRPC,
 		L1TmpfsDir:      *l1Dir,
@@ -150,10 +162,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("listen gRPC %s: %v", *grpcListen, err)
 	}
-	grpcSrv := grpc.NewServer(
+	rpcOptions := append(nodeRPC.ServerOptions(),
 		grpc.UnaryInterceptor(telemetry.UnaryServerInterceptor("kontinued")),
 		grpc.StreamInterceptor(telemetry.StreamServerInterceptor("kontinued")),
 	)
+	grpcSrv := grpc.NewServer(rpcOptions...)
 	protocol.RegisterNodeControlServer(grpcSrv, svc)
 	protocol.RegisterNodeArenaP2PServer(grpcSrv, p2p.NewServer(arenaMgr))
 

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aws/smithy-go/encoding/httpbinding"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 )
 
@@ -236,16 +237,13 @@ func (b *LocalFSBackend) ListLocalChunkHashes() ([]string, error) {
 type HTTPObjectStoreBackend struct {
 	baseURL string
 	token   string
+	s3      *s3Auth
 	client  *http.Client
 }
 
 func NewHTTPObjectStoreBackend(baseURL, bearerToken string, client *http.Client) *HTTPObjectStoreBackend {
 	if client == nil {
-		var tr http.RoundTripper = http.DefaultTransport
-		if protocol.DefaultHTTPTransportWrapper != nil {
-			tr = protocol.DefaultHTTPTransportWrapper("cas-http-client", tr)
-		}
-		client = &http.Client{Timeout: 60 * time.Second, Transport: tr}
+		client = newCASClient(http.DefaultTransport)
 	}
 	return &HTTPObjectStoreBackend{
 		baseURL: strings.TrimRight(baseURL, "/"),
@@ -255,13 +253,22 @@ func NewHTTPObjectStoreBackend(baseURL, bearerToken string, client *http.Client)
 }
 
 func (h *HTTPObjectStoreBackend) urlFor(key string) string {
-	return h.baseURL + "/" + strings.TrimLeft(key, "/")
+	return h.baseURL + "/" + httpbinding.EscapePath(strings.TrimLeft(key, "/"), false)
 }
 
-func (h *HTTPObjectStoreBackend) authorize(req *http.Request) {
+func (h *HTTPObjectStoreBackend) do(req *http.Request) (*http.Response, error) {
+	if h.s3 != nil {
+		if err := h.s3.sign(req); err != nil {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return nil, err
+		}
+	}
 	if h.token != "" {
 		req.Header.Set("Authorization", "Bearer "+h.token)
 	}
+	return h.client.Do(req)
 }
 
 func (h *HTTPObjectStoreBackend) ManifestURI(snapshotID string) string {
@@ -298,8 +305,7 @@ func (h *HTTPObjectStoreBackend) HasBlob(ctx context.Context, key string) (bool,
 	if err != nil {
 		return false, err
 	}
-	h.authorize(req)
-	resp, err := h.client.Do(req)
+	resp, err := h.do(req)
 	if err != nil {
 		return false, err
 	}
@@ -321,8 +327,7 @@ func (h *HTTPObjectStoreBackend) PutBlob(ctx context.Context, key string, r io.R
 	if size >= 0 {
 		req.ContentLength = size
 	}
-	h.authorize(req)
-	resp, err := h.client.Do(req)
+	resp, err := h.do(req)
 	if err != nil {
 		return err
 	}
@@ -339,8 +344,7 @@ func (h *HTTPObjectStoreBackend) OpenBlob(ctx context.Context, key string) (io.R
 	if err != nil {
 		return nil, err
 	}
-	h.authorize(req)
-	resp, err := h.client.Do(req)
+	resp, err := h.do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -372,9 +376,8 @@ func (h *HTTPObjectStoreBackend) GetBlobRange(ctx context.Context, key string, o
 	if err != nil {
 		return nil, err
 	}
-	h.authorize(req)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
-	resp, err := h.client.Do(req)
+	resp, err := h.do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -404,8 +407,7 @@ func (h *HTTPObjectStoreBackend) DeleteBlob(ctx context.Context, key string) err
 	if err != nil {
 		return err
 	}
-	h.authorize(req)
-	resp, err := h.client.Do(req)
+	resp, err := h.do(req)
 	if err != nil {
 		return err
 	}

@@ -126,7 +126,7 @@ After=containerd.service
 Requires=containerd.service
 
 [Service]
-ExecStart=/usr/local/bin/kontinue-cri-shim --listen-sock=/run/kontinue/cri.sock --upstream-sock=/run/containerd/containerd.sock --node-grpc=127.0.0.1:9090 --admin-sock=/run/kontinue/cri-shim-admin.sock
+ExecStart=/usr/local/bin/kontinue-cri-shim --listen-sock=/run/kontinue/cri.sock --upstream-sock=/run/containerd/containerd.sock --node-rpc-insecure=true --node-grpc=127.0.0.1:9090 --admin-sock=/run/kontinue/cri-shim-admin.sock
 Restart=always
 RestartSec=1
 

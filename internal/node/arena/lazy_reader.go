@@ -11,13 +11,13 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/kontinue-sh/kontinue/internal/noderpc"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/storage"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
 	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	"lukechampine.com/blake3"
 )
 
@@ -50,6 +50,7 @@ type LazyPageReader struct {
 }
 
 type LazyReaderOptions struct {
+	NodeRPC        *noderpc.Identity
 	Manifest       *protocol.SnapshotManifest
 	LocalCASDir    string
 	BackingFile    string
@@ -89,9 +90,14 @@ func NewLazyPageReader(opts LazyReaderOptions) (*LazyPageReader, error) {
 		}
 	}
 
-	if opts.OriginPeerAddr != "" {
+	if opts.OriginPeerAddr != "" && (opts.NodeRPC == nil || opts.Manifest.OriginNodeID != "") {
+		creds, err := opts.NodeRPC.ClientCredentials(opts.Manifest.OriginNodeID)
+		if err != nil {
+			_ = r.Close()
+			return nil, err
+		}
 		if cc, dialErr := grpc.NewClient(opts.OriginPeerAddr,
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithTransportCredentials(creds),
 			grpc.WithUnaryInterceptor(telemetry.UnaryClientInterceptor("arena-lazy-p2p")),
 			grpc.WithStreamInterceptor(telemetry.StreamClientInterceptor("arena-lazy-p2p")),
 		); dialErr == nil {

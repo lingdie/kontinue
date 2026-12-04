@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/config"
 	"github.com/kontinue-sh/kontinue/internal/gateway"
 	"github.com/kontinue-sh/kontinue/internal/store"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
@@ -19,7 +20,7 @@ func main() {
 	var (
 		listenAddr = flag.String("listen", ":8080", "Edge HTTP/WebSocket proxy listen address")
 		apiURL     = flag.String("apiserver-url", getEnv("KONTINUE_APISERVER_URL", "http://127.0.0.1:8081"), "Kontinue API Server base URL")
-		redisAddr  = flag.String("redis-addr", os.Getenv("REDIS_ADDR"), "Redis address")
+		redisAddr  = config.EnvString(flag.CommandLine, "redis-addr", "Redis host:port or connection URL (REDIS_URL, REDIS_ADDR)", "REDIS_URL", "REDIS_ADDR")
 		baseDomain = flag.String("base-domain", getEnv("KONTINUE_BASE_DOMAIN", "sandbox.local"), "Wildcard sandbox domain")
 	)
 	flag.Parse()
@@ -35,7 +36,10 @@ func main() {
 
 	var catalog store.RuntimeCatalog
 	if *redisAddr != "" {
-		rd := store.NewRedisRuntimeCatalog(*redisAddr, os.Getenv("REDIS_PASSWORD"), 0)
+		rd, err := store.OpenRedisRuntimeCatalog(*redisAddr)
+		if err != nil {
+			log.Fatalf("configure Redis: %v", err)
+		}
 		defer rd.Close()
 		catalog = rd
 	} else {

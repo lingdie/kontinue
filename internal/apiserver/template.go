@@ -171,7 +171,7 @@ func (s *Server) advanceTemplateBuild(ctx context.Context, t *store.TemplateReco
 			if err := s.cfg.Catalog.FinishReservation(ctx, b.LifecycleID, false); err != nil {
 				return nil, err
 			}
-			nc, err := s.nodeClient(ctx, b.Slot.NodeGRPCAddr)
+			nc, err := s.nodeClient(ctx, b.Slot.NodeID, b.Slot.NodeGRPCAddr)
 			if err != nil {
 				return nil, err
 			}
@@ -217,7 +217,7 @@ func (s *Server) advanceTemplateBuild(ctx context.Context, t *store.TemplateReco
 			t.Phase = "Releasing"
 			appendTemplateLog(t, "snapshot captured")
 		case "Releasing":
-			nc, err := s.nodeClient(ctx, b.Slot.NodeGRPCAddr)
+			nc, err := s.nodeClient(ctx, b.Slot.NodeID, b.Slot.NodeGRPCAddr)
 			if err != nil {
 				return nil, err
 			}

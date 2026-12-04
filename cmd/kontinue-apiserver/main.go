@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"github.com/kontinue-sh/kontinue/internal/apiserver"
+	"github.com/kontinue-sh/kontinue/internal/config"
+	"github.com/kontinue-sh/kontinue/internal/noderpc"
 	"github.com/kontinue-sh/kontinue/internal/store"
 	"github.com/kontinue-sh/kontinue/pkg/storage"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
@@ -20,17 +23,19 @@ import (
 
 func main() {
 	var (
+		rpcInsecure     = flag.Bool("node-rpc-insecure", false, "Use plaintext node RPC for local development")
 		keyFile         = flag.String("tenant-keys-file", os.Getenv("KONTINUE_TENANT_KEYS_FILE"), "JSON file mapping tenants to bearer credentials")
 		listenAddr      = flag.String("listen", ":8081", "HTTP API listen address")
-		pgDSN           = flag.String("postgres-dsn", os.Getenv("POSTGRES_DSN"), "PostgreSQL connection string (empty uses in-memory store)")
-		redisAddr       = flag.String("redis-addr", os.Getenv("REDIS_ADDR"), "Redis address (empty uses in-memory catalog)")
+		pgDSN           = config.EnvString(flag.CommandLine, "postgres-dsn", "PostgreSQL DSN (POSTGRES_DSN, empty uses in-memory metadata)", "POSTGRES_DSN")
+		redisAddr       = config.EnvString(flag.CommandLine, "redis-addr", "Redis host:port or connection URL (REDIS_URL, REDIS_ADDR)", "REDIS_URL", "REDIS_ADDR")
 		namespace       = flag.String("carrier-namespace", "default", "Namespace hosting pre-warmed Carrier Pods")
 		carrierImg      = flag.String("carrier-image", "kontinue/carrier:dev", "Placeholder container image for Carrier Pods")
 		minIdleSlots    = flag.Int("min-idle-slots", 4, "Minimum pre-warmed Carrier Pods maintained per node")
 		idleBurstBuffer = flag.Int("idle-burst-buffer", 2, "Extra idle Carrier Pods above min-idle maintained asynchronously")
 		coldBurstExtra  = flag.Int("cold-burst-extra", 1, "Extra Carrier Pods created on each cold allocate")
-		kubeletInsec    = flag.Bool("kubelet-insecure-tls", true, "Skip Kubelet :10250 TLS cert verification in dev/Kind clusters")
-		casURL          = flag.String("cas-url", os.Getenv("CAS_HTTP_URL"), "CAS HTTP base URL for physical snapshot GC")
+		kubeletInsec    = flag.Bool("kubelet-insecure-tls", false, "Skip Kubelet :10250 TLS cert verification in dev/Kind clusters")
+		kubeletCA       = flag.String("kubelet-ca-file", os.Getenv("KUBELET_CA_FILE"), "Trusted PEM CA bundle for kubelet serving certificates")
+		casURL          = config.EnvString(flag.CommandLine, "cas-url", "CAS HTTP base URL for physical snapshot GC", "CAS_HTTP_URL")
 		localCASRoot    = flag.String("local-cas-fallback", os.Getenv("LOCAL_CAS_ROOT"), "Local/shared CAS root for physical GC")
 	)
 	flag.Parse()
@@ -38,6 +43,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	nodeRPC, err := noderpc.Load(noderpc.API, "", *rpcInsecure)
+	if err != nil {
+		log.Fatalf("configure node RPC: %v", err)
+	}
 	prov, err := telemetry.Setup(ctx, telemetry.Config{ServiceName: "kontinue-apiserver"})
 	if err != nil {
 		log.Fatalf("telemetry setup: %v", err)
@@ -61,7 +70,10 @@ func main() {
 
 	var catalog store.RuntimeCatalog
 	if *redisAddr != "" {
-		rd := store.NewRedisRuntimeCatalog(*redisAddr, os.Getenv("REDIS_PASSWORD"), 0)
+		rd, err := store.OpenRedisRuntimeCatalog(*redisAddr)
+		if err != nil {
+			log.Fatalf("configure Redis: %v", err)
+		}
 		defer rd.Close()
 		catalog = rd
 	} else {
@@ -72,7 +84,12 @@ func main() {
 	if kCfg, kErr := rest.InClusterConfig(); kErr == nil {
 		kCfg.QPS = 200
 		kCfg.Burst = 400
-		kubeClient, _ = kubernetes.NewForConfig(kCfg)
+		kubeClient, err = kubernetes.NewForConfig(kCfg)
+		if err != nil {
+			log.Fatalf("configure Kubernetes client: %v", err)
+		}
+	} else if !errors.Is(kErr, rest.ErrNotInCluster) {
+		log.Fatalf("load Kubernetes service account: %v", kErr)
 	}
 
 	replenisher := apiserver.NewCarrierPoolReplenisher(kubeClient, catalog, apiserver.ReplenisherConfig{
@@ -85,13 +102,9 @@ func main() {
 	})
 	replenisher.Start(ctx)
 
-	var casBackend storage.Backend
-	if *casURL != "" {
-		casBackend = storage.NewHTTPObjectStoreBackend(*casURL, os.Getenv("CAS_AUTH_TOKEN"), nil)
-	} else if *localCASRoot != "" {
-		if b, bErr := storage.NewLocalFSBackend(*localCASRoot); bErr == nil {
-			casBackend = b
-		}
+	casBackend, err := storage.OpenBackend(ctx, *casURL, *localCASRoot)
+	if err != nil {
+		log.Fatalf("configure snapshot storage: %v", err)
 	}
 
 	var keys apiserver.TenantKeys
@@ -101,8 +114,12 @@ func main() {
 			log.Fatalf("load tenant credentials: %v", err)
 		}
 	}
-	kubelet := apiserver.NewHTTPSKubeletClient(os.Getenv("KUBELET_BEARER_TOKEN"), *kubeletInsec)
+	kubelet, err := apiserver.NewHTTPSKubeletClient(os.Getenv("KUBELET_BEARER_TOKEN"), *kubeletCA, *kubeletInsec)
+	if err != nil {
+		log.Fatalf("configure kubelet checkpoint TLS: %v", err)
+	}
 	srv := apiserver.NewServer(apiserver.ServerConfig{
+		NodeRPC:    nodeRPC,
 		TraceToken: os.Getenv("KONTINUE_TRACE_TOKEN"), TenantKeys: keys, FileURLSecret: os.Getenv("KONTINUE_FILE_URL_SECRET"), Meta: metaStore,
 		Catalog:     catalog,
 		Replenisher: replenisher,

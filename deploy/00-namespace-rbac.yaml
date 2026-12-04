@@ -15,19 +15,40 @@ metadata:
   namespace: kontinue-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kontinue-carrier-manager
+  namespace: kontinue-sandboxes
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kontinue-carrier-manager
+  namespace: kontinue-sandboxes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kontinue-carrier-manager
+subjects:
+  - kind: ServiceAccount
+    name: kontinue-apiserver
+    namespace: kontinue-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: kontinue-apiserver-role
 rules:
-  # Required to invoke native Kubelet POST https://<node>:10250/checkpoint/{ns}/{pod}/{ctr}
-  # (v1.30+ uses nodes/proxy; v1.32+/v1.37 fine-grained Kubelet authZ checks nodes/checkpoint)
   - apiGroups: [""]
-    resources: ["nodes", "nodes/proxy", "nodes/checkpoint"]
-    verbs: ["get", "list", "watch", "create"]
-  # Required for background async CarrierPoolReplenisher
+    resources: ["nodes"]
+    verbs: ["get"]
   - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["get", "list", "watch", "create", "delete"]
+    resources: ["nodes/checkpoint"]
+    verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

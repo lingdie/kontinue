@@ -806,6 +806,16 @@ func (c *MemoryRuntimeCatalog) FinishReservation(_ context.Context, life string,
 	return nil
 }
 
+func (c *MemoryRuntimeCatalog) LookupReservation(_ context.Context, life string) (*SlotReservation, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r, ok := c.reservations[life]
+	if !ok {
+		return nil, nil
+	}
+	return &r, nil
+}
+
 func (c *MemoryRuntimeCatalog) ReserveIdleSlot(_ context.Context, nodeID, tier, life string, cold bool) (*SlotReservation, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

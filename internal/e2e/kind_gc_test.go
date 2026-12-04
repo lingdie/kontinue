@@ -47,18 +47,50 @@ func TestKindSnapshotGC(t *testing.T) {
 		t.Helper()
 		return kube(query, "exec", "-i", "deploy/kontinue-postgres", "--", "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-U", "kontinue", "-d", "kontinue")
 	}
-	ip := kube("", "get", "svc", "kontinue-minio", "-o", "jsonpath={.spec.clusterIP}")
-	prefix := "http://" + ip + ":9000/kontinue/"
-	object := func(method, key, data string) string {
-		t.Helper()
-		args := []string{"exec", "-i", cluster + "-control-plane", "curl", "--max-time", "8", "-sS", "-X", method, "-o", "/dev/null", "-w", "%{http_code}"}
-		if method == "HEAD" {
-			args = append(args, "--head")
+	var object func(method, key, data string) string
+	if endpoint := os.Getenv("KONTINUE_GC_CAS_URL"); endpoint != "" {
+		b, err := storage.OpenBackend(t.Context(), endpoint, "")
+		if err != nil {
+			t.Fatal(err)
 		}
-		if method == "PUT" {
-			args = append(args, "--data-binary", "@-")
+		object = func(method, key, data string) string {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			var err error
+			switch method {
+			case "HEAD":
+				var exists bool
+				exists, err = b.HasBlob(ctx, key)
+				if !exists && err == nil {
+					return "404"
+				}
+			case "PUT":
+				err = b.PutBlob(ctx, key, strings.NewReader(data), int64(len(data)))
+			case "DELETE":
+				err = b.DeleteBlob(ctx, key)
+			default:
+				t.Fatalf("unexpected object method %s", method)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			return "200"
 		}
-		return command(data, "docker", append(args, prefix+key)...)
+	} else {
+		ip := kube("", "get", "svc", "kontinue-minio", "-o", "jsonpath={.spec.clusterIP}")
+		prefix := "http://" + ip + ":9000/kontinue/"
+		object = func(method, key, data string) string {
+			t.Helper()
+			args := []string{"exec", "-i", cluster + "-control-plane", "curl", "--max-time", "8", "-sS", "-X", method, "-o", "/dev/null", "-w", "%{http_code}"}
+			if method == "HEAD" {
+				args = append(args, "--head")
+			}
+			if method == "PUT" {
+				args = append(args, "--data-binary", "@-")
+			}
+			return command(data, "docker", append(args, prefix+key)...)
+		}
 	}
 	waitFor := func(condition string, check func() bool) {
 		t.Helper()

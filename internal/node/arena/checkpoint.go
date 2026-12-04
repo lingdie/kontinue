@@ -185,14 +185,12 @@ func (m *Manager) verifyRemoteCheckpointBlob(ctx context.Context, blob checkpoin
 		}
 		return nil
 	}
-	data, err := m.cfg.RemoteStore.GetBlob(ctx, blob.key)
+	source, err := storage.OpenBlob(ctx, m.cfg.RemoteStore, blob.key)
 	if err != nil {
 		return err
 	}
-	if int64(len(data)) != blob.size || fmt.Sprintf("%x", blake3.Sum256(data)) != blob.hash {
-		return fmt.Errorf("checkpoint blob %s does not match the staged manifest", blob.key)
-	}
-	return nil
+	defer source.Close()
+	return copyVerifiedCheckpointBlob(io.Discard, source, blob)
 }
 
 func verifyLocalCheckpointBlob(path string, blob checkpointBlob) error {
@@ -201,13 +199,23 @@ func verifyLocalCheckpointBlob(path string, blob checkpointBlob) error {
 		return err
 	}
 	defer f.Close()
-	hash := blake3.New(32, nil)
-	n, err := io.Copy(hash, f)
-	if err != nil {
-		return err
+	return copyVerifiedCheckpointBlob(io.Discard, f, blob)
+}
+
+func copyVerifiedCheckpointBlob(dst io.Writer, src io.Reader, blob checkpointBlob) error {
+	if blob.size < 0 || len(blob.hash) != 64 {
+		return fmt.Errorf("invalid checkpoint metadata for %s", blob.key)
 	}
-	if n != blob.size || fmt.Sprintf("%x", hash.Sum(nil)) != blob.hash {
+	hash := blake3.New(32, nil)
+	if _, err := io.CopyN(io.MultiWriter(dst, hash), src, blob.size); err != nil {
+		return fmt.Errorf("read checkpoint blob %s: %w", blob.key, err)
+	}
+	_, end := io.CopyN(io.Discard, src, 1)
+	if end == nil || fmt.Sprintf("%x", hash.Sum(nil)) != blob.hash {
 		return fmt.Errorf("checkpoint blob %s does not match the staged manifest", blob.key)
+	}
+	if !errors.Is(end, io.EOF) {
+		return end
 	}
 	return nil
 }

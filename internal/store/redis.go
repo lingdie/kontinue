@@ -186,6 +186,25 @@ func (c *RedisRuntimeCatalog) ClaimIdleSlot(ctx context.Context, nodeID, tier st
 	return &r.Slot, nil
 }
 
+// LookupReservation replays an existing assignment without consuming new capacity.
+func (c *RedisRuntimeCatalog) LookupReservation(ctx context.Context, life string) (*SlotReservation, error) {
+	if life == "" {
+		return nil, nil
+	}
+	raw, err := c.rdb.Get(ctx, "kt:placement:"+life).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var reservation SlotReservation
+	if err := json.Unmarshal(raw, &reservation); err != nil {
+		return nil, err
+	}
+	return &reservation, nil
+}
+
 func (c *RedisRuntimeCatalog) ReserveIdleSlot(ctx context.Context, nodeID, tier, life string, cold bool) (*SlotReservation, error) {
 	if tier == "" {
 		tier = protocol.DefaultCarrierTier

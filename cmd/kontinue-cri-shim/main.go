@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/kontinue-sh/kontinue/internal/crishim"
+	"github.com/kontinue-sh/kontinue/internal/noderpc"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
 	"google.golang.org/grpc"
@@ -21,13 +22,26 @@ import (
 
 func main() {
 	var (
+		rpcInsecure  = flag.Bool("node-rpc-insecure", false, "Use plaintext node RPC for local development")
 		listenSock   = flag.String("listen-sock", "/run/kontinue/cri.sock", "CRI Unix socket exposed to Kubelet")
 		upstreamSock = flag.String("upstream-sock", "/run/containerd/containerd.sock", "Upstream containerd CRI Unix socket")
+		nodeID       = flag.String("node-id", os.Getenv("NODE_NAME"), "Kubernetes node name (defaults to hostname)")
 		nodeGRPCAddr = flag.String("node-grpc", "127.0.0.1:9090", "Local kontinued NodeControlService gRPC address")
 		adminSock    = flag.String("admin-sock", "/run/kontinue/cri-shim-admin.sock", "Local Unix socket for SlotMapper updates")
 	)
 	flag.Parse()
 
+	if *nodeID == "" {
+		*nodeID, _ = os.Hostname()
+	}
+	nodeRPC, err := noderpc.Load(noderpc.Shim, *nodeID, *rpcInsecure)
+	if err != nil {
+		log.Fatalf("configure node RPC: %v", err)
+	}
+	nodeCreds, err := nodeRPC.ClientCredentials(*nodeID)
+	if err != nil {
+		log.Fatalf("configure local worker identity: %v", err)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -44,7 +58,7 @@ func main() {
 	defer upstreamConn.Close()
 
 	nodeConn, err := grpc.NewClient(*nodeGRPCAddr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(nodeCreds),
 		grpc.WithUnaryInterceptor(telemetry.UnaryClientInterceptor("kontinue-cri-shim")),
 	)
 	if err != nil {

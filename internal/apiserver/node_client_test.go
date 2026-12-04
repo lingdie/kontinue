@@ -17,16 +17,16 @@ func TestAssignedWorkerCanReconnectOnTheSameAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listen.Close()
-	api := &Server{nodeConns: make(map[string]*grpc.ClientConn)}
+	api := &Server{nodeConns: make(map[workerEndpoint]*grpc.ClientConn)}
 	address := listen.Addr().String()
-	conn, err := api.nodeConnection(address)
+	conn, err := api.nodeConnection("worker", address)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
 	// The address is valid, but the replacement worker cannot serve RPC yet.
 	unavailable, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	_, err = api.nodeClient(unavailable, address)
+	_, err = api.nodeClient(unavailable, "worker", address)
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("returned before the worker was ready: %v", err)
@@ -37,7 +37,7 @@ func TestAssignedWorkerCanReconnectOnTheSameAddress(t *testing.T) {
 	go func() { _ = worker.Serve(listen) }()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := api.nodeClient(ctx, address); err != nil {
+	if _, err := api.nodeClient(ctx, "worker", address); err != nil {
 		t.Fatal(err)
 	}
 	if conn.GetState() != connectivity.Ready {

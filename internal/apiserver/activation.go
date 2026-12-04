@@ -164,7 +164,7 @@ func (s *Server) advanceActivation(ctx context.Context, sb *store.SandboxRecord,
 			return nil, err
 		}
 	}
-	node, err := s.nodeClient(ctx, p.Slot.NodeGRPCAddr)
+	node, err := s.nodeClient(ctx, p.Slot.NodeID, p.Slot.NodeGRPCAddr)
 	if err != nil {
 		return nil, err
 	}

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/noderpc"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/storage"
 	"github.com/kontinue-sh/kontinue/pkg/telemetry"
@@ -96,6 +97,7 @@ func fallbackMaterializeDir(ctx context.Context, dir string, ckptBytes, metaByte
 }
 
 type ManagerConfig struct {
+	NodeRPC         *noderpc.Identity
 	NodeID          string
 	P2PAddr         string
 	L1TmpfsDir      string
@@ -459,7 +461,15 @@ func (m *Manager) PrewarmToL1Tmpfs(ctx context.Context, mf *protocol.SnapshotMan
 
 	key := pinPath(m.cfg.L1TmpfsDir, mf)
 	value, err, _ := m.pins.Do(key, func() (any, error) {
-		if _, err := os.Stat(key); errors.Is(err, os.ErrNotExist) {
+		_, statErr := os.Stat(key)
+		if statErr == nil && verifyPinnedCore(key, mf) != nil {
+			// Existing views hold hardlinks and keep their own file references.
+			if err := os.RemoveAll(key); err != nil {
+				return "", err
+			}
+			statErr = os.ErrNotExist
+		}
+		if errors.Is(statErr, os.ErrNotExist) {
 			tmp, err := os.MkdirTemp(m.cfg.L1TmpfsDir, ".pin-")
 			if err != nil {
 				return "", err
@@ -470,7 +480,7 @@ func (m *Manager) PrewarmToL1Tmpfs(ctx context.Context, mf *protocol.SnapshotMan
 				return "", err
 			}
 			// Place the sparse backing file on tmpfs so materialization can link it.
-			reader, err := NewLazyPageReader(LazyReaderOptions{Manifest: mf, LocalCASDir: m.cfg.L2CASDir, BackingFile: filepath.Join(tmp, "backing"), RemoteStore: m.cfg.RemoteStore, OriginPeerAddr: mf.OriginPeerAddr})
+			reader, err := NewLazyPageReader(LazyReaderOptions{Manifest: mf, LocalCASDir: m.cfg.L2CASDir, BackingFile: filepath.Join(tmp, "backing"), RemoteStore: m.cfg.RemoteStore, NodeRPC: m.cfg.NodeRPC, OriginPeerAddr: mf.OriginPeerAddr})
 			if err != nil {
 				return "", err
 			}
@@ -482,8 +492,8 @@ func (m *Manager) PrewarmToL1Tmpfs(ctx context.Context, mf *protocol.SnapshotMan
 			if err = os.Rename(tmp, key); err != nil {
 				return "", err
 			}
-		} else if err != nil {
-			return "", err
+		} else if statErr != nil {
+			return "", statErr
 		}
 		m.mu.Lock()
 		m.l1Pinned[mf.SnapshotID] = key
@@ -494,6 +504,32 @@ func (m *Manager) PrewarmToL1Tmpfs(ctx context.Context, mf *protocol.SnapshotMan
 		return "", err
 	}
 	return value.(string), nil
+}
+
+func verifyPinnedCore(dir string, mf *protocol.SnapshotManifest) error {
+	for _, blob := range []checkpointBlob{
+		{key: protocol.GVisorCheckpointImg, hash: mf.CheckpointImgHash, size: mf.CheckpointImgSize},
+		{key: protocol.GVisorPagesMetaImg, hash: mf.PagesMetaImgHash, size: mf.PagesMetaImgSize},
+	} {
+		if blob.size == 0 && !mf.IncludeMemory && blob.hash == "" {
+			continue
+		}
+		err := verifyLocalCheckpointBlob(filepath.Join(dir, blob.key), blob)
+		if errors.Is(err, os.ErrNotExist) && blob.size == 0 && blob.hash == fmt.Sprintf("%x", blake3.Sum256(nil)) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+	pages, err := os.Stat(filepath.Join(dir, protocol.GVisorPagesImg))
+	if err != nil {
+		return err
+	}
+	if !pages.Mode().IsRegular() || pages.Size() != mf.PagesImgTotalSize {
+		return fmt.Errorf("pinned page image does not match manifest %s", mf.SnapshotID)
+	}
+	return nil
 }
 
 func pinPath(root string, mf *protocol.SnapshotManifest) string {
@@ -543,7 +579,7 @@ func (m *Manager) PrepareRestoreView(ctx context.Context, snapshotID, viewID str
 			return "", "", nil, 0, err
 		}
 		createdViewPath = viewDir
-		if err := cloneDirHardlinks(pin, viewDir); err == nil {
+		if linkErr := cloneDirHardlinks(pin, viewDir); linkErr == nil && verifyPinnedCore(viewDir, mf) == nil {
 			m.trackView(viewDir, &plainDirHandle{dir: viewDir})
 			retainedView = true
 			m.mu.Lock()
@@ -589,6 +625,7 @@ func (m *Manager) PrepareRestoreView(ctx context.Context, snapshotID, viewID str
 		BackingFile:    stagingPages,
 		RemoteStore:    m.cfg.RemoteStore,
 		OriginPeerAddr: peerAddr,
+		NodeRPC:        m.cfg.NodeRPC,
 		TraceAccess:    true,
 	})
 	if rErr != nil {
@@ -717,30 +754,47 @@ func (m *Manager) trackView(path string, closer ViewCloser) {
 }
 
 func (m *Manager) loadCoreArtifacts(ctx context.Context, mf *protocol.SnapshotManifest) ([]byte, []byte, error) {
-	readArt := func(name string) ([]byte, error) {
-		localP := filepath.Join(m.cfg.L2CASDir, "snapshots", mf.SnapshotID, name)
-		if b, err := os.ReadFile(localP); err == nil {
-			return b, nil
-		}
-		if m.cfg.RemoteStore != nil {
-			b, err := m.cfg.RemoteStore.GetBlob(ctx, storage.ArtifactKey(mf.SnapshotID, name))
-			if err == nil {
-				_ = writeAtomicFile(localP, b)
-				return b, nil
-			}
-			return nil, err
-		}
-		return nil, fmt.Errorf("artifact %s missing for snapshot %s", name, mf.SnapshotID)
-	}
-	ckptBytes, err := readArt(protocol.GVisorCheckpointImg)
-	if err != nil && mf.CheckpointImgSize > 0 {
+	checkpoint, err := m.loadCoreArtifact(ctx, mf, protocol.GVisorCheckpointImg, mf.CheckpointImgHash, mf.CheckpointImgSize)
+	if err != nil {
 		return nil, nil, err
 	}
-	metaBytes, err := readArt(protocol.GVisorPagesMetaImg)
-	if err != nil && mf.PagesMetaImgSize > 0 {
+	meta, err := m.loadCoreArtifact(ctx, mf, protocol.GVisorPagesMetaImg, mf.PagesMetaImgHash, mf.PagesMetaImgSize)
+	if err != nil {
 		return nil, nil, err
 	}
-	return ckptBytes, metaBytes, nil
+	return checkpoint, meta, nil
+}
+
+func (m *Manager) loadCoreArtifact(ctx context.Context, mf *protocol.SnapshotManifest, name, hash string, size int64) ([]byte, error) {
+	if !mf.IncludeMemory && hash == "" && size == 0 {
+		return nil, nil
+	}
+	blob := checkpointBlob{key: storage.ArtifactKey(mf.SnapshotID, name), hash: hash, size: size}
+	path := filepath.Join(m.cfg.L2CASDir, blob.key)
+	var data bytes.Buffer
+	f, localErr := os.Open(path)
+	if localErr == nil {
+		localErr = copyVerifiedCheckpointBlob(&data, f, blob)
+		_ = f.Close()
+		if localErr == nil {
+			return data.Bytes(), nil
+		}
+		data.Reset()
+	}
+	if m.cfg.RemoteStore == nil {
+		return nil, localErr
+	}
+	remote, err := storage.OpenBlob(ctx, m.cfg.RemoteStore, blob.key)
+	if err != nil {
+		return nil, errors.Join(localErr, err)
+	}
+	defer remote.Close()
+	if err := copyVerifiedCheckpointBlob(&data, remote, blob); err != nil {
+		return nil, errors.Join(localErr, err)
+	}
+	// A read-only or full cache can still serve the verified remote artifact.
+	_ = writeAtomicFile(path, data.Bytes())
+	return data.Bytes(), nil
 }
 
 // StageFilesystemLayer verifies the artifact before the runtime applies it to its private rootfs.

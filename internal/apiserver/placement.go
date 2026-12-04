@@ -31,9 +31,9 @@ type PlacementDecision struct {
 	ColdFallback bool
 }
 
-// ColdSlotAllocator is invoked only when burst traffic exhausts all pre-warmed Carrier Pod slots in Redis,
-// creating a direct-bound Carrier Pod (pod.Spec.NodeName = nodeID, bypassing kube-scheduler).
+// ColdSlotAllocator checks Kubernetes eligibility and provisions direct-bound Carriers when warm capacity is exhausted.
 type ColdSlotAllocator interface {
+	NodeAvailable(context.Context, string) (bool, error)
 	PendingColdNode(ctx context.Context, tier, lifecycleID string) (string, error)
 	AllocateColdCarrierSlot(ctx context.Context, node protocol.NodeHeartbeat, tier, lifecycleID string, pending bool, wait coldCarrierWait) (*store.SlotReservation, error)
 }
@@ -66,12 +66,11 @@ func (p *PlacementEngine) SelectAndClaimSlot(ctx context.Context, req PlacementR
 	return p.selectAndClaimSlot(ctx, req, nil)
 }
 
-func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementRequest, wait coldCarrierWait) (*PlacementDecision, error) {
+func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementRequest, wait coldCarrierWait) (_ *PlacementDecision, retErr error) {
 	ctx, span := telemetry.StartSpan(ctx, "kontinue-apiserver", "placement.select_and_claim_slot",
 		attribute.String(telemetry.AttrSnapshotID, req.SnapshotID),
 		attribute.String("origin.node_id", req.OriginNodeID),
 	)
-	var retErr error
 	defer func() { telemetry.EndSpan(span, retErr) }()
 
 	if req.Tier == "" {
@@ -83,7 +82,7 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		return nil, err
 	}
 	if len(nodes) == 0 {
-		retErr = fmt.Errorf("no healthy kontinued worker nodes registered")
+		retErr = fmt.Errorf("%w: no healthy kontinued worker nodes registered", store.ErrNoIdleCarrierSlot)
 		return nil, retErr
 	}
 
@@ -139,27 +138,6 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		}
 		return nil
 	})
-	if len(candidates) == 0 && len(fallback) > 0 {
-		if err := checkLayer(); err != nil {
-			return nil, err
-		}
-		candidates = fallback
-	}
-	if len(candidates) == 0 {
-		retErr = fmt.Errorf("%w: no hardware-compatible worker matches the snapshot", store.ErrNoIdleCarrierSlot)
-		return nil, retErr
-	}
-
-	slices.SortFunc(candidates, func(a, b scoredNode) int {
-		if a.score > b.score {
-			return -1
-		}
-		if a.score < b.score {
-			return 1
-		}
-		return 0
-	})
-
 	// A reservation can predate a newly healthy memory-compatible worker.
 	// Keep its original node on replay while preferring full restore for new work.
 	decision := func(reservation *store.SlotReservation) (*PlacementDecision, error) {
@@ -175,50 +153,94 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		span.SetAttributes(attribute.String(telemetry.AttrNodeID, cand.hb.NodeID), attribute.String(telemetry.AttrSlotID, reservation.Slot.SlotID), attribute.String(telemetry.AttrRestoreMode, cand.mode), attribute.Bool("carrier.cold_fallback", reservation.Cold))
 		return &PlacementDecision{Node: cand.hb, Slot: reservation.Slot, RestoreMode: cand.mode, ColdFallback: reservation.Cold}, nil
 	}
-	for _, cand := range candidates {
-		r, err := p.catalog.ReserveIdleSlot(ctx, cand.hb.NodeID, req.Tier, req.LifecycleID, false)
-		if err == nil {
-			return decision(r)
-		}
-		if !errors.Is(err, store.ErrNoIdleCarrierSlot) {
-			return nil, err
-		}
-	}
-	if p.coldAllocator != nil {
-		pendingNode, err := p.coldAllocator.PendingColdNode(ctx, req.Tier, req.LifecycleID)
+	// Cordon applies to new work. A lifecycle with an assignment or an already
+	// submitted cold Pod must finish on its original node, including on replay.
+	if req.LifecycleID != "" && p.coldAllocator != nil {
+		previous, err := p.catalog.LookupReservation(ctx, req.LifecycleID)
 		if err != nil {
-			retErr = err
 			return nil, err
 		}
-		if pendingNode == "" && req.LifecycleID != "" {
-			// The worker can publish a reservation between the last warm-pool
-			// check and reading the pending Pod. Replay it before creating again.
-			r, err := p.catalog.ReserveIdleSlot(ctx, candidates[0].hb.NodeID, req.Tier, req.LifecycleID, false)
-			if err == nil {
-				return decision(r)
-			}
-			if !errors.Is(err, store.ErrNoIdleCarrierSlot) {
-				retErr = err
-				return nil, err
-			}
+		if previous != nil {
+			return decision(previous)
 		}
-		if pendingNode != "" {
-			cand, ok := byNode[pendingNode]
+		pending, err := p.coldAllocator.PendingColdNode(ctx, req.Tier, req.LifecycleID)
+		if err != nil {
+			return nil, err
+		}
+		if pending != "" {
+			cand, ok := byNode[pending]
 			if !ok {
-				return nil, fmt.Errorf("pending Carrier node %s is unavailable or incompatible", pendingNode)
+				return nil, fmt.Errorf("pending Carrier node %s is unavailable or incompatible", pending)
 			}
 			if cand.mode == protocol.RestoreModeFilesystemOnly {
 				if err := checkLayer(); err != nil {
 					return nil, err
 				}
 			}
-			candidates = []scoredNode{cand}
+			r, err := p.coldAllocator.AllocateColdCarrierSlot(ctx, cand.hb, req.Tier, req.LifecycleID, true, wait)
+			if err != nil {
+				return nil, err
+			}
+			return decision(r)
+		}
+	}
+
+	var eligible []scoredNode
+	for _, group := range [][]scoredNode{candidates, fallback} {
+		slices.SortFunc(group, func(a, b scoredNode) int {
+			if a.score > b.score {
+				return -1
+			}
+			if a.score < b.score {
+				return 1
+			}
+			return 0
+		})
+		for _, cand := range group {
+			if p.coldAllocator != nil {
+				available, err := p.coldAllocator.NodeAvailable(ctx, cand.hb.NodeID)
+				if err != nil {
+					return nil, err
+				}
+				if !available {
+					continue
+				}
+			}
+			if cand.mode == protocol.RestoreModeFilesystemOnly {
+				if err := checkLayer(); err != nil {
+					return nil, err
+				}
+			}
+			eligible = append(eligible, cand)
+			r, err := p.catalog.ReserveIdleSlot(ctx, cand.hb.NodeID, req.Tier, req.LifecycleID, false)
+			if err == nil {
+				return decision(r)
+			}
+			if !errors.Is(err, store.ErrNoIdleCarrierSlot) {
+				return nil, err
+			}
+		}
+		if len(eligible) > 0 {
+			break
+		}
+	}
+	if len(eligible) == 0 {
+		return nil, fmt.Errorf("%w: no eligible compatible worker", store.ErrNoIdleCarrierSlot)
+	}
+	if p.coldAllocator != nil {
+		// Discovery can publish the original reservation while checking workers.
+		previous, err := p.catalog.LookupReservation(ctx, req.LifecycleID)
+		if err != nil {
+			return nil, err
+		}
+		if previous != nil {
+			return decision(previous)
 		}
 		// Count both provisioning and queued requests so a burst does not
 		// concentrate its Carrier starts on one compatible worker.
 		p.coldMu.Lock()
-		pick := candidates[0]
-		for _, cand := range candidates {
+		pick := eligible[0]
+		for _, cand := range eligible {
 			if p.coldInFlight[cand.hb.NodeID] < p.coldInFlight[pick.hb.NodeID] {
 				pick = cand
 			}
@@ -226,7 +248,7 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 		nodeID := pick.hb.NodeID
 		p.coldInFlight[nodeID]++
 		p.coldMu.Unlock()
-		r, err := p.coldAllocator.AllocateColdCarrierSlot(ctx, pick.hb, req.Tier, req.LifecycleID, nodeID == pendingNode, wait)
+		r, err := p.coldAllocator.AllocateColdCarrierSlot(ctx, pick.hb, req.Tier, req.LifecycleID, false, wait)
 		p.coldMu.Lock()
 		p.coldInFlight[nodeID]--
 		if p.coldInFlight[nodeID] == 0 {

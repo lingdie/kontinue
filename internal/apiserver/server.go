@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/kontinue-sh/kontinue/internal/health"
+	"github.com/kontinue-sh/kontinue/internal/noderpc"
 	"github.com/kontinue-sh/kontinue/internal/store"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	"github.com/kontinue-sh/kontinue/pkg/storage"
@@ -27,11 +28,11 @@ import (
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
 
 type ServerConfig struct {
+	NodeRPC       *noderpc.Identity
 	TraceToken    string
 	TenantKeys    TenantKeys
 	FileURLSecret string
@@ -56,7 +57,7 @@ type Server struct {
 	ktdClient     *protocol.KtdClient
 	mux           *http.ServeMux
 	nodeConnMu    sync.Mutex
-	nodeConns     map[string]*grpc.ClientConn
+	nodeConns     map[workerEndpoint]*grpc.ClientConn
 	fileURLKey    []byte
 	webhookClient *http.Client
 	webhookWake   chan struct{}
@@ -81,7 +82,7 @@ func NewServer(cfg ServerConfig) *Server {
 		cfg:           cfg,
 		ktdClient:     protocol.NewKtdClient(30 * time.Second),
 		mux:           http.NewServeMux(),
-		nodeConns:     make(map[string]*grpc.ClientConn),
+		nodeConns:     make(map[workerEndpoint]*grpc.ClientConn),
 		fileURLKey:    fileURLKey,
 		webhookWake:   make(chan struct{}, 4),
 		webhookClient: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
@@ -1039,7 +1040,7 @@ func (s *Server) releaseExecution(ctx context.Context, sbx *store.SandboxRecord)
 	if err != nil {
 		return err
 	}
-	nc, err := s.nodeClient(ctx, route.NodeGRPCAddr)
+	nc, err := s.nodeClient(ctx, route.NodeID, route.NodeGRPCAddr)
 	if err != nil {
 		return err
 	}
@@ -1091,7 +1092,7 @@ func (s *Server) publishCheckpoint(ctx context.Context, prep *protocol.PrepareCh
 		return nil, err
 	}
 	defer releaseSnapshots()
-	nodeClient, err := s.nodeClient(ctx, grpcAddr)
+	nodeClient, err := s.nodeClient(ctx, nodeID, grpcAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -1392,7 +1393,7 @@ func (s *Server) releasePendingPlacement(ctx context.Context, sbx *store.Sandbox
 	if p == nil {
 		return nil
 	}
-	node, err := s.nodeClient(ctx, p.Slot.NodeGRPCAddr)
+	node, err := s.nodeClient(ctx, p.Slot.NodeID, p.Slot.NodeGRPCAddr)
 	if err != nil {
 		return err
 	}
@@ -1748,7 +1749,7 @@ func (s *Server) broadcastL1Prewarm(ctx context.Context, snapshotID string) {
 		return
 	}
 	for _, n := range nodes {
-		if nc, cErr := s.nodeClient(ctx, n.GRPCAddr); cErr == nil {
+		if nc, cErr := s.nodeClient(ctx, n.NodeID, n.GRPCAddr); cErr == nil {
 			_, _ = nc.PrewarmTemplate(ctx, &protocol.PrewarmTemplateRequest{
 				SnapshotID: snapshotID,
 				PinInTmpfs: true,
@@ -1767,8 +1768,10 @@ func (s *Server) lookupNodeKubeletPort(ctx context.Context, nodeID string) int {
 	return 10250
 }
 
-func (s *Server) nodeClient(ctx context.Context, addr string) (*protocol.NodeControlClient, error) {
-	cc, err := s.nodeConnection(addr)
+type workerEndpoint struct{ node, address string }
+
+func (s *Server) nodeClient(ctx context.Context, node, addr string) (*protocol.NodeControlClient, error) {
+	cc, err := s.nodeConnection(node, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -1796,23 +1799,28 @@ func (s *Server) nodeClient(ctx context.Context, addr string) (*protocol.NodeCon
 	return protocol.NewNodeControlClient(cc), nil
 }
 
-func (s *Server) nodeConnection(addr string) (*grpc.ClientConn, error) {
+func (s *Server) nodeConnection(node, addr string) (*grpc.ClientConn, error) {
 	s.nodeConnMu.Lock()
 	defer s.nodeConnMu.Unlock()
-	if cc, ok := s.nodeConns[addr]; ok {
+	target := workerEndpoint{node: node, address: addr}
+	if cc, ok := s.nodeConns[target]; ok {
 		return cc, nil
+	}
+	creds, err := s.cfg.NodeRPC.ClientCredentials(node)
+	if err != nil {
+		return nil, err
 	}
 	retry := backoff.DefaultConfig
 	retry.MaxDelay = 2 * time.Second
 	cc, err := grpc.NewClient(addr,
 		grpc.WithConnectParams(grpc.ConnectParams{Backoff: retry, MinConnectTimeout: 5 * time.Second}),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(creds),
 		grpc.WithUnaryInterceptor(telemetry.UnaryClientInterceptor("kontinue-apiserver")),
 	)
 	if err != nil {
 		return nil, err
 	}
-	s.nodeConns[addr] = cc
+	s.nodeConns[target] = cc
 	return cc, nil
 }
 

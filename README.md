@@ -102,6 +102,46 @@ Set `KONTINUE_TRACE_TOKEN` to the operator credential from the cluster secret wh
 make kind-down
 ```
 
+### Worker maintenance
+
+Cordon a worker with `kubectl cordon <node>` to stop new sandbox assignments and Carrier Pod provisioning there. Existing guests continue serving and can still checkpoint. A previously assigned lifecycle completes on its original worker after an API retry. To move a guest, suspend it and resume it on an eligible compatible worker. Use `kubectl uncordon <node>` to admit new work again.
+
+Fresh placement reads the Kubernetes Node and requires Ready status, no deletion timestamp and compatible scheduling taints. The bundled Carrier tolerates `dedicated=kontinue-sandbox:NoSchedule`. If all workers are unavailable, the API returns HTTP 503 and its reconciler retries pending creations.
+
+### Worker RPC identities on Kubernetes
+
+The API server, worker daemon and host CRI shim require mutual TLS for worker RPCs. On each process set `NODE_RPC_CA_FILE`, `NODE_RPC_CERT_FILE` and `NODE_RPC_KEY_FILE` to mounted PEM files. Issue the three workload identities under a dedicated RPC CA. Each certificate carries exactly one URI subject alternative name.
+
+| Workload | URI SAN | Certificate usage and permissions |
+| --- | --- | --- |
+| API server | `spiffe://kontinue.internal/apiserver` | Client authentication. Manages slots, prepares checkpoints and reads their results. |
+| Worker | `spiffe://kontinue.internal/worker/<node-name>` | Server and client authentication. Serves its own node endpoint and reads manifests and chunks from worker peers. |
+| CRI shim | `spiffe://kontinue.internal/cri-shim/<node-name>` | Client authentication. Executes prepared kubelet checkpoints on its own worker. |
+
+Use the Kubernetes node name for both worker and shim (`NODE_NAME` or `--node-id`). The worker certificate also needs an IP or DNS SAN for the advertised RPC address and an IP SAN for `127.0.0.1` when the local shim connects through loopback. Provision each node with its own worker and shim keys. Clients verify both the destination address and the assigned worker identity.
+
+The services reload leaf certificates at each new handshake and drain long-lived connections after five minutes. Roll out a CA change with an overlapping trust bundle before replacing certificates. Local Kind manifests and the Kind shim setup explicitly enable `--node-rpc-insecure=true` for development.
+
+### Private snapshot storage on Kubernetes
+
+Set `CAS_HTTP_URL` on the API server and workers to the HTTPS URL of the bucket or prefix (for example `https://minio.example.internal/kontinue`). Set `CAS_S3_REGION` to the bucket region to enable S3 Signature Version 4 for checkpoints, restores and garbage collection. Mount a PEM bundle at `CAS_CA_FILE` for an internal certificate authority. The gateway does not access the bucket.
+
+The AWS SDK resolves signing credentials for each request through its credential cache. Supply a workload identity or inject `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for temporary credentials, `AWS_SESSION_TOKEN`. The worker needs to read and write objects. The API needs to read and delete objects. Grant scoped `s3:ListBucket` so a missing key returns 404 for existence checks. Existing HTTP endpoints can use `CAS_AUTH_TOKEN` for bearer authentication. The bundled Kind manifest uses an anonymous development bucket.
+
+### Redis connections on Kubernetes
+
+The API server, gateway and worker accept `REDIS_URL` (for example `rediss://redis.example.internal:6379/0`) or the existing `REDIS_ADDR=host:port`. An explicit `--redis-addr` takes precedence, followed by `REDIS_URL` and `REDIS_ADDR`. Provide ACL credentials through `REDIS_USERNAME` and `REDIS_PASSWORD`, or through a Secret containing the connection URL.
+
+Use `rediss://` for TLS. The client verifies the server hostname with the system trust store or a PEM bundle mounted at `REDIS_CA_FILE`. For mutual TLS, mount both `REDIS_CLIENT_CERT_FILE` and `REDIS_CLIENT_KEY_FILE`. A legacy host:port endpoint also enables TLS when given CA or client certificate files. Roll out the services after rotating these files.
+
+### Checkpoint TLS on Kubernetes
+
+The API server verifies kubelet serving certificates by default when it sends a checkpoint request to the worker IP. Mount the kubelet serving CA bundle and set `KUBELET_CA_FILE` or `--kubelet-ca-file` when your cluster uses a dedicated signer. The certificate must include the advertised worker IP in its subject alternative names. Without an explicit file, the API uses the mounted service-account CA in Kubernetes or the system trust store outside the cluster. The service-account token is read for each request so projected token rotation takes effect.
+
+The API service account can get, create and delete Carrier Pods in `kontinue-sandboxes`, read individual Nodes and create `nodes/checkpoint`. When changing `--carrier-namespace`, install the Carrier Role and RoleBinding in that namespace. The bundled permissions were verified on Kubernetes v1.37 with webhook kubelet authorization. Check the kubelet authorization mapping when qualifying a different distribution or version. Older mappings that authorize checkpoint requests through `nodes/proxy` require a separate operator decision because that permission covers other kubelet endpoints.
+
+The bundled Kind deployment explicitly enables `--kubelet-insecure-tls=true` for its local self-signed kubelets. Omit that development flag in a production deployment.
+
 ## API examples
 
 Create a sandbox from a ready template:

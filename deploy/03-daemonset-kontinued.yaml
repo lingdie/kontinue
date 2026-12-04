@@ -28,6 +28,7 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - "--grpc-listen=:9090"
+            - "--node-rpc-insecure=true"
             - "--http-listen=:8082"
           securityContext:
             privileged: true
