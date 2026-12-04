@@ -1,12 +1,14 @@
 # Kontinue
 
-English · [简体中文](README.zh.md) · [Try locally](#local-kind-cluster) · [Install on Kubernetes](deploy/production/README.md) · [SDKs](sdk/README.md) · [Benchmarks](#benchmarks) · [Documentation source](https://github.com/lingdie/kontinue-website)
+English · [简体中文](README.zh.md) · [Architecture](#architecture) · [Try locally](#local-kind-cluster) · [Install on Kubernetes](deploy/production/README.md) · [SDKs](sdk/README.md) · [Benchmarks](#benchmarks) · [Documentation source](https://github.com/lingdie/kontinue-website)
 
 **Kontinue runs stateful sandboxes for AI agents on Kubernetes, without KVM.** Pause a session while an agent waits for input, resume it with the same processes and memory, or fork it to try several approaches in parallel.
 
 Kontinue uses gVisor with `systrap` by default. You can run it on Linux VMs without `/dev/kvm` or nested virtualization if you control the worker runtime.
 
-In a [two-worker Kind test](#benchmarks) with warm Pods and cached templates, 16 concurrent clients went from create to the first successful command in **163 ms at P95** immediately after the pool refilled and **200 ms at P95** after a short idle interval.
+Each worker keeps a **warm pool of Carrier Pods**. Kubernetes has already scheduled these generic Pods and assigned their IPs. A memory template holds the application state separately. By default, each create request from a template gets a Carrier and runs `runsc restore` to start its own copy of the application.
+
+In a [two-worker Kind test](#benchmarks), 16 concurrent clients used idle Carriers and locally cached templates. From create to the first successful command, **P95 was 163 ms** immediately after the Carrier pool refilled and **200 ms** when clients waited another 690 ms before sending requests. Both measurements include process restore.
 
 ## Resume, fork or start from a template
 
@@ -15,6 +17,39 @@ In a [two-worker Kind test](#benchmarks) with warm Pods and cached templates, 16
 - **Reuse a starting point.** Start an application once, wait until it is ready and capture a memory template. Each new sandbox starts with the initialized application, including data already loaded into memory.
 
 Use the [Python or TypeScript SDK](sdk/README.md) or the [Go client](pkg/sdk) to run commands and move files. The Gateway also serves application ports and interactive terminals. The [lifecycle example](examples/demo_lifecycle.py) shows how to fork a sandbox and wake a suspended service with an HTTP request.
+
+## Architecture
+
+The API Server manages sandbox lifecycles. The Gateway carries application traffic. A sandbox keeps its ID across suspend and resume, even when the worker, Carrier Pod and IP change.
+
+```mermaid
+flowchart TB
+    client[Agent / SDK]
+    client -->|Create, suspend, resume, fork| api[API Server]
+    client -->|Commands, files, HTTP, WebSocket| gw[Gateway]
+    api --> pg[(PostgreSQL)]
+    api --> redis[(Redis)]
+    gw -->|Look up route| redis
+    api -->|Activate| node
+    gw -->|Forward to Pod IP| active
+    subgraph worker[Linux worker]
+        node[kontinued]
+        pool[Idle Carrier Pods]
+        active[Carrier Pod with a gVisor sandbox]
+        node -->|Restore with runsc| active
+        pool -.->|Assign one Pod| active
+        node --> arena[Arena snapshot cache]
+    end
+    arena <--> store[(S3-compatible storage)]
+```
+
+**Build a template.** The [template builder](internal/apiserver/template.go) runs the initialization script and requests a kubelet checkpoint. The Kontinue CRI shim forwards the request to the worker. gVisor captures the process state, which workers can cache and restore many times.
+
+**Create a sandbox.** The API Server records the sandbox in PostgreSQL, [selects a compatible worker](internal/apiserver/placement.go) and reserves a Carrier through Redis. If no suitable Carrier is idle, creation may wait for Kubernetes to provision one. Independently, [Arena](internal/node/arena/manager.go) supplies snapshot data from local memory, local disk, a peer or object storage. A request can therefore get an idle Carrier and still need to fetch snapshot data over the network.
+
+**Restore and route traffic.** The [worker daemon](internal/node/hydrator/service.go) restores the workload with gVisor. The guest agent `ktd` sets the sandbox identity and credentials before releasing the processes. Once activation succeeds, the API Server publishes the route in Redis. The [Gateway](internal/gateway/proxy.go) forwards traffic directly to the sandbox. If the sandbox is suspended, the Gateway asks the API Server to resume it first.
+
+[Architecture guide](docs/ARCHITECTURE.md) · [Template walkthrough](docs/TEMPLATE_TO_SANDBOX.md) · [Ilograph model](ilograph.yaml)
 
 ## Local Kind cluster
 
@@ -56,23 +91,17 @@ Both tests start the clock **before the SDK sends the create request**. The comm
 
 | Client waits for | Concurrency | Succeeded | P50 (ms) | P95 (ms) | P99 (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| First command, immediately after pool refill | 16 | 320/320 | 131.12 | 163.17 | 169.48 |
-| First command, 690 ms after refill | 16 | 320/320 | 166.67 | 199.69 | 205.56 |
+| First command, immediately after Carrier pool refill | 16 | 320/320 | 131.12 | 163.17 | 169.48 |
+| First command, 690 ms after Carrier pool refill | 16 | 320/320 | 166.67 | 199.69 | 205.56 |
 | First HTTP response, OpenSandbox M1 workload on Kontinue | 10 | 600/600 | 131.10 | 168.98 | 205.39 |
 
-On December 5, 2026, two Kind workers shared one Linux arm64 VM with 12 vCPUs and 11.7 GiB of memory. We used [Kontinue 339e1dc](https://github.com/lingdie/kontinue/commit/339e1dc71aa85f4b74a16fc6f1750b49c4513e9b), stock gVisor, Kind networking and local port forwarding. Every request used a warm Carrier Pod. Each command request restored a locally cached template.
+On December 5, 2026, two Kind workers shared one Linux arm64 VM with 12 vCPUs and 11.7 GiB of memory. We used [Kontinue 339e1dc](https://github.com/lingdie/kontinue/commit/339e1dc71aa85f4b74a16fc6f1750b49c4513e9b), stock gVisor, Kind networking and local port forwarding. Every request used an idle Carrier Pod.
 
-The command test ran 20 bursts per condition. The HTTP row pools three rounds of 200 requests. Timings exclude warmup and waits between bursts. These runs measure warm startup on one host. Pool exhaustion, remote snapshot reads and sustained load need separate measurements.
+Before each command burst, each worker had 20 idle Carriers and both template snapshots in its L1 memory cache. All 640 creates ran `runsc restore` after the request arrived. No application instances were restored ahead of time.
+
+The command test ran 20 bursts per condition. The HTTP row pools three rounds of 200 requests. Timings exclude warmup and waits between bursts. These runs measure warm startup on one host. Carrier pool exhaustion, remote snapshot reads and sustained load need separate measurements.
 
 [Per-request timings and calculation](benchmark/README.md#december-2026-startup-latency) · [Repeat the command test](benchmark/handoff/README.md#repeat-the-stock-runtime-comparison) · [Repeat the HTTP test](benchmark/README.md#opensandbox-m1-workload)
-
-## How startup works
-
-1. **Capture the process.** The [template builder](internal/apiserver/template.go) runs the initialization script and requests a kubelet checkpoint. The Kontinue CRI shim forwards it to the worker, where gVisor saves the running application.
-2. **Reuse the Pod setup.** A Carrier is a generic Pod with networking already configured. [Placement](internal/apiserver/placement.go) prefers a compatible worker with a local snapshot. If the pool is empty, Kubernetes may need to start another Pod.
-3. **Restore a separate sandbox.** The worker restores the snapshot into the Carrier using gVisor. The guest agent sets up the new identity and credentials before resuming the workload. The Gateway can route requests once activation succeeds.
-
-[Template walkthrough](docs/TEMPLATE_TO_SANDBOX.md) · [Architecture](docs/ARCHITECTURE.md) · [Ilograph model](ilograph.yaml)
 
 ## Deploy on your cluster
 
