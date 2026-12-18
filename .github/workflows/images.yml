@@ -63,6 +63,7 @@ jobs:
   build:
     needs: plan
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { runner: ubuntu-24.04, arch: amd64 }
@@ -107,8 +108,22 @@ jobs:
         env:
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          for image in $IMAGES; do docker push "ghcr.io/lingdie/kontinue/$image:$IMAGE_TAG"; done
+          for image in $IMAGES; do
+            ref="ghcr.io/lingdie/kontinue/$image:$IMAGE_TAG"
+            for attempt in 1 2 3 4; do
+              if docker push --quiet "$ref"; then
+                break
+              fi
+              if (( attempt == 4 )); then
+                echo "::error::Failed to publish $ref after $attempt attempts"
+                exit 1
+              fi
+              echo "::warning::Push of $ref failed on attempt $attempt. Retrying this image."
+              sleep "$((attempt * 5))"
+            done
+          done
 
   publish:
     needs: [plan, build]
