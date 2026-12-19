@@ -62,9 +62,10 @@ type RouteRecord struct {
 
 // NodeHeartbeat is published periodically by kontinued into Redis for Best-of-K placement.
 type NodeHeartbeat struct {
-	CaptureReview         *CaptureReview `json:"captureReview,omitempty"`
-	ArenaPressure         bool           `json:"arenaPressure"`
-	ActivationConcurrency int            `json:"activationConcurrency,omitempty"`
+	RetentionReview       *RetentionReview `json:"retentionReview,omitempty"`
+	CaptureReview         *CaptureReview   `json:"captureReview,omitempty"`
+	ArenaPressure         bool             `json:"arenaPressure"`
+	ActivationConcurrency int              `json:"activationConcurrency,omitempty"`
 
 	RemoteMemoryRestore bool                     `json:"remoteMemoryRestore"`
 	VolumeStoreID       string                   `json:"volumeStoreId,omitempty"`
@@ -248,6 +249,7 @@ type CheckLocalRestoreResponse struct {
 }
 
 type NodeControlServer interface {
+	ReviewRetention(context.Context, *RetentionReview) (*RetentionReviewResponse, error)
 	ReviewCapturedChunks(context.Context, *CaptureReview) (*CaptureReviewResponse, error)
 	CheckLocalRestore(context.Context, *CheckLocalRestoreRequest) (*CheckLocalRestoreResponse, error)
 	PrepareCheckpoint(context.Context, *PrepareCheckpointRequest) (*PrepareCheckpointResponse, error)
@@ -279,6 +281,10 @@ var NodeControlServiceDesc = grpc.ServiceDesc{
 	ServiceName: "kontinue.node.v1.NodeControlService",
 	HandlerType: (*NodeControlServer)(nil),
 	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "ReviewRetention",
+			Handler:    unaryMethod("/kontinue.node.v1.NodeControlService/ReviewRetention", NodeControlServer.ReviewRetention),
+		},
 		{
 			MethodName: "ReviewCapturedChunks",
 			Handler:    unaryMethod("/kontinue.node.v1.NodeControlService/ReviewCapturedChunks", NodeControlServer.ReviewCapturedChunks),
@@ -339,6 +345,10 @@ func invokeJSON[Req any, Resp any](ctx context.Context, cc grpc.ClientConnInterf
 		return nil, err
 	}
 	return out, nil
+}
+
+func (c *NodeControlClient) ReviewRetention(ctx context.Context, req *RetentionReview, opts ...grpc.CallOption) (*RetentionReviewResponse, error) {
+	return invokeJSON[RetentionReview, RetentionReviewResponse](ctx, c.cc, "/kontinue.node.v1.NodeControlService/ReviewRetention", req, opts...)
 }
 
 func (c *NodeControlClient) ReviewCapturedChunks(ctx context.Context, req *CaptureReview, opts ...grpc.CallOption) (*CaptureReviewResponse, error) {

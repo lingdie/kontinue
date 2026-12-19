@@ -22,6 +22,7 @@ func (s *Server) collectSnapshots(ctx context.Context) error {
 	if s.cfg.Catalog != nil {
 		nodes, err := s.cfg.Catalog.ListHealthyNodes(ctx)
 		if err == nil {
+			s.reviewRetention(ctx, nodes)
 			for _, node := range nodes {
 				if node.ArenaPressure && node.CaptureReview.Valid() && len(node.CaptureReview.Hashes) > 0 {
 					reviews = append(reviews, node)
@@ -144,6 +145,18 @@ func (s *Server) gcManifest(ctx context.Context, snap store.SnapshotRecord) (*pr
 // A delivery failure leaves the worker's files intact. Heartbeats repeat the
 // proposal until accepted, invalidated or expired. Bound the whole fan-out.
 func (s *Server) deliverCaptureReviews(ctx context.Context, nodes []protocol.NodeHeartbeat, live map[string]bool) {
+	s.deliverReviews(ctx, nodes, func(ctx context.Context, node protocol.NodeHeartbeat, worker *protocol.NodeControlClient) {
+		reply := protocol.CaptureReview{ID: node.CaptureReview.ID}
+		for _, hash := range node.CaptureReview.Hashes {
+			if !live[hash] {
+				reply.Hashes = append(reply.Hashes, hash)
+			}
+		}
+		_, _ = worker.ReviewCapturedChunks(ctx, &reply)
+	})
+}
+
+func (s *Server) deliverReviews(ctx context.Context, nodes []protocol.NodeHeartbeat, send func(context.Context, protocol.NodeHeartbeat, *protocol.NodeControlClient)) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var wg sync.WaitGroup
@@ -157,15 +170,9 @@ func (s *Server) deliverCaptureReviews(ctx context.Context, nodes []protocol.Nod
 		}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			reply := protocol.CaptureReview{ID: node.CaptureReview.ID}
-			for _, hash := range node.CaptureReview.Hashes {
-				if !live[hash] {
-					reply.Hashes = append(reply.Hashes, hash)
-				}
-			}
 			worker, err := s.nodeClient(ctx, node.NodeID, node.GRPCAddr)
 			if err == nil {
-				_, _ = worker.ReviewCapturedChunks(ctx, &reply)
+				send(ctx, node, worker)
 			}
 		})
 	}

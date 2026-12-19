@@ -204,7 +204,6 @@ func main() {
 	}()
 	go maintainCheckpointStorage(ctx, arenaMgr, scratch)
 	capacity := &arenaMonitor{limits: limits, root: arenaRoot, backend: casBackend, manager: arenaMgr}
-	go capacity.run(ctx)
 
 	criConn, err := grpc.NewClient("unix://"+*criSock, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -298,6 +297,8 @@ func main() {
 		os.Exit(1)
 	}
 	defer func() { <-recovered }()
+	capacity.service = svc
+	go capacity.run(ctx)
 	watcher.Start(ctx)
 	svc.StartPreparedGuests(ctx)
 
@@ -365,6 +366,7 @@ func main() {
 				ActivationConcurrency: *activationConcurrency,
 				ArenaPressure:         capacity.pressure(),
 				CaptureReview:         arenaMgr.CaptureReview(),
+				RetentionReview:       svc.RetentionReview(),
 
 				RemoteMemoryRestore: pagerErr == nil,
 				VolumeStoreID:       availableVolumeStore,

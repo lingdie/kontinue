@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kontinue-sh/kontinue/internal/node/arena"
+	"github.com/kontinue-sh/kontinue/internal/node/hydrator"
 	"github.com/kontinue-sh/kontinue/pkg/storage"
 )
 
@@ -19,6 +20,8 @@ const budgetInterval = 15 * time.Second
 // recovery and active sandboxes must not wait for storage to respond.
 type arenaMonitor struct {
 	manager       *arena.Manager
+	service       *hydrator.Service
+	cursor        arena.RetentionCursor
 	after         string // owned by the single sampler
 	limits        arena.Budget
 	root          string
@@ -44,10 +47,24 @@ func (m *arenaMonitor) sample(ctx context.Context) (report *arena.Usage, removed
 		until := time.Now().Add(3 * budgetInterval)
 		m.admittedUntil.Store(&until)
 	}()
-	report, err = m.limits.Inspect(ctx, m.root, m.after)
+	report, batch, err := m.limits.InspectRetention(ctx, m.root, m.after, &m.cursor)
 	// A disappearing restore view is expected while the worker releases it.
 	if errors.Is(err, os.ErrNotExist) {
-		report, err = m.limits.Inspect(ctx, m.root, m.after)
+		report, batch, err = m.limits.InspectRetention(ctx, m.root, m.after, &m.cursor)
+	}
+	if err == nil && m.service != nil && batch != nil {
+		if report.OverBudget {
+			m.admittedUntil.Store(nil)
+		}
+		var gcErr error
+		removed, gcErr = m.service.ReclaimRetired(ctx, batch)
+		if gcErr != nil {
+			slog.Warn("retired Arena files retained after incomplete check", "removed_entries", removed)
+		}
+		if removed > 0 {
+			report, err = m.limits.Inspect(ctx, m.root, m.after)
+			return
+		}
 	}
 	if err != nil || !report.OverBudget {
 		return
