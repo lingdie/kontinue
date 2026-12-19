@@ -210,3 +210,28 @@ func (m *MemoryMetadataStore) PublishSnapshot(_ context.Context, c SnapshotCaptu
 	m.snapshotClaims[c.SnapshotID] = claim
 	return nil
 }
+
+// Publication and insertion commit together. A published claim without its
+// snapshot row is permanent proof of retirement, even across API restarts.
+// A missing row alone would also describe a capture that has not committed.
+func (s *PostgresMetadataStore) RetiredSnapshots(ctx context.Context, ids []string) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT c.snapshot_id FROM kt_snapshot_claims c
+        WHERE c.snapshot_id = ANY($1) AND c.published
+        AND NOT EXISTS (SELECT 1 FROM kt_snapshots s WHERE s.snapshot_id=c.snapshot_id)`, ids)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+func (m *MemoryMetadataStore) RetiredSnapshots(_ context.Context, ids []string) ([]string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var retired []string
+	for _, id := range ids {
+		if _, live := m.snapshots[id]; !live && m.snapshotClaims[id].published {
+			retired = append(retired, id)
+		}
+	}
+	return retired, nil
+}

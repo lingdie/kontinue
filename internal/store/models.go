@@ -273,6 +273,7 @@ type MetadataStore interface {
 
 	// LockSnapshotSet lets publications overlap and excludes physical collection.
 	LockSnapshotSet(ctx context.Context, exclusive bool) (release func(), err error)
+	RetiredSnapshots(ctx context.Context, ids []string) ([]string, error)
 	ClaimSnapshot(ctx context.Context, c SnapshotCapture) (published bool, err error)
 	PublishSnapshot(ctx context.Context, c SnapshotCapture, snap *SnapshotRecord, event WebhookBuilder) error
 	MarkSnapshotSuperseded(ctx context.Context, snapshotID string) error
