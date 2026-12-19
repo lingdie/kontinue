@@ -53,6 +53,19 @@ python3 benchmark/bench.py compare tmp/baseline tmp/candidate --fail-percent 20
 
 Each run creates a fresh output directory. Omit `--context` to run with tenant API access alone. When supplied, the named context must describe the target deployment. The runner reads worker capacities, system image IDs and configured pool sizes. Use repeated `--suite` flags to select workloads. By default the runner bakes a temporary L1-pinned Python agent template. Use `--template-id ID` to borrow an existing ready template with a shell and the standard utilities used below.
 
+## Retention soak
+
+Use a dedicated two-worker Kind cluster with [Arena budgets](../docs/OPERATIONS.md#pause-new-placement-at-an-arena-watermark) enabled, no other sandbox workloads and matching API, Gateway and tenant settings. Set `CLUSTER_NAME` to the Kind cluster name. Install the matching Linux `ktctl` in each worker container. Run on a host that can stay awake for the whole window.
+
+```sh
+mkdir -p benchmark/reports
+python3 benchmark/retention_soak.py --context "kind-${CLUSTER_NAME}" \
+  --output "benchmark/reports/retention-$(date +%s).jsonl" \
+  --seconds 86400 --interval 120 --concurrency 2 --hold 45 --drain 480
+```
+
+Each round restores two sandboxes from an unpinned template, starts a process with a random marker, suspends for 45 seconds and checks the original process and execution generation after resume. The runner deletes both sandboxes, verifies their absence and samples each worker with `ktctl arena-usage`. The JSONL file records timings, errors, gaps and post-run drain samples. A gap over the interval plus 15 seconds, or a wall-clock divergence over 15 seconds, restarts the continuous clock. Earlier failures and gaps remain in the report and cause a nonzero exit. After deleting the template and its snapshot the runner waits for no active claims or skipped mounts, empty local snapshot directories and zero release records. Captured chunks and downloaded pages have separate pressure-based policies.
+
 ## Workloads and units
 
 | Suite | What one successful trial measures |
