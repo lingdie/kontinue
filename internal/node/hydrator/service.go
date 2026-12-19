@@ -84,6 +84,7 @@ type ServiceConfig struct {
 
 // Service implements protocol.NodeControlServer on each worker node (kontinued).
 type Service struct {
+	retention      retentionCollector
 	prepared       *preparedGuestPool
 	shimClient     http.Client
 	shimMappingURL string

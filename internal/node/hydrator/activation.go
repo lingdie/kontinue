@@ -116,13 +116,8 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 			return s.replayHydration(ctx, previous, requestHash)
 		}
 	}
-	if req.Slot.NetworkReadyOnly || protected {
-		if !isStandalone || s.cfg.Carriers == nil {
-			return nil, status.Error(codes.FailedPrecondition, "network-only Carrier requires the standalone driver and CRI")
-		}
-		if err := s.confirmCarrier(ctx, req.Slot); err != nil {
-			return nil, fmt.Errorf("confirm Carrier network: %w", err)
-		}
+	if (req.Slot.NetworkReadyOnly || protected) && (!isStandalone || s.cfg.Carriers == nil) {
+		return nil, status.Error(codes.FailedPrecondition, "network-only Carrier requires the standalone driver and CRI")
 	}
 	// An assignment can outlive the heartbeat or a runtime upgrade. Check the
 	// manifest that will supply the artifacts before journaling a new owner.
@@ -196,6 +191,15 @@ func (s *Service) hydrateSlot(ctx context.Context, req *protocol.ActivateSlotReq
 		s.mu.Lock()
 		delete(s.activeSlots, req.Slot.SlotID)
 		s.mu.Unlock()
+	}
+	// Reserve before confirming the physical Carrier. Receipt collection
+	// cannot run between this CRI check and publishing a new durable claim.
+	// After collection even a delayed cold activation must prove its Pod UID.
+	if s.cfg.Carriers != nil {
+		if err := s.confirmCarrier(ctx, req.Slot); err != nil {
+			dropReservation()
+			return nil, fmt.Errorf("confirm Carrier network: %w", err)
+		}
 	}
 	var guest *preparedGuest
 	if s.prepared != nil {
