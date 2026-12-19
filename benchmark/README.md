@@ -66,6 +66,19 @@ python3 benchmark/retention_soak.py --context "kind-${CLUSTER_NAME}" \
 
 Each round restores two sandboxes from an unpinned template, starts a process with a random marker, suspends for 45 seconds and checks the original process and execution generation after resume. The runner deletes both sandboxes, verifies their absence and samples each worker with `ktctl arena-usage`. The JSONL file records timings, errors, gaps and post-run drain samples. A gap over the interval plus 15 seconds, or a wall-clock divergence over 15 seconds, restarts the continuous clock. Earlier failures and gaps remain in the report and cause a nonzero exit. After deleting the template and its snapshot the runner waits for no active claims or skipped mounts, empty local snapshot directories and zero release records. Captured chunks and downloaded pages have separate pressure-based policies.
 
+### Retirement with a resident sandbox
+
+Use the same dedicated setup. Wait until previous snapshots are gone. Keep one sandbox running and cycle eight others through suspend, resume, process verification and deletion.
+
+```sh
+mkdir -p benchmark/reports
+python3 benchmark/retention_busy.py --context "kind-${CLUSTER_NAME}" \
+  --output "benchmark/reports/busy-$(date +%s).jsonl" \
+  --rounds 4 --concurrency 2 --drain 185
+```
+
+The resident's worker must host at least one successful job. The drill checks its original execution, PID marker and live template throughout the drain. It requires both a visible backlog of retired directories and release records and a final count of zero before releasing the resident. The first sample reports pre-existing release records, which can include the template builder and earlier runs. The drain limit is a test timeout. The two-minute release grace and the worker scan schedule still apply.
+
 ## Workloads and units
 
 | Suite | What one successful trial measures |
