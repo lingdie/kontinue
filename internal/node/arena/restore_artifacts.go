@@ -17,6 +17,7 @@ import (
 // StageFilesystemLayer verifies the complete layer in private storage before
 // the runtime applies its changes to a guest filesystem.
 func (m *Manager) StageFilesystemLayer(ctx context.Context, mf *protocol.SnapshotManifest, targetDir string) (path string, err error) {
+	defer m.captureGC.protect()()
 	if mf == nil || !protocol.ValidSnapshotID(mf.SnapshotID) {
 		return "", errors.New("invalid filesystem manifest")
 	}

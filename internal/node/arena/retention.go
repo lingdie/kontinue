@@ -25,9 +25,18 @@ type RetentionCursor struct {
 type RetentionBatch struct {
 	Snapshots   map[string]*SnapshotCandidate
 	Releases    []fs.FileInfo
+	Claims      map[string]fs.FileInfo
+	views       map[string]retentionView
+	blocked     bool
 	after, next RetentionCursor
 	cursor      *RetentionCursor
 	dirs        int
+}
+
+// retentionView identifies the root of a view without entering a virtual mount.
+type retentionView struct {
+	directory FileIdentity
+	mounted   bool
 }
 
 type SnapshotCandidate struct {
@@ -36,12 +45,66 @@ type SnapshotCandidate struct {
 }
 
 func (b Budget) InspectRetention(ctx context.Context, root, after string, cursor *RetentionCursor) (*Usage, *RetentionBatch, error) {
-	batch := &RetentionBatch{cursor: cursor, after: *cursor, Snapshots: make(map[string]*SnapshotCandidate)}
+	batch := &RetentionBatch{
+		cursor: cursor, after: *cursor, Snapshots: make(map[string]*SnapshotCandidate),
+		Claims: make(map[string]fs.FileInfo), views: make(map[string]retentionView),
+	}
 	report, err := b.scan(ctx, root, after, "", batch)
-	if err != nil || report.Busy || report.SkippedMounts != 0 {
+	if err != nil || batch.blocked || (report.Busy && len(batch.Claims) == 0) {
 		return report, nil, err
 	}
 	return report, batch, nil
+}
+
+// Busy still excludes the entire node from chunk and page eviction. For
+// retirement, the controller can account for complete claims and their
+// views. Pending writes and raw captures have no such proof.
+func (b *RetentionBatch) observeOwner(root, name, kind string, info fs.FileInfo, stat *syscall.Stat_t, unknown, mounted bool) {
+	switch {
+	case unknown || kind == "captures":
+		b.blocked = true
+	case kind == "claims":
+		key, ok := strings.CutSuffix(info.Name(), ".json")
+		if !ok || !protocol.ValidChunkHash(key) || name != "cas/scratch/ownership/"+info.Name() ||
+			!info.Mode().IsRegular() || stat.Nlink != 1 {
+			b.blocked = true
+			return
+		}
+		b.Claims[info.Name()] = info
+	case name == "views/"+info.Name():
+		if !info.IsDir() {
+			b.blocked = true
+			return
+		}
+		b.views[filepath.Join(root, name)] = retentionView{
+			directory: FileIdentity{Device: uint64(stat.Dev), Inode: stat.Ino},
+			mounted:   mounted,
+		}
+	case mounted:
+		// A nested mount cannot correspond to a registered view root.
+		b.blocked = true
+	}
+}
+
+// MatchViews requires an exact match in both directions. L1 pins live
+// outside the scanned tree. An ArenaFS root may be skipped only when its
+// device and inode match the registered mount, even if its inode is zero.
+func (b *RetentionBatch) MatchViews(m *Manager, expected map[string]*ViewIdentity) bool {
+	matched := 0
+	for path, identity := range expected {
+		if m == nil || !m.validViewPath(filepath.Base(path), path) {
+			return false
+		}
+		if filepath.Dir(path) != m.cfg.ViewsDir {
+			continue
+		}
+		view, ok := b.views[path]
+		if !ok || view.directory != identity.Directory || view.mounted != identity.ArenaFS {
+			return false
+		}
+		matched++
+	}
+	return matched == len(b.views)
 }
 
 // Advance only when the sampler consumes this page. A tick spent waiting
@@ -89,7 +152,7 @@ func (b *RetentionBatch) observe(name string, info fs.FileInfo, links uint64) {
 
 // Retirement is final in metadata. Also require a missing remote manifest:
 // an outage, a conflicting store or a local fallback alias must retain data.
-func (m *Manager) ReclaimSnapshot(ctx context.Context, id string, candidate *SnapshotCandidate, deadline time.Time) (int, error) {
+func (m *Manager) ReclaimSnapshot(ctx context.Context, id string, candidate *SnapshotCandidate, deadline time.Time, unreferenced func() bool) (int, error) {
 	if candidate == nil || candidate.dir.Name() != id || !protocol.ValidSnapshotID(id) || m.cfg.RemoteStore == nil {
 		return 0, nil
 	}
@@ -126,7 +189,7 @@ func (m *Manager) ReclaimSnapshot(ctx context.Context, id string, candidate *Sna
 	// and manifest reads outside the lock and only unlink verified names.
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.active != 0 || generation != g.generation || !time.Now().Before(deadline) {
+	if g.active != 0 || generation != g.generation || !time.Now().Before(deadline) || !unreferenced() {
 		return 0, nil
 	}
 	if err := ctx.Err(); err != nil {

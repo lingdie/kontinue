@@ -81,7 +81,7 @@ func (s *Service) ReviewRetention(ctx context.Context, r *protocol.RetentionRevi
 	return &protocol.RetentionReviewResponse{Accepted: true}, nil
 }
 
-// A batch comes from the normal Arena walk. Busy or incomplete scans cannot
+// A batch comes from the normal Arena walk. Incomplete scans cannot
 // consume a previous approval. No network call holds an ownership lock.
 func (s *Service) ReclaimRetired(ctx context.Context, batch *arena.RetentionBatch) (int, error) {
 	g := &s.retention
@@ -97,11 +97,23 @@ func (s *Service) ReclaimRetired(ctx context.Context, batch *arena.RetentionBatc
 	}
 	g.pending = nil
 	g.mu.Unlock()
+	if p == nil && len(batch.Snapshots)+len(batch.Releases) == 0 {
+		batch.Advance()
+		return 0, nil
+	}
+	owners := s.retentionOwners(ctx, batch)
+	if owners == nil {
+		return 0, ctx.Err()
+	}
 	if p != nil {
-		removed, err := s.reclaimReleases(ctx, p)
+		removed, err := s.reclaimReleases(ctx, p, owners)
 		if s.cfg.Arena != nil {
 			for _, id := range p.approved.Snapshots {
-				n, sweepErr := s.cfg.Arena.ReclaimSnapshot(ctx, id, p.snapshots[id], p.deadline)
+				unused := func() bool { return s.snapshotUnused(owners, id) }
+				if !unused() {
+					continue
+				}
+				n, sweepErr := s.cfg.Arena.ReclaimSnapshot(ctx, id, p.snapshots[id], p.deadline, unused)
 				removed += n
 				if sweepErr != nil {
 					return removed, errors.Join(err, sweepErr)
@@ -112,8 +124,12 @@ func (s *Service) ReclaimRetired(ctx context.Context, batch *arena.RetentionBatc
 	}
 
 	batch.Advance()
-	p = &retentionProposal{deadline: time.Now().Add(time.Minute), snapshots: batch.Snapshots, records: make(map[protocol.ReleaseCandidate]fs.FileInfo)}
-	for id := range batch.Snapshots {
+	p = &retentionProposal{deadline: time.Now().Add(time.Minute), snapshots: make(map[string]*arena.SnapshotCandidate), records: make(map[protocol.ReleaseCandidate]fs.FileInfo)}
+	for id, candidate := range batch.Snapshots {
+		if !s.snapshotUnused(owners, id) {
+			continue
+		}
+		p.snapshots[id] = candidate
 		p.request.Snapshots = append(p.request.Snapshots, id)
 	}
 	if s.cfg.Carriers != nil {
@@ -124,7 +140,7 @@ func (s *Service) ReclaimRetired(ctx context.Context, batch *arena.RetentionBatc
 			if time.Since(info.ModTime()) < releaseGrace {
 				continue
 			}
-			if record, ok := s.journal.releaseCandidate(info); ok {
+			if record, ok := s.journal.releaseCandidate(info); ok && !owners.protects(record) {
 				p.records[record] = info
 				p.request.Releases = append(p.request.Releases, record)
 			}
@@ -141,6 +157,23 @@ func (s *Service) ReclaimRetired(ctx context.Context, batch *arena.RetentionBatc
 	return 0, nil
 }
 
+func (j ownershipJournal) readEntry(info fs.FileInfo) ([]byte, bool) {
+	f, err := os.OpenFile(filepath.Join(string(j), info.Name()), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	now, err := f.Stat()
+	if err != nil || !os.SameFile(info, now) || !now.Mode().IsRegular() || now.Sys().(*syscall.Stat_t).Nlink != 1 || now.Size() != info.Size() || !info.ModTime().Equal(now.ModTime()) {
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, info.Size()+1))
+	if err != nil || int64(len(raw)) != info.Size() {
+		return nil, false
+	}
+	return raw, true
+}
+
 // Read only complete canonical journal entries written by persistMeasured.
 // Unknown fields, links, truncated JSON and UID-less acknowledgements stay.
 func (j ownershipJournal) releaseCandidate(info fs.FileInfo) (protocol.ReleaseCandidate, bool) {
@@ -148,17 +181,8 @@ func (j ownershipJournal) releaseCandidate(info fs.FileInfo) (protocol.ReleaseCa
 	if info.Size() <= 0 || info.Size() > 4096 {
 		return record, false
 	}
-	f, err := os.OpenFile(filepath.Join(string(j), info.Name()), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return record, false
-	}
-	defer f.Close()
-	now, err := f.Stat()
-	if err != nil || !os.SameFile(info, now) || !now.Mode().IsRegular() || now.Sys().(*syscall.Stat_t).Nlink != 1 || now.Size() != info.Size() || !info.ModTime().Equal(now.ModTime()) {
-		return record, false
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, 4097))
-	if err != nil || int64(len(raw)) != info.Size() {
+	raw, ok := j.readEntry(info)
+	if !ok {
 		return record, false
 	}
 	var uid string
@@ -185,7 +209,7 @@ func (j ownershipJournal) releaseCandidate(info fs.FileInfo) (protocol.ReleaseCa
 	return record, true
 }
 
-func (s *Service) reclaimReleases(ctx context.Context, p *retentionProposal) (int, error) {
+func (s *Service) reclaimReleases(ctx context.Context, p *retentionProposal, owners *retentionOwners) (int, error) {
 	if len(p.approved.Releases) == 0 {
 		return 0, nil
 	}
@@ -213,7 +237,7 @@ func (s *Service) reclaimReleases(ctx context.Context, p *retentionProposal) (in
 	defer dir.Close()
 	removed := 0
 	for _, record := range p.approved.Releases {
-		if live[record.PodHash] {
+		if live[record.PodHash] || owners.protects(record) {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -224,7 +248,7 @@ func (s *Service) reclaimReleases(ctx context.Context, p *retentionProposal) (in
 			continue
 		}
 		s.mu.Lock()
-		if len(s.activeSlots) != 0 || !time.Now().Before(p.deadline) {
+		if !s.ownersCurrentLocked(owners) || !time.Now().Before(p.deadline) {
 			s.mu.Unlock()
 			break
 		}

@@ -86,7 +86,7 @@ func TestSnapshotRetention(t *testing.T) {
 			if fault == "cancel" {
 				cancel()
 			}
-			removed, err := m.ReclaimSnapshot(ctx, mf.SnapshotID, batch.Snapshots[mf.SnapshotID], deadline)
+			removed, err := m.ReclaimSnapshot(ctx, mf.SnapshotID, batch.Snapshots[mf.SnapshotID], deadline, func() bool { return true })
 			if (err != nil) != (fault == "offline" || fault == "cancel") || removed != want {
 				t.Fatalf("removed=%d error=%v", removed, err)
 			}
@@ -130,5 +130,56 @@ func TestRetentionCursorWaitsForConsumption(t *testing.T) {
 	second.Advance()
 	if scan().Snapshots["id-000"] == nil {
 		t.Fatal("cursor did not wrap")
+	}
+}
+
+func TestRetentionViewMount(t *testing.T) {
+	m := &Manager{cfg: ManagerConfig{ViewsDir: "/arena/views", L1TmpfsDir: "/pins"}}
+	path := "/arena/views/guest"
+	id := FileIdentity{Device: 42, Inode: 0}
+	batch := &RetentionBatch{views: map[string]retentionView{path: {directory: id, mounted: true}}}
+	registered := &ViewIdentity{Directory: id, ArenaFS: true}
+	if !batch.MatchViews(m, map[string]*ViewIdentity{path: registered, "/pins/.views/active": {}}) {
+		t.Fatal("registered ArenaFS and L1 views blocked retirement")
+	}
+	for name, claims := range map[string]map[string]*ViewIdentity{
+		"unknown":    nil,
+		"plain":      {path: {Directory: id}},
+		"replaced":   {path: {Directory: FileIdentity{Device: 43}, ArenaFS: true}},
+		"wrong-root": {path: registered, "/another/view": {}},
+		"missing":    {path: registered, "/arena/views/missing": {}},
+	} {
+		if batch.MatchViews(m, claims) {
+			t.Errorf("accepted %s view", name)
+		}
+	}
+}
+
+func TestRetentionBusyScanKeepsPagesAndChunks(t *testing.T) {
+	f := newBudgetFixture(t)
+	f.publish(t, f.data)
+	ctx := t.Context()
+	if idle := f.inspect(t); len(idle.pages) != 1 || len(idle.captured) != 1 {
+		t.Fatal("missing eviction candidates in idle fixture")
+	}
+	// Only the hydrator can validate the contents. A canonical claim name
+	// is enough for a retention review, never for budget eviction.
+	claim := filepath.Join(f.root, "cas", "scratch", "ownership", f.hash+".json")
+	if err := os.WriteFile(claim, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	usage, batch, err := f.limits.InspectRetention(ctx, f.root, "", &RetentionCursor{})
+	if err != nil || batch == nil || len(batch.Claims) != 1 {
+		t.Fatal("claim was not passed to the hydrator", err)
+	}
+	if !usage.Busy || !usage.OverBudget || len(usage.pages)+len(usage.captured) != 0 ||
+		usage.CaptureCandidates.Inodes+usage.CacheCandidates.Inodes != 0 {
+		t.Fatal("retention made a busy node eligible for budget eviction")
+	}
+	if err := os.Link(claim, filepath.Join(f.root, "linked")); err != nil {
+		t.Fatal(err)
+	}
+	if _, batch, err := f.limits.InspectRetention(ctx, f.root, "", &RetentionCursor{}); err != nil || batch != nil {
+		t.Fatal("shared claim allowed retirement", err)
 	}
 }

@@ -133,6 +133,9 @@ func inspectUsage(ctx context.Context, dir string, sample int, after, afterCaptu
 		unknownOwner := (name == "cas/scratch" || name == "cas/scratch/ownership" || name == "cas/scratch/raw-captures") && !entry.IsDir()
 		if unknownOwner || kind == "claims" || kind == "captures" || strings.HasPrefix(name, "views/") {
 			report.Busy = true
+			if batch != nil {
+				batch.observeOwner(dir, name, kind, info, stat, unknownOwner, device != uint64(stat.Dev))
+			}
 		}
 		if name == "." {
 			device = uint64(stat.Dev)
