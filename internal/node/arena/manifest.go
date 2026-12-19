@@ -93,6 +93,7 @@ func (m *Manager) resolveManifest(ctx context.Context, snapshotID, digest string
 		}
 		if m.cfg.L2CASDir != "" {
 			if raw, err := json.Marshal(mf); err == nil {
+				defer m.captureGC.protect()()
 				_ = writeAtomicFile(filepath.Join(m.cfg.L2CASDir, storage.ArtifactKey(snapshotID, protocol.ManifestFileName)), raw)
 			}
 		}

@@ -59,7 +59,11 @@ func (b Budget) Inspect(ctx context.Context, root, after string) (*Usage, error)
 }
 
 func (b Budget) inspect(ctx context.Context, root, after, captureAfter string) (*Usage, error) {
-	report, err := inspectUsage(ctx, root, budgetPageBatch, after, captureAfter)
+	return b.scan(ctx, root, after, captureAfter, nil)
+}
+
+func (b Budget) scan(ctx context.Context, root, after, captureAfter string, batch *RetentionBatch) (*Usage, error) {
+	report, err := inspectUsage(ctx, root, budgetPageBatch, after, captureAfter, batch)
 	if err != nil {
 		return nil, err
 	}

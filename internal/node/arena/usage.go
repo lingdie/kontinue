@@ -84,10 +84,10 @@ func downloadedPage(name string) bool {
 
 // InspectUsage stays on the Arena device. It never enters virtual page mounts.
 func InspectUsage(ctx context.Context, dir string, sample int) (*Usage, error) {
-	return inspectUsage(ctx, dir, sample, "", "")
+	return inspectUsage(ctx, dir, sample, "", "", nil)
 }
 
-func inspectUsage(ctx context.Context, dir string, sample int, after, afterCapture string) (*Usage, error) {
+func inspectUsage(ctx context.Context, dir string, sample int, after, afterCapture string, batch *RetentionBatch) (*Usage, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, fmt.Errorf("open arena root: %w", err)
@@ -148,6 +148,9 @@ func inspectUsage(ctx context.Context, dir string, sample int, after, afterCaptu
 				return fs.SkipDir
 			}
 			return nil
+		}
+		if batch != nil {
+			batch.observe(name, info, uint64(stat.Nlink))
 		}
 		finishShard(name)
 		if entry.IsDir() && name == "cas/cas/chunks/"+info.Name() && len(info.Name()) == 4 && strings.Trim(info.Name(), "0123456789abcdef") == "" {

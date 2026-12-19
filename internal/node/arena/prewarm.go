@@ -15,6 +15,7 @@ import (
 )
 
 func (m *Manager) PrewarmToL1Tmpfs(ctx context.Context, mf *protocol.SnapshotManifest) (path string, err error) {
+	defer m.captureGC.protect()()
 	if mf == nil || !protocol.ValidSnapshotID(mf.SnapshotID) {
 		return "", errors.New("invalid prewarm manifest")
 	}
