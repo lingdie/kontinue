@@ -169,9 +169,7 @@ func (j ownershipJournal) load(nodeID string) ([]ownership, error) {
 }
 
 func (j ownershipJournal) receipt(req *protocol.ReleaseSlotRequest) string {
-	fields := []any{req.SlotID, req.SandboxID, req.ExecutionID, req.LifecycleID}
-	key, _ := json.Marshal(fields)
-	return filepath.Join(string(j), fmt.Sprintf("%x.receipt", sha256.Sum256(key)))
+	return filepath.Join(string(j), req.ReleaseKey()+".receipt")
 }
 
 func (j ownershipJournal) previousRelease(req *protocol.ReleaseSlotRequest) (*protocol.ReleaseSlotResponse, error) {

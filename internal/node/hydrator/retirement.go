@@ -1,9 +1,7 @@
 package hydrator
 
 import (
-	"crypto/sha256"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 
@@ -11,7 +9,7 @@ import (
 )
 
 func (j ownershipJournal) retirement(uid string) string {
-	return filepath.Join(string(j), fmt.Sprintf("%x.retired", sha256.Sum256([]byte(uid))))
+	return filepath.Join(string(j), protocol.PodUIDHash(uid)+".retired")
 }
 
 func (j ownershipJournal) podRetired(uid string) (bool, error) {
