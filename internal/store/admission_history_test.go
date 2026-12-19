@@ -61,7 +61,7 @@ func TestRedisDrainAfterWriterChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	drain("former-writer", 0)
-	if err := catalog.FinishAdmission(ctx, id, "active"); err != nil {
+	if err := catalog.FinishAdmission(ctx, id, "active", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	drain("former-writer", 1)

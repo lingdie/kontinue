@@ -40,6 +40,8 @@ type ReplenisherConfig struct {
 	// Leader lets only one apiserver replica top up the pool.
 	Leader         store.MetadataStore
 	MinIdlePerNode int
+	// AdaptiveIdleExtra caps demand-based capacity for unmatched nodes.
+	AdaptiveIdleExtra int
 	// ActiveRefillLimit bounds spare Pods starting across all tiers on a node with a foreground activation.
 	ActiveRefillLimit int
 	IdleRefillLimit   int
@@ -59,6 +61,10 @@ type CarrierPoolReplenisher struct {
 	catalog store.RuntimeCatalog
 	cfg     ReplenisherConfig
 	// createSem bounds concurrent Pod creates so cold-burst storms do not stall CNI/PLEG.
+	spareSem   chan struct{}
+	waiters    spareWaiters
+	starting   sync.Map // node -> immutable list of recently submitted default spares
+	targets    sync.Map // last reconciled target by node
 	createSem  chan struct{}
 	refillMu   sync.Mutex
 	policies   poolPolicyCache
@@ -100,6 +106,7 @@ func NewCarrierPoolReplenisher(kube kubernetes.Interface, catalog store.RuntimeC
 		catalog:   catalog,
 		cfg:       cfg,
 		createSem: make(chan struct{}, 8),
+		spareSem:  make(chan struct{}, 6),
 	}
 }
 
@@ -167,12 +174,16 @@ func carrierNodeEligible(node *corev1.Node) bool {
 			return false
 		}
 	}
+	ready := false
 	for _, condition := range node.Status.Conditions {
+		if condition.Type == corev1.NodeDiskPressure && condition.Status == corev1.ConditionTrue {
+			return false
+		}
 		if condition.Type == corev1.NodeReady {
-			return condition.Status == corev1.ConditionTrue
+			ready = condition.Status == corev1.ConditionTrue
 		}
 	}
-	return false
+	return ready
 }
 
 func carrierToleration() corev1.Toleration {
@@ -219,9 +230,15 @@ func (r *CarrierPoolReplenisher) AllocateColdCarrierSlot(ctx context.Context, no
 	defer func() { telemetry.EndSpan(span, retErr) }()
 
 	if !pending {
-		if _, err := r.createDirectBoundPod(ctx, node.NodeID, tier, lifecycleID); err != nil {
+		// The initial placement scan can race publication. Recheck inside the
+		// creation semaphore, after node eligibility and before writing intent.
+		_, late, err := r.createDirectBoundPod(ctx, node.NodeID, tier, lifecycleID)
+		if err != nil {
 			retErr = err
 			return nil, err
+		}
+		if late != nil {
+			return late, nil
 		}
 		if r.cfg.ColdBurstExtra > 0 {
 			go func() {
@@ -321,18 +338,28 @@ func (r *CarrierPoolReplenisher) waitForCarrier(ctx context.Context, nodeID, tie
 	}
 }
 
-func (r *CarrierPoolReplenisher) createDirectBoundPod(ctx context.Context, nodeID, tier, life string) (*corev1.Pod, error) {
+func (r *CarrierPoolReplenisher) createDirectBoundPod(ctx context.Context, nodeID, tier, life string) (*corev1.Pod, *store.SlotReservation, error) {
 	ctx, span := telemetry.StartSpan(ctx, "kontinue-apiserver", "replenisher.create_carrier_pod",
 		attribute.String(telemetry.AttrNodeID, nodeID),
 	)
 	var retErr error
 	defer func() { telemetry.EndSpan(span, retErr) }()
 
+	// Leave two create permits available for dedicated requests.
+	if life == "" && r.spareSem != nil {
+		select {
+		case <-ctx.Done():
+			retErr = ctx.Err()
+			return nil, nil, retErr
+		case r.spareSem <- struct{}{}:
+			defer func() { <-r.spareSem }()
+		}
+	}
 	if r.createSem != nil {
 		select {
 		case <-ctx.Done():
 			retErr = ctx.Err()
-			return nil, retErr
+			return nil, nil, retErr
 		case r.createSem <- struct{}{}:
 			defer func() { <-r.createSem }()
 		}
@@ -341,11 +368,11 @@ func (r *CarrierPoolReplenisher) createDirectBoundPod(ctx context.Context, nodeI
 	available, err := r.NodeAvailable(ctx, nodeID)
 	if err != nil {
 		retErr = err
-		return nil, err
+		return nil, nil, err
 	}
 	if !available {
 		retErr = store.ErrNoIdleCarrierSlot
-		return nil, retErr
+		return nil, nil, retErr
 	}
 	// A worker can stop reporting while policy reads, the create semaphore
 	// or Kubernetes node checks are in flight. A Ready node alone cannot
@@ -354,10 +381,20 @@ func (r *CarrierPoolReplenisher) createDirectBoundPod(ctx context.Context, nodeI
 		hb, err := r.catalog.GetNodeHeartbeat(ctx, nodeID)
 		if err != nil {
 			retErr = fmt.Errorf("recheck Carrier worker heartbeat: %w", err)
-			return nil, retErr
+			return nil, nil, retErr
 		}
 		if hb.ArenaPressure {
-			return nil, store.ErrNoIdleCarrierSlot
+			return nil, nil, store.ErrNoIdleCarrierSlot
+		}
+	}
+	if life != "" && r.cfg.AdaptiveIdleExtra > 0 && tier == protocol.DefaultCarrierTier {
+		slot, err := r.catalog.ReserveIdleSlot(ctx, nodeID, tier, life)
+		if err == nil {
+			return nil, slot, nil
+		}
+		if !errors.Is(err, store.ErrNoIdleCarrierSlot) {
+			retErr = err
+			return nil, nil, err
 		}
 	}
 	pod := newCarrierPod(r.cfg.Namespace, r.cfg.CarrierImage, nodeID, tier)
@@ -367,17 +404,17 @@ func (r *CarrierPoolReplenisher) createDirectBoundPod(ctx context.Context, nodeI
 		// Keep this request's capacity out of the shared idle pool while it waits.
 		if err := r.catalog.ExpectColdCarrier(ctx, life, nodeID, pod.Labels[protocol.LabelCarrierTier], "slot-"+pod.Name, 45*time.Second); err != nil {
 			retErr = err
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	pod.Labels[protocol.LabelCarrierSubmitted] = strconv.FormatInt(time.Now().UnixMilli(), 10)
 	created, err := r.kube.CoreV1().Pods(r.cfg.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 	if err != nil {
 		retErr = err
-		return nil, err
+		return nil, nil, err
 	}
 	span.SetAttributes(attribute.String("carrier.pod_name", created.Name))
-	return created, nil
+	return created, nil, nil
 }
 
 func newCarrierPod(namespace, image, nodeID, tier string) *corev1.Pod {

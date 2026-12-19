@@ -645,7 +645,7 @@ func TestFullPolyglotPipeline_GoldenTemplate_Clone_Fork_Suspend_CrossNodeP2PResu
 	if _, err := apiSrvImpl.SuspendSandbox(ctx, sbx.SandboxID); !errors.Is(err, store.ErrTransitionLocked) {
 		t.Fatalf("suspend with active request: %v", err)
 	}
-	if err := catalog.FinishAdmission(ctx, sbx.SandboxID, "long-request"); err != nil {
+	if err := catalog.FinishAdmission(ctx, sbx.SandboxID, "long-request", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := apiSrvImpl.SuspendSandbox(ctx, sbx.SandboxID); err == nil || err.Error() != "injected suspend commit failure" {

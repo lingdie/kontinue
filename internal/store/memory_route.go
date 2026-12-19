@@ -68,9 +68,12 @@ func (c *MemoryRuntimeCatalog) RenewAdmission(_ context.Context, id, requestID s
 	c.admissions[id][requestID] = time.Now().Add(AdmissionTTL)
 	return nil
 }
-func (c *MemoryRuntimeCatalog) FinishAdmission(_ context.Context, id, requestID string) error {
+func (c *MemoryRuntimeCatalog) FinishAdmission(_ context.Context, id, requestID string, activeAt time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !activeAt.IsZero() {
+		c.activeAt[id] = activeAt
+	}
 	delete(c.admissions[id], requestID)
 	if len(c.admissions[id]) == 0 {
 		delete(c.admissions, id)

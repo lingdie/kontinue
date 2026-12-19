@@ -137,7 +137,7 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 			err = errAccessDenied
 		}
 		if err != nil {
-			_ = g.cfg.Catalog.FinishAdmission(ctx, sandboxID, requestID)
+			_ = g.cfg.Catalog.FinishAdmission(ctx, sandboxID, requestID, time.Time{})
 		}
 	}
 	if errors.Is(err, errAccessDenied) {

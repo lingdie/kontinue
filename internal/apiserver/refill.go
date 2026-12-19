@@ -20,6 +20,9 @@ func (r *CarrierPoolReplenisher) Start(ctx context.Context) {
 	// of Kubernetes latency. The full sweep covers dropped or contended hints.
 	changed := make(chan string, 1024)
 	go r.catalog.WatchPool(ctx, func(node string) {
+		if r.cfg.AdaptiveIdleExtra > 0 {
+			r.waiters.notify(node)
+		}
 		select {
 		case changed <- node:
 		default:
@@ -31,15 +34,29 @@ func (r *CarrierPoolReplenisher) Start(ctx context.Context) {
 		flush := time.NewTicker(50 * time.Millisecond)
 		defer flush.Stop()
 		pending := map[string]bool{}
+		quiet := make(map[string]time.Time)
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case node := <-changed:
-				pending[node] = true
+				// Let an isolated foreground activation run before starting its
+				// replacement. A second hint immediately releases the batch.
+				if r.cfg.AdaptiveIdleExtra > 0 && !pending[node] && quiet[node].IsZero() && !r.refillBusy(node) {
+					quiet[node] = time.Now().Add(200 * time.Millisecond)
+				} else {
+					delete(quiet, node)
+					pending[node] = true
+				}
 			case <-sweep.C:
 				r.reconcilePoolWatermarks(ctx)
-			case <-flush.C:
+			case now := <-flush.C:
+				for node, until := range quiet {
+					if !now.Before(until) {
+						pending[node] = true
+						delete(quiet, node)
+					}
+				}
 				if len(pending) > 0 {
 					r.reconcilePoolChanges(ctx, pending)
 				}
@@ -59,16 +76,25 @@ func (r *CarrierPoolReplenisher) reconcilePoolChanges(ctx context.Context, pendi
 		clear(pending)
 		return
 	}
+	// Keep one leader and policy snapshot for the whole batch. A slow
+	// node should not serialize independent workers behind its Pod creates.
+	var scans errgroup.Group
+	scans.SetLimit(16)
 	for node := range pending {
-		if hb, err := r.catalog.GetNodeHeartbeat(ctx, node); err == nil && !hb.ArenaPressure {
-			r.reconcileNode(ctx, node, r.policies)
-		}
 		if !time.Now().Before(r.policies.expires) {
-			// Yield leadership and retry the interrupted node and remaining
-			// hints with a fresh snapshot on the next flush.
-			return
+			break
 		}
-		delete(pending, node)
+		scans.Go(func() error {
+			if hb, err := r.catalog.GetNodeHeartbeat(ctx, node); err == nil && !hb.ArenaPressure {
+				r.reconcileNode(ctx, node, r.policies)
+			}
+			return nil
+		})
+	}
+	_ = scans.Wait()
+	// Replay the batch if interrupted. poolState recounts admitted Pods.
+	if time.Now().Before(r.policies.expires) {
+		clear(pending)
 	}
 }
 
@@ -78,6 +104,7 @@ func (r *CarrierPoolReplenisher) reconcilePoolWatermarks(ctx context.Context) {
 		return
 	}
 	defer release()
+	r.starting.Clear()
 	if !r.refreshPoolPolicies(ctx, true) {
 		return
 	}
@@ -129,6 +156,7 @@ func (r *CarrierPoolReplenisher) tryRefill(ctx context.Context) (func(), bool) {
 type carrierPoolState struct {
 	idle, starting, matching, requests int
 	dedicated                          bool
+	pending                            []string
 }
 
 func (r *CarrierPoolReplenisher) poolState(ctx context.Context, node, tier string) (state carrierPoolState, err error) {
@@ -188,12 +216,17 @@ func (r *CarrierPoolReplenisher) poolState(ctx context.Context, node, tier strin
 		state.starting++
 		if tiers[id] == tier {
 			state.matching++
+			state.pending = append(state.pending, id)
 		}
 	}
 	return state, nil
 }
 
 func (r *CarrierPoolReplenisher) createSpares(ctx context.Context, node, tier string, count int, watermarks bool) {
+	r.createLimitedSpares(ctx, node, tier, count, watermarks, refillLimits{r.cfg.IdleRefillLimit, r.cfg.ActiveRefillLimit})
+}
+
+func (r *CarrierPoolReplenisher) createLimitedSpares(ctx context.Context, node, tier string, count int, watermarks bool, limits refillLimits) {
 	state, err := r.poolState(ctx, node, tier)
 	if err != nil {
 		return
@@ -204,7 +237,7 @@ func (r *CarrierPoolReplenisher) createSpares(ctx context.Context, node, tier st
 		count -= state.idle + state.matching
 	}
 	foreground := state.requests > 0 || state.dedicated
-	limit := r.cfg.IdleRefillLimit
+	limit := limits.idle
 	if !foreground && r.cfg.Leader != nil {
 		foreground, err = r.cfg.Leader.NodeActivating(ctx, node)
 		if err != nil {
@@ -212,16 +245,74 @@ func (r *CarrierPoolReplenisher) createSpares(ctx context.Context, node, tier st
 		}
 	}
 	if foreground {
-		limit = min(limit, r.cfg.ActiveRefillLimit)
+		limit = min(limit, limits.active)
 	}
+	adaptive := watermarks && r.cfg.AdaptiveIdleExtra > 0 && tier == protocol.DefaultCarrierTier
+	if adaptive && state.requests > 0 {
+		// Cold intents already provision capacity. Preserve a recovery lane
+		// even when all dedicated starts stall or are reassigned.
+		limit = min(limit, max(1, limits.active-state.requests))
+	}
+	var mu sync.Mutex
 	var creates errgroup.Group
 	for range min(count, limit-state.starting) {
 		creates.Go(func() error {
-			_, err := r.createDirectBoundPod(ctx, node, tier, "")
+			pod, _, err := r.createDirectBoundPod(ctx, node, tier, "")
+			if adaptive && err == nil {
+				mu.Lock()
+				state.pending = append(state.pending, "slot-"+pod.Name)
+				mu.Unlock()
+			}
 			return err
 		})
 	}
 	if err := creates.Wait(); err != nil && ctx.Err() == nil {
 		slog.Warn("create spare Carrier", "node_id", node, "error", err)
 	}
+	if adaptive {
+		r.starting.Store(node, startHint{ids: state.pending, expires: r.policies.expires})
+	}
+}
+
+type startHint struct {
+	ids     []string
+	expires time.Time
+}
+
+// A publication during an active refill is not an isolated request.
+// This hint changes batching latency only. Admission still recounts Pods.
+func (r *CarrierPoolReplenisher) refillBusy(node string) bool {
+	raw, ok := r.starting.Load(node)
+	if !ok {
+		return false
+	}
+	h := raw.(startHint)
+	return len(h.ids) > DefaultIdleRefillLimit && time.Now().Before(h.expires)
+}
+
+// Local hints can only suppress a scan. Every admission still requires a
+// fresh Pod list. Full sweeps discard hints even for deleted or failed Pods.
+func (r *CarrierPoolReplenisher) covered(ctx context.Context, node string, need int) bool {
+	raw, ok := r.starting.Load(node)
+	if !ok {
+		return false
+	}
+	hint := raw.(startHint)
+	if !time.Now().Before(hint.expires) {
+		return false
+	}
+	ids := hint.ids
+	if len(ids) < need {
+		return false
+	}
+	done, err := r.catalog.PublishedSlots(ctx, ids)
+	if err != nil {
+		return false
+	}
+	for _, id := range ids {
+		if !done[id] {
+			need--
+		}
+	}
+	return need <= 0
 }

@@ -296,3 +296,155 @@ func TestSandboxPoolRefreshDuringSweep(t *testing.T) {
 		})
 	}
 }
+
+func TestAdaptiveDemand(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		extra  int
+		policy []api.SandboxPool
+		want   int
+	}{
+		{"disabled", 0, nil, 3}, {"one burst", 2, nil, 3}, {"explicit", 2, []api.SandboxPool{poolPolicy(1, nil)}, 1}, {"paused", 2, []api.SandboxPool{poolPolicy(0, nil)}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			r, f := newPoolTest(t)
+			f.policies = tc.policy
+			r.cfg.AdaptiveIdleExtra = tc.extra
+			r.catalog.EnablePoolDemand()
+			for i := range 6 {
+				id := string(rune('a' + i))
+				if err := r.catalog.RegisterIdleSlot(ctx, protocol.CarrierSlot{SlotID: id, NodeID: "worker", Tier: protocol.DefaultCarrierTier}); err != nil {
+					t.Fatal(err)
+				}
+				for range 2 {
+					if _, err := r.catalog.ReserveIdleSlot(ctx, "worker", "", id); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if n, _ := r.catalog.PoolDemand(ctx, "worker"); n.Total() != 6 {
+				t.Fatal(n)
+			}
+			r.reconcilePoolWatermarks(ctx)
+			f.check(t, 1, tc.want)
+			r.reconcilePoolWatermarks(ctx)
+			f.check(t, 2, tc.want)
+		})
+	}
+}
+
+func TestDiskPressureOverridesReady(t *testing.T) {
+	r, f := newPoolTest(t)
+	f.node.Status.Conditions = append(f.node.Status.Conditions, corev1.NodeCondition{Type: corev1.NodeDiskPressure, Status: corev1.ConditionTrue})
+	r.reconcilePoolWatermarks(t.Context())
+	f.check(t, 1, 0)
+}
+
+func TestAdaptiveRefillRampsAndFalls(t *testing.T) {
+	for _, tc := range []struct{ idle, previous, recent, target, limit, active int }{
+		{19, 2, 2, 20, 2, 1}, {17, 5, 5, 20, 3, 1}, {17, 0, 22, 20, 3, 1}, {17, 7, 8, 24, 4, 3}, {17, 7, 9, 26, 5, 3},
+		{14, 5, 11, 26, 6, 4}, {14, 11, 5, 26, 6, 4}, {19, 1, 30, 20, 2, 1}, {0, 15, 17, 28, 6, 4}, {1, 0, 3, 20, 6, 4}, {24, 0, 0, 20, 2, 1},
+	} {
+		target, limits := adaptiveRefill(20, tc.idle, store.DemandWindow{Previous: tc.previous, Recent: tc.recent}, 8, refillLimits{6, 4})
+		if target != tc.target || limits != (refillLimits{tc.limit, tc.active}) {
+			t.Fatalf("%+v got %d %+v", tc, target, limits)
+		}
+	}
+}
+
+func TestAdaptiveStartingHintsAndLatePublication(t *testing.T) {
+	r, f := newPoolTest(t)
+	r.cfg.AdaptiveIdleExtra = 8
+	ctx := t.Context()
+	scans := 0
+	f.onPodList = func(context.Context) { scans++ }
+	event := func() { r.reconcilePoolChanges(ctx, map[string]bool{"worker": true}) }
+	for range 20 {
+		event()
+	}
+	f.mu.Lock()
+	if scans != 1 {
+		t.Errorf("scans=%d", scans)
+	}
+	id := "slot-" + f.pods.Items[0].Name
+	f.mu.Unlock()
+	if err := r.catalog.RegisterIdleSlot(ctx, protocol.CarrierSlot{NodeID: "worker", Tier: protocol.DefaultCarrierTier, SlotID: id}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.AllocateColdCarrierSlot(ctx, protocol.NodeHeartbeat{NodeID: "worker"}, protocol.DefaultCarrierTier, "late", false, nil)
+	if err != nil || res.Slot.SlotID != id {
+		t.Fatal(res, err)
+	}
+	f.check(t, 1, 3)
+	event()
+	f.check(t, 1, 4)
+}
+
+func TestColdIntentsReserveStartupBudget(t *testing.T) {
+	r, f := newPoolTest(t)
+	r.cfg.AdaptiveIdleExtra = 8
+	r.cfg.ActiveRefillLimit = 3
+	for _, life := range []string{"one", "two", "three"} {
+		if err := r.catalog.ExpectColdCarrier(t.Context(), life, "worker", protocol.DefaultCarrierTier, life, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.reconcilePoolWatermarks(t.Context())
+	f.check(t, 1, 1)
+}
+
+func TestStartingHintsNeverGrantCapacity(t *testing.T) {
+	r, f := newPoolTest(t)
+	r.cfg.AdaptiveIdleExtra = 8
+	ctx := t.Context()
+	f.node.Spec.Unschedulable = true
+	event := func() { r.reconcilePoolChanges(ctx, map[string]bool{"worker": true}) }
+	event()
+	f.check(t, 1, 0)
+	f.mu.Lock()
+	f.node.Spec.Unschedulable = false
+	f.mu.Unlock()
+	event()
+	f.check(t, 1, 3)
+	next := NewCarrierPoolReplenisher(r.kube, r.catalog, r.cfg)
+	next.reconcilePoolWatermarks(ctx)
+	f.check(t, 2, 3)
+	f.mu.Lock()
+	f.pods.Items = nil
+	f.mu.Unlock()
+	event()
+	f.check(t, 2, 0)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	r.reconcilePoolWatermarks(cancelled)
+	r.reconcilePoolWatermarks(ctx)
+	f.mu.Lock()
+	if len(f.pods.Items) != 3 {
+		t.Error("failed to repair deleted Pods")
+	}
+	f.pods.Items = nil
+	f.policies = []api.SandboxPool{poolPolicy(0, nil)}
+	f.mu.Unlock()
+	r.reconcilePoolWatermarks(ctx)
+	event()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.pods.Items) != 0 {
+		t.Error("zero policy ignored")
+	}
+}
+
+func TestRefillBusyExpires(t *testing.T) {
+	r, _ := newPoolTest(t)
+	for _, tc := range []struct {
+		n    int
+		ttl  time.Duration
+		want bool
+	}{{1, time.Minute, false}, {3, time.Minute, true}, {3, -time.Second, false}} {
+		r.starting.Store("worker", startHint{ids: make([]string, tc.n), expires: time.Now().Add(tc.ttl)})
+		if r.refillBusy("worker") != tc.want {
+			t.Fatal(tc)
+		}
+	}
+}

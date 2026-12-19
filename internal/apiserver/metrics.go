@@ -65,6 +65,9 @@ func (s *Server) carrierMetrics(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, "pool unavailable", http.StatusServiceUnavailable)
 			return
 		}
+		if target, ok := r.targets.Load(node.NodeID); ok {
+			fmt.Fprintf(&out, "kontinue_carrier_idle_target{node=%q} %d\n", node.NodeID, target)
+		}
 		fmt.Fprintf(&out, "kontinue_carrier_cold_requests{node=%q} %d\n", node.NodeID, state.requests)
 		fmt.Fprintf(&out, "kontinue_carrier_spares_starting{node=%q} %d\n", node.NodeID, state.starting)
 		fmt.Fprintf(&out, "kontinue_carrier_idle{node=%q} %d\n", node.NodeID, state.idle)
@@ -77,6 +80,8 @@ func (s *Server) carrierMetrics(w http.ResponseWriter, req *http.Request) {
 		}
 		fmt.Fprintf(&out, "kontinue_carrier_allocations_total{allocation=%q} %d\n", kind, n)
 	}
+	fmt.Fprintf(&out, "kontinue_carrier_spare_waits_total %d\n", r.waiters.joined.Load())
+	fmt.Fprintf(&out, "kontinue_carrier_spare_wakes_total %d\n", r.waiters.ready.Load())
 	r.refillTime.Write(&out, "kontinue_carrier_refill_seconds")
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	io.WriteString(w, out.String())

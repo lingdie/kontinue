@@ -47,6 +47,9 @@ spec:
           args:
             - --carrier-namespace=kontinue-sandboxes
             - "--idle-refill-limit={{ $.Values.apiserver.idleRefillLimit }}"
+            {{- if $.Values.apiserver.adaptiveIdleExtra }}
+            - "--adaptive-idle-extra={{ $.Values.apiserver.adaptiveIdleExtra }}"
+            {{- end }}
             - "--active-refill-limit={{ $.Values.apiserver.activeRefillLimit }}"
             - {{ printf "--carrier-image=%s" $.Values.images.carrier | quote }}
             - --require-egress-policy=true

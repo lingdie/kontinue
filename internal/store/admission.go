@@ -33,7 +33,6 @@ func TrackAdmission(ctx context.Context, catalog RuntimeCatalog, sandboxID, requ
 		cancel()
 		cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer done()
-		_ = catalog.TouchSandboxActive(cleanup, sandboxID, time.Now().UTC())
-		_ = catalog.FinishAdmission(cleanup, sandboxID, requestID)
+		_ = catalog.FinishAdmission(cleanup, sandboxID, requestID, time.Now().UTC())
 	}
 }

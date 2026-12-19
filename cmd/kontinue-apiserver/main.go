@@ -43,6 +43,7 @@ func main() {
 		forkParallelism = flag.Int("fork-parallelism", apiserver.DefaultForkParallelism, "Concurrent branch activations across fork requests per API replica")
 		minIdleSlots    = flag.Int("min-idle-slots", 4, "Minimum pre-warmed Carrier Pods maintained per node")
 		idleBurstBuffer = flag.Int("idle-burst-buffer", 2, "Extra idle Carrier Pods above min-idle maintained asynchronously")
+		adaptive        = flag.Int("adaptive-idle-extra", 0, "Maximum additional default idle slots per unmatched node (0 disables, max 32)")
 		idleLimit       = flag.Int("idle-refill-limit", apiserver.DefaultIdleRefillLimit, "Maximum starting spare Carrier Pods per node")
 		refillLimit     = flag.Int("active-refill-limit", apiserver.DefaultActiveRefillLimit, "Maximum starting spare Carrier Pods per node during foreground activation")
 		coldBurstExtra  = flag.Int("cold-burst-extra", 0, "Extra Carrier Pods created on each cold allocate")
@@ -55,6 +56,10 @@ func main() {
 	serverTLS, err := config.HTTPServerTLS(*httpCert, *httpKey)
 	if err != nil {
 		slog.Error("configure HTTPS listener", "error", err)
+		os.Exit(1)
+	}
+	if *adaptive < 0 || *adaptive > 32 {
+		slog.Error("adaptive-idle-extra must be 0..32")
 		os.Exit(1)
 	}
 	if *refillLimit < 1 || *idleLimit < *refillLimit {
@@ -75,6 +80,9 @@ func main() {
 		os.Exit(1)
 	}
 	defer catalog.Close()
+	if *adaptive > 0 {
+		catalog.EnablePoolDemand()
+	}
 
 	var keys *config.ProjectedFile[apiserver.TenantKeys]
 	if *keyFile != "" {
@@ -167,6 +175,7 @@ func main() {
 		IdleBurstBuffer:   *idleBurstBuffer,
 		ColdBurstExtra:    *coldBurstExtra,
 		ActiveRefillLimit: *refillLimit,
+		AdaptiveIdleExtra: *adaptive,
 		IdleRefillLimit:   *idleLimit,
 	})
 	replenisher.Start(ctx)

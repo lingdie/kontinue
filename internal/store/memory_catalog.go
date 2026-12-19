@@ -12,6 +12,7 @@ import (
 // MemoryRuntimeCatalog implements RuntimeCatalog with identical atomic fencing semantics to Redis Lua scripts.
 type MemoryRuntimeCatalog struct {
 	poolEvents   chan string
+	demand       map[string][]poolClaim
 	deficits     map[string]time.Time
 	usedSlots    map[string]string
 	reservations map[string]SlotReservation
@@ -89,6 +90,7 @@ func (c *MemoryRuntimeCatalog) ExpectColdCarrier(_ context.Context, life, node, 
 			delete(c.expectedCold, key)
 		}
 	}
+	c.recordDemand(node, tier, life, slotID)
 	c.expectedCold[life] = coldCarrierExpectation{node: node, tier: tier, slotID: slotID, expires: now.Add(ttl)}
 	return nil
 }
@@ -257,6 +259,7 @@ func (c *MemoryRuntimeCatalog) reserveIdleSlot(ctx context.Context, nodeID, tier
 	}
 	slot := list[last]
 	c.idlePools[k] = list[:last]
+	c.recordDemand(nodeID, tier, life, slot.SlotID)
 	c.poolChanged(slot.NodeID)
 	c.usedSlots[slot.SlotID] = life
 	allocation := AllocationWarm

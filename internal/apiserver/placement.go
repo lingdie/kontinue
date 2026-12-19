@@ -321,7 +321,7 @@ func (p *PlacementEngine) selectAndClaimSlot(ctx context.Context, req PlacementR
 				for _, candidate := range ready[:end] {
 					nodes = append(nodes, candidate.hb)
 				}
-				reserved, worker, err := p.pullIdleSlot(ctx, req, nodes)
+				reserved, worker, err := p.pullIdleSlot(ctx, req, nodes, end == len(ready))
 				if err != nil {
 					return nil, err
 				}

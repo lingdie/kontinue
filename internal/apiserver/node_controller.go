@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/kontinue-sh/kontinue/internal/store"
 	api "github.com/kontinue-sh/kontinue/pkg/apis/kontinue/v1alpha1"
 	"github.com/kontinue-sh/kontinue/pkg/protocol"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -86,6 +87,7 @@ func (r *CarrierPoolReplenisher) reconcileNode(ctx context.Context, id string, p
 	defer cancel()
 
 	target := r.TargetIdlePerNode()
+	matched := false
 	if len(policies.specs) > 0 {
 		readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		node, err := r.kube.CoreV1().Nodes().Get(readCtx, id, metav1.GetOptions{})
@@ -93,7 +95,7 @@ func (r *CarrierPoolReplenisher) reconcileNode(ctx context.Context, id string, p
 		if err != nil || !carrierNodeEligible(node) {
 			return
 		}
-		matched := false
+
 		for _, p := range policies.specs {
 			if labels.SelectorFromSet(p.NodeSelector).Matches(labels.Set(node.Labels)) && (!matched || int(p.TargetIdlePerNode) > target) {
 				target = int(p.TargetIdlePerNode)
@@ -105,11 +107,47 @@ func (r *CarrierPoolReplenisher) reconcileNode(ctx context.Context, id string, p
 	if err != nil {
 		return
 	}
+	limits := refillLimits{r.cfg.IdleRefillLimit, r.cfg.ActiveRefillLimit}
+	if !matched && target > 0 && r.cfg.AdaptiveIdleExtra > 0 {
+		if demand, err := r.catalog.PoolDemand(ctx, id); err == nil {
+			target, limits = adaptiveRefill(target, idle, demand, r.cfg.AdaptiveIdleExtra, limits)
+		}
+	}
+	r.targets.Store(id, target)
 	below := idle < target
 	if d, err := r.catalog.ObserveDeficit(ctx, id, below); err == nil && d >= 0 {
 		r.refillTime.Observe(d)
 	}
-	if below {
-		r.createSpares(ctx, id, protocol.DefaultCarrierTier, target, true)
+	if below && (matched || !r.covered(ctx, id, min(target-idle, limits.idle))) {
+		r.createLimitedSpares(ctx, id, protocol.DefaultCarrierTier, target, true, limits)
 	}
+}
+
+type refillLimits struct{ idle, active int }
+
+// Extra inventory requires sustained demand. Quantize the boost in pairs
+// to avoid chasing every claim. A short burst can still unlock throughput
+// through the base deficit without inflating the target.
+func adaptiveRefill(base, idle int, demand store.DemandWindow, extra int, limits refillLimits) (int, refillLimits) {
+	threshold := min(base/2, 10)
+	// Trust the whole window when both halves contribute at least
+	// a quarter. Cap an isolated spike by evidence in the quieter half.
+	sustained := min(demand.Total(), 4*min(demand.Previous, demand.Recent))
+	sustained -= sustained % 2
+	boost := min(max(0, sustained-threshold), extra, 32)
+	deficit := max(0, base-idle)
+	// Ramp with drawdown. Recover full capacity by half-empty, including
+	// a cold start with no history. A healthy reserve permits a quieter
+	// foreground lane even during an isolated burst.
+	width := max(1, base/2)
+	// Accelerate after a fifth of the reserve has been consumed. A
+	// linear ramp alone can fall behind even before the first publication.
+	// The reserve in use and the new inventory are separate work.
+	// Counting only the larger leaves a growing queue during a ramp.
+	pressure := min(width, deficit+boost+max(0, deficit-base/5))
+	ramp := func(floor, ceiling int) int {
+		floor = min(floor, ceiling)
+		return floor + (ceiling-floor)*pressure/width
+	}
+	return base + boost, refillLimits{idle: ramp(DefaultIdleRefillLimit, limits.idle), active: ramp(DefaultActiveRefillLimit, limits.active)}
 }

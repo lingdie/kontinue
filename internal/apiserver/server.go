@@ -47,6 +47,7 @@ type ServerConfig struct {
 
 // Server implements kontinue-apiserver's synchronous REST lifecycle API, idle evictor, and snapshot GC.
 type Server struct {
+	deletes          sync.Map // sandbox ID -> completion signal only, never credentials or results
 	allocations      sync.Map
 	activationOffers workerOffers
 	forkWorkers      *semaphore.Weighted

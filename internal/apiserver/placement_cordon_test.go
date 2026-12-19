@@ -99,7 +99,7 @@ func TestKubernetesEligibilityAndAssignmentReplay(t *testing.T) {
 	if err != nil || placed.Node.NodeID != "target" {
 		t.Fatalf("new placement: %v, %v", placed, err)
 	}
-	if _, err := pool.createDirectBoundPod(ctx, "origin", "default", "cold-new"); !errors.Is(err, store.ErrNoIdleCarrierSlot) {
+	if _, _, err := pool.createDirectBoundPod(ctx, "origin", "default", "cold-new"); !errors.Is(err, store.ErrNoIdleCarrierSlot) {
 		t.Fatalf("cold placement on cordon: %v", err)
 	}
 	if got, err := cat.ExpectedColdCarrier(ctx, "cold-new"); err != nil || got != "" {

@@ -115,7 +115,7 @@ func (s *Server) requestWorker(ctx context.Context, intent protocol.ActivationOf
 
 // Offer only workers with an idle Carrier. Check again after a worker asks
 // for the job: another API can reserve the last Carrier in the meantime.
-func (p *PlacementEngine) pullIdleSlot(ctx context.Context, req PlacementRequest, candidates []protocol.NodeHeartbeat) (*store.SlotReservation, *activationWorker, error) {
+func (p *PlacementEngine) pullIdleSlot(ctx context.Context, req PlacementRequest, candidates []protocol.NodeHeartbeat, lastGroup bool) (*store.SlotReservation, *activationWorker, error) {
 	for len(candidates) > 0 {
 		req.unlock()
 		ready := candidates[:0]
@@ -128,10 +128,23 @@ func (p *PlacementEngine) pullIdleSlot(ctx context.Context, req PlacementRequest
 				ready = append(ready, node)
 			}
 		}
-		candidates = ready
-		if len(candidates) == 0 {
+		if len(ready) == 0 {
+			// Give already submitted spares one chance before creating
+			// dedicated Pods. Retry the normal worker offer and fence.
+			if r, ok := p.coldAllocator.(*CarrierPoolReplenisher); ok && lastGroup && req.release != nil && req.Tier == protocol.DefaultCarrierTier && r.cfg.AdaptiveIdleExtra > 0 {
+				lastGroup = false
+				release, err := r.awaitSpare(ctx, candidates)
+				if err != nil {
+					return nil, nil, err
+				}
+				if release != nil {
+					defer release()
+					continue
+				}
+			}
 			break
 		}
+		candidates = ready
 		selected, err := req.pull(ctx, protocol.ActivationOffer{LifecycleID: req.LifecycleID, SnapshotID: req.SnapshotID, Tier: req.Tier}, candidates)
 		if err != nil {
 			return nil, nil, err

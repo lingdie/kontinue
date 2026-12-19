@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/kontinue-sh/kontinue/internal/store"
@@ -12,21 +13,106 @@ import (
 	"google.golang.org/grpc"
 )
 
+// Closing done publishes only a generation-scoped retry time. No
+// authorization decision or deletion result transfers to a follower.
+type deleteFlight struct {
+	done    chan struct{}
+	life    string
+	retryAt time.Time
+}
+
 func (s *Server) DeleteSandbox(ctx context.Context, sandboxID string) error {
 	_, err := s.deleteSandbox(ctx, sandboxID)
 	return err
 }
 
 func (s *Server) deleteSandbox(ctx context.Context, sandboxID string) (bool, error) {
-	unlock, err := s.lockExecution(ctx, sandboxID)
-	if errors.Is(err, store.ErrTransitionLocked) {
-		// Only a tenant that can see this sandbox may observe a busy lifecycle.
-		if _, lookupErr := s.sandbox(ctx, sandboxID); lookupErr != nil {
-			if errors.Is(lookupErr, store.ErrNotFound) {
+	var unlock func()
+	var life string
+	var absent bool
+	var wait deleteWait
+	// Only one local caller contends for the distributed lock. Followers
+	// authenticate independently and pin the generation before waiting.
+	// On completion, read again for absence, replacement or owner failure.
+	observe := func() error {
+		current, err := s.sandbox(ctx, sandboxID)
+		if err != nil {
+			absent = errors.Is(err, store.ErrNotFound)
+			return err
+		}
+		if current.LifecycleID == "" || (life != "" && life != current.LifecycleID) {
+			return store.ErrStaleExecutionFence
+		}
+		life = current.LifecycleID
+		wait.joining = current.State == store.SandboxStateDeleting
+		return nil
+	}
+	flight := &deleteFlight{done: make(chan struct{})}
+	wait.start = time.Now()
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		other, loaded := s.deletes.LoadOrStore(sandboxID, flight)
+		if !loaded {
+			break
+		}
+		if err := observe(); err != nil {
+			if absent {
 				return false, nil
 			}
-			return false, lookupErr
+			return false, err
 		}
+		// A follower can arrive before the owner persists Deleting.
+		// Recheck once at the acquisition deadline, even for a remote
+		// lock owner. Only the same authorized generation can switch to
+		// the existing join budget, measured from the original start.
+		prior := other.(*deleteFlight)
+		for {
+			expired := false
+			select {
+			case <-ctx.Done():
+				return false, ctx.Err()
+			case <-time.After(wait.remaining()):
+				expired = true
+			case <-prior.done:
+			}
+			joining := wait.joining
+			if err := observe(); err != nil {
+				if absent {
+					return false, nil
+				}
+				return false, err
+			}
+			if !expired {
+				if prior.life == life && !prior.retryAt.IsZero() {
+					if err := wait.backoff(ctx, time.Until(prior.retryAt)); err != nil {
+						return false, err
+					}
+				}
+				break
+			}
+			if joining || !wait.joining || wait.remaining() <= 0 {
+				return false, store.ErrTransitionLocked
+			}
+		}
+	}
+	defer func() { s.deletes.Delete(sandboxID); close(flight.done) }()
+	err := wait.retry(ctx, "lock", func() error {
+		var err error
+		unlock, err = s.lockExecution(ctx, sandboxID)
+		if errors.Is(err, store.ErrTransitionLocked) {
+			if lookupErr := observe(); lookupErr != nil {
+				return lookupErr
+			}
+		}
+		return err
+	})
+	if !wait.retryAt.IsZero() && ctx.Err() == nil {
+		flight.life, flight.retryAt = life, wait.retryAt
+	}
+	if absent {
+		return false, nil
 	}
 	if err != nil {
 		return false, err
@@ -38,6 +124,9 @@ func (s *Server) deleteSandbox(ctx context.Context, sandboxID string) (bool, err
 	}
 	if err != nil {
 		return false, err
+	}
+	if life != "" && life != sbx.LifecycleID {
+		return false, store.ErrStaleExecutionFence
 	}
 	if sbx.PendingFork != nil && sbx.State != store.SandboxStateFailed {
 		return false, store.ErrTransitionLocked
@@ -79,12 +168,15 @@ func (s *Server) releaseForDeletion(ctx context.Context, sbx *store.SandboxRecor
 		return err
 	}
 	if sbx.CurrentSlotID != "" {
-		if err := s.cfg.Catalog.DrainRoute(ctx, protocol.RouteRecord{
-			SandboxID:   sbx.SandboxID,
-			SlotID:      sbx.CurrentSlotID,
-			ExecutionID: sbx.ExecutionID,
-			LifecycleID: sbx.LifecycleID,
-		}, sbx.PlacementWriter); err != nil {
+		var wait deleteWait
+		if err := wait.retry(ctx, "drain", func() error {
+			return s.cfg.Catalog.DrainRoute(ctx, protocol.RouteRecord{
+				SandboxID:   sbx.SandboxID,
+				SlotID:      sbx.CurrentSlotID,
+				ExecutionID: sbx.ExecutionID,
+				LifecycleID: sbx.LifecycleID,
+			}, sbx.PlacementWriter)
+		}); err != nil {
 			return err
 		}
 		if err := s.releaseExecution(ctx, sbx); err != nil {
@@ -166,4 +258,67 @@ func (s *Server) releasePendingPlacement(ctx context.Context, sbx *store.Sandbox
 		return s.cfg.Replenisher.DeleteTaintedPod(ctx, p.Slot.PodNamespace, p.Slot.PodName, released.PodUID)
 	}
 	return nil
+}
+
+// A duplicate DELETE can join an authenticated, same-generation deletion
+// while its owner waits for a worker receipt. Never extend the drain itself.
+type deleteWait struct {
+	retryAt time.Time
+	joining bool
+	start   time.Time
+}
+
+func (w *deleteWait) remaining() time.Duration {
+	budget := 200 * time.Millisecond
+	if w.joining {
+		budget = time.Second
+	}
+	return budget - time.Since(w.start)
+}
+
+// Retry only acquisition and the fenced drain. The gateway may finish its
+// admission just after the caller receives the last response byte.
+func (w *deleteWait) retry(ctx context.Context, stage string, attempt func() error) error {
+	if w.start.IsZero() {
+		w.start = time.Now()
+	}
+	for delay := 5 * time.Millisecond; ; delay = min(delay*2, 40*time.Millisecond) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := attempt()
+		if !errors.Is(err, store.ErrTransitionLocked) {
+			return err
+		}
+		if delay == 5*time.Millisecond {
+			slog.Info("DELETE contention", "stage", stage)
+		}
+		next := time.Now().Add(delay)
+		if err := w.backoff(ctx, delay); err != nil {
+			if errors.Is(err, store.ErrTransitionLocked) {
+				w.retryAt = next
+			}
+			return err
+		}
+	}
+}
+
+// Keep the original caller's deadline even when continuing another
+// local contender's exhausted retry schedule.
+func (w *deleteWait) backoff(ctx context.Context, delay time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if max(delay, 0) > w.remaining() {
+		return store.ErrTransitionLocked
+	}
+	if delay <= 0 {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(delay):
+		return nil
+	}
 }

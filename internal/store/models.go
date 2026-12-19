@@ -334,6 +334,8 @@ type SlotReservation struct {
 
 type RuntimeCatalog interface {
 	ObserveDeficit(ctx context.Context, node string, below bool) (time.Duration, error)
+	EnablePoolDemand()
+	PoolDemand(context.Context, string) (DemandWindow, error)
 	WatchPool(ctx context.Context, notify func(string))
 	PublishedSlots(ctx context.Context, ids []string) (map[string]bool, error)
 	Close() error
@@ -363,7 +365,7 @@ type RuntimeCatalog interface {
 
 	AdmitRoute(ctx context.Context, sandboxID, requestID string) (*protocol.RouteRecord, error)
 	RenewAdmission(ctx context.Context, sandboxID, requestID string) error
-	FinishAdmission(ctx context.Context, sandboxID, requestID string) error
+	FinishAdmission(ctx context.Context, sandboxID, requestID string, activeAt time.Time) error
 	DrainRoute(ctx context.Context, route protocol.RouteRecord, placementWriter string) error
 
 	TouchSandboxActive(ctx context.Context, sandboxID string, at time.Time) error

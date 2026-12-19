@@ -120,3 +120,65 @@ func (c *MemoryRuntimeCatalog) ObserveDeficit(_ context.Context, node string, be
 	delete(c.deficits, node)
 	return time.Since(start), nil
 }
+
+// EnablePoolDemand must be called before serving requests.
+func (c *RedisRuntimeCatalog) EnablePoolDemand()  { c.trackDemand = true }
+func (c *MemoryRuntimeCatalog) EnablePoolDemand() { c.demand = make(map[string][]poolClaim) }
+
+// DemandWindow splits ten writer-clock seconds into two equal intervals.
+type DemandWindow struct{ Previous, Recent int }
+
+func (w DemandWindow) Total() int { return w.Previous + w.Recent }
+
+var recentClaims = redis.NewScript(`
+local now=tonumber(redis.call("TIME")[1])
+return {redis.call("ZCOUNT",KEYS[1],now-9,now-5),redis.call("ZCOUNT",KEYS[1],now-4,"+inf")}
+`)
+
+func (c *RedisRuntimeCatalog) PoolDemand(ctx context.Context, node string) (DemandWindow, error) {
+	counts, err := recentClaims.Run(ctx, c.rdb, []string{"kt:pool:demand:" + node}).Int64Slice()
+	if err != nil {
+		return DemandWindow{}, err
+	}
+	return DemandWindow{Previous: int(counts[0]), Recent: int(counts[1])}, nil
+}
+func (c *MemoryRuntimeCatalog) PoolDemand(_ context.Context, node string) (DemandWindow, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now().Unix()
+	var w DemandWindow
+	for _, t := range c.demand[node] {
+		switch age := now - t.at.Unix(); {
+		case age < 5:
+			w.Recent++
+		case age < 10:
+			w.Previous++
+		}
+	}
+	return w, nil
+}
+
+type poolClaim struct {
+	id string
+	at time.Time
+}
+
+// Called under c.mu for both a dedicated intent and an idle reservation.
+func (c *MemoryRuntimeCatalog) recordDemand(node, tier, life, slot string) {
+	if c.demand == nil || tier != protocol.DefaultCarrierTier {
+		return
+	}
+	id := "life:" + life
+	if life == "" {
+		id = "slot:" + slot
+	}
+	now := time.Now()
+	history := c.demand[node]
+	for _, item := range history {
+		if item.id == id && now.Sub(item.at) < 10*time.Second {
+			return
+		}
+	}
+	history = append(history, poolClaim{id, now})
+	c.demand[node] = history[max(0, len(history)-64):]
+}

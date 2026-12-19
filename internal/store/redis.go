@@ -40,7 +40,23 @@ local function arenaPressure(key)
 end
 `
 
-var luaClaimIdleSlot = redis.NewScript(luaWriterPool + luaArenaPressure + `
+// A cold intent can subsequently win a warm alternative. Count that
+// lifecycle once without extending its window on replay. Optional demand
+// telemetry must never invalidate a committed reservation.
+const luaPoolDemand = `
+local function recordDemand(node,life,slot)
+    local key="kt:pool:demand:"..node
+    local now=redis.pcall("TIME")
+    if now[1] then
+        local id=life~="" and "life:"..life or "slot:"..slot
+        redis.pcall("ZADD",key,"NX",now[1],id)
+        redis.pcall("ZREMRANGEBYRANK",key,0,-65)
+        redis.pcall("EXPIRE",key,10)
+    end
+end
+`
+
+var luaClaimIdleSlot = redis.NewScript(luaWriterPool + luaArenaPressure + luaPoolDemand + `
 local writer = writerID()
 if ARGV[2] ~= "" then
     local previous = reservation(KEYS[2], writer)
@@ -80,6 +96,7 @@ while true do
         if ARGV[3]~="" then redis.call("HDEL",KEYS[3],"slot") end
         local reservation = cjson.encode({slot=slot,allocation=allocation,writer=writer})
         if ARGV[2] ~= "" then redis.call("SET", KEYS[2], reservation) end
+        if ARGV[7]=="1" then recordDemand(slot.nodeId,ARGV[2],slotId) end
         -- A denied notification must not interrupt or invalidate the claim.
         redis.pcall("PUBLISH","` + poolEvents + `",slot.nodeId)
         return reservation
@@ -149,7 +166,8 @@ return 1
 
 // RedisRuntimeCatalog implements RuntimeCatalog over Redis with atomic Lua ExecutionID fencing.
 type RedisRuntimeCatalog struct {
-	rdb *redis.Client
+	rdb         *redis.Client
+	trackDemand bool
 }
 
 func (c *RedisRuntimeCatalog) Ping(ctx context.Context) error {
@@ -209,7 +227,7 @@ func (c *RedisRuntimeCatalog) RegisterIdleSlot(ctx context.Context, slot protoco
 // Keep the node visible to all refill leaders from before Pod creation
 // through the durable placement handoff. Only the slot field is consumed
 // by discovery. Redis time bounds abandoned intents even after API failure.
-var luaExpectCold = redis.NewScript(luaArenaPressure + `
+var luaExpectCold = redis.NewScript(luaArenaPressure + luaPoolDemand + `
 if arenaPressure(KEYS[3]) then return 0 end
 local old=redis.call("HGET",KEYS[1],"node")
 if old then redis.call("ZREM","kt:cold:node:"..old,ARGV[1]) end
@@ -219,11 +237,12 @@ redis.call("HSET",KEYS[1],"slot",ARGV[4],"node",ARGV[2],"tier",ARGV[3])
 redis.call("PEXPIRE",KEYS[1],ARGV[5])
 redis.call("ZADD",KEYS[2],deadline,ARGV[1])
 if redis.call("PTTL",KEYS[2])<tonumber(ARGV[5]) then redis.call("PEXPIRE",KEYS[2],ARGV[5]) end
+if ARGV[6]=="1" then recordDemand(ARGV[2],ARGV[1],ARGV[4]) end
 return 1
 `)
 
 func (c *RedisRuntimeCatalog) ExpectColdCarrier(ctx context.Context, life, node, tier, slotID string, ttl time.Duration) error {
-	ok, err := luaExpectCold.Run(ctx, c.rdb, []string{"kt:cold:intent:" + life, "kt:cold:node:" + node, protocol.NodeStatusKey(node)}, life, node, tier, slotID, ttl.Milliseconds()).Int()
+	ok, err := luaExpectCold.Run(ctx, c.rdb, []string{"kt:cold:intent:" + life, "kt:cold:node:" + node, protocol.NodeStatusKey(node)}, life, node, tier, slotID, ttl.Milliseconds(), c.trackDemand && tier == protocol.DefaultCarrierTier).Int()
 	if err == nil && ok == 0 {
 		return ErrNoIdleCarrierSlot
 	}
@@ -330,7 +349,11 @@ func (c *RedisRuntimeCatalog) reserveIdleSlot(ctx context.Context, nodeID, tier,
 	if tier == "" {
 		tier = protocol.DefaultCarrierTier
 	}
-	raw, err := luaClaimIdleSlot.Run(ctx, c.rdb, []string{protocol.IdlePoolKey(nodeID, tier), "kt:placement:" + life, "kt:cold:intent:" + life, protocol.NodeStatusKey(nodeID)}, protocol.RedisPrefixCarrierMeta, life, expected, preferredID, nodeID, tier).Text()
+	track := "0"
+	if c.trackDemand && tier == protocol.DefaultCarrierTier {
+		track = "1"
+	}
+	raw, err := luaClaimIdleSlot.Run(ctx, c.rdb, []string{protocol.IdlePoolKey(nodeID, tier), "kt:placement:" + life, "kt:cold:intent:" + life, protocol.NodeStatusKey(nodeID)}, protocol.RedisPrefixCarrierMeta, life, expected, preferredID, nodeID, tier, track).Text()
 	if errors.Is(err, redis.Nil) {
 		return nil, ErrNoIdleCarrierSlot
 	}
@@ -437,7 +460,7 @@ func (c *RedisRuntimeCatalog) AdmitRoute(ctx context.Context, id, requestID stri
 	}
 	var r protocol.RouteRecord
 	if err = json.Unmarshal([]byte(raw), &r); err != nil {
-		_ = c.FinishAdmission(context.WithoutCancel(ctx), id, requestID)
+		_ = c.FinishAdmission(context.WithoutCancel(ctx), id, requestID, time.Time{})
 		return nil, err
 	}
 	return &r, nil
@@ -465,8 +488,17 @@ func (c *RedisRuntimeCatalog) RenewAdmission(ctx context.Context, id, requestID 
 	}
 	return err
 }
-func (c *RedisRuntimeCatalog) FinishAdmission(ctx context.Context, id, requestID string) error {
-	return c.rdb.ZRem(ctx, admissionsKey(id), requestID).Err()
+func (c *RedisRuntimeCatalog) FinishAdmission(ctx context.Context, id, requestID string, activeAt time.Time) error {
+	// Send activity and release in order in one round trip. Rejected
+	// requests must never extend the idle lifetime.
+	if activeAt.IsZero() {
+		return c.rdb.ZRem(ctx, admissionsKey(id), requestID).Err()
+	}
+	pipe := c.rdb.Pipeline()
+	pipe.Set(ctx, protocol.ActiveAtKey(id), strconv.FormatInt(activeAt.UnixNano(), 10), 24*time.Hour)
+	pipe.ZRem(ctx, admissionsKey(id), requestID)
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 func (c *RedisRuntimeCatalog) DrainRoute(ctx context.Context, r protocol.RouteRecord, placementWriter string) error {
